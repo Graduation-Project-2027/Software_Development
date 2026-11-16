@@ -13,7 +13,7 @@ through `amr_hardware/launch/hardware.launch.py`. Every tunable lives in
 `src/amr_hardware/config/hardware.yaml`.
 
 Wiring, pinouts, the cables between the boxes and the safety chain are in
-[ELECTRICAL.md](../../ELECTRICAL.md). This page covers the software side of the same hardware.
+[wiring.md in Electrical_Development](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md). This page covers the software side of the same hardware.
 
 ## 1. Operating system
 
@@ -79,7 +79,7 @@ together). Disable `DEBUG_SERIAL_USART3` in production builds (it adds loop jitt
 The e-stop relay takes the place of the board's power button: its contact goes on the ON SWITCH
 connector and switches the board's logic supply, not the battery line. `POWER_SWITCH_EXTERNAL` in
 `config.h` (on by default for `VARIANT_CAN`) makes the firmware follow that contact
-([ELECTRICAL.md](../../ELECTRICAL.md#8-hoverboard-mainboard-and-the-hb-pcb)).
+([wiring.md §8](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md#8-hoverboard-mainboard-and-the-hb-pcb)).
 
 ### E-stop controller (STM32F411CEU6, `BODY` node)
 
@@ -196,8 +196,8 @@ comparing `/odom`: a wrong distance means a wrong radius, a wrong angle means a 
 
 ## 5. Lift, lights and buzzer
 
-The body controller drives all three. Wiring and bring-up: [ELECTRICAL.md](../../ELECTRICAL.md),
-sections 6 and 7.
+The body controller drives all three. Wiring and bring-up: [wiring.md](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md)
+in Electrical_Development, sections 6 and 7.
 
 **Lift.** The bridge forwards `/lift_joint/cmd_pos` (`std_msgs/Float64`, metres above the home
 position) as `LIFT_CMD` and publishes the controller's `LIFT_STATUS` on `/lift/status`

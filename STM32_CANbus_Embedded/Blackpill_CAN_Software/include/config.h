@@ -36,7 +36,7 @@
 #define PIN_LED            PC13         // on-board blue LED
 #define LED_ACTIVE_LOW     1
 
-// Stack light and buzzer: 3.3 V logic outputs, each drives a low-side N-MOSFET (ELECTRICAL.md).
+// Stack light and buzzer: 3.3 V logic outputs, each drives a low-side N-MOSFET (Electrical_Development: docs/wiring.md).
 // Give every gate a pull-down so the outputs stay off while the MCU is in reset.
 #define PIN_LIGHT_RED      PB14
 #define PIN_LIGHT_AMBER    PB15

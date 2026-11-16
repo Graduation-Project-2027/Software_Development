@@ -26,7 +26,7 @@ status panel.
 ## Hardware and wiring
 
 The full wiring, with the driver circuits and the cables to the other boxes, is in
-[ELECTRICAL.md](../../ELECTRICAL.md). Board pinout: [../Docs/Blackpill_Pinout.jpg](../Docs/Blackpill_Pinout.jpg).
+[wiring.md in Electrical_Development](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md). Board pinout: [../Docs/Blackpill_Pinout.jpg](../Docs/Blackpill_Pinout.jpg).
 
 | Signal | Blackpill pin | Notes |
 |---|---|---|
@@ -219,7 +219,7 @@ g++ -std=c++17 -Iinclude -Isrc test_host/indicator_host_test.cpp src/indicator.c
 On Windows without a compiler: `pip install ziglang`, then use `python -m ziglang c++` instead of
 `g++`.
 
-**On the robot:** follow the power-up order in [ELECTRICAL.md](../../ELECTRICAL.md#10-first-power-up-in-this-order),
+**On the robot:** follow the power-up order in [wiring.md](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md#10-first-power-up-in-this-order),
 the lift bring-up in its section 7, and then the first-drive checklist in
 [hardware.md](../../RaspberryPi_ROS2/docs/hardware.md#6-first-drive-checklist).
 

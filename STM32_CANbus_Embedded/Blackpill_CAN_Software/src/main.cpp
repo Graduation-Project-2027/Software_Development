@@ -4,7 +4,7 @@
  * E-stop authority on the robot CAN bus: switches the relay that powers the hoverboard board, reads
  * the e-stop button, watches the Pi (HB_CMD) and reports SAFETY_STATUS (0x011). It also drives the
  * stack light and the buzzer (BODY_CMD 0x020). Behaviour and protocol: RaspberryPi_ROS2/docs/hardware.md
- * and Hoverboard_Firmware/docs/hoverboard_can.dbc. Wiring: ELECTRICAL.md.
+ * and Hoverboard_Firmware/docs/hoverboard_can.dbc. Wiring: docs/wiring.md in Electrical_Development.
  */
 #include <Arduino.h>
 #include <IWatchdog.h>

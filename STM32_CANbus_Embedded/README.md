@@ -10,6 +10,6 @@ Firmware for the STM32 nodes on the LEVERAGE AMR's CAN bus, besides the hoverboa
 | [Libraries](Libraries) | Shared libraries (empty for now; the MCP2515 driver lives in the project's `lib/`) |
 
 Bus protocol: [hoverboard_can.dbc](../Hoverboard_Firmware/docs/hoverboard_can.dbc). Wiring and pinout:
-[ELECTRICAL.md](../ELECTRICAL.md). Bitrate
+[wiring.md in Electrical_Development](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md). Bitrate
 and the e-stop behaviour on the robot:
 [RaspberryPi_ROS2/docs/hardware.md](../RaspberryPi_ROS2/docs/hardware.md#2-can-bus).

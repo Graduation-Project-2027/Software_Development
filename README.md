@@ -13,7 +13,7 @@ motor-controller firmware and the Raspberry Pi ROS 2 robot framework with its we
 | [RaspberryPi_ROS2/README.md](RaspberryPi_ROS2/README.md) | Robot software: packages, launch files, architecture |
 | [RaspberryPi_ROS2/docs/fleet.md](RaspberryPi_ROS2/docs/fleet.md) | Fleet management: several robots from one laptop, traffic rules, Pi setup over SSH |
 | [Hoverboard_Firmware/README.md](Hoverboard_Firmware/README.md) | Motor controller firmware and CAN protocol |
-| [ELECTRICAL.md](ELECTRICAL.md) | Wiring: power, CAN, e-stop chain, lift, lights, and the pinout of every controller |
+| [Electrical_Development: docs/wiring.md](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md) | Wiring: power, CAN, e-stop chain, lift, lights, and the pinout of every controller (separate repository) |
 
 ## Mission control at a glance
 

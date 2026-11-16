@@ -354,7 +354,7 @@
  * - No valid command for CAN_TIMEOUT: motors are brought to 0 (3 low-pitch beeps). E-STOP frame: active braking to 0 rpm, latched.
  * - The board does not power off due to inactivity while CAN commands are being received.
  * - POWER_SWITCH_EXTERNAL: the board's power follows a maintained contact on the ON SWITCH (power button) connector:
- *   the e-stop relay of the AMR body controller. See ELECTRICAL.md (repository root).
+ *   the e-stop relay of the AMR body controller. See docs/wiring.md in the Electrical_Development repository.
 */
   #define MOTOR_LEFT_ENA                  // differential drive needs both motors
   #undef  CTRL_MOD_REQ

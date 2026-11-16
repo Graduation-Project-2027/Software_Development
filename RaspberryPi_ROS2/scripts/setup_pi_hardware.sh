@@ -16,7 +16,7 @@
 # quantum, which tolerates only about half of that. The timing below matches the one the
 # body controller (Blackpill) computes for the same crystal and bitrate.
 #
-# Wiring and the full pinout: ELECTRICAL.md in the repository root.
+# Wiring and the full pinout: docs/wiring.md in the Electrical_Development repository.
 # ──────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
