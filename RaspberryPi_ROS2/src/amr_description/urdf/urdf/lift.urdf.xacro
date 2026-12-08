@@ -2,423 +2,214 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
 
   <!-- ========================================================================
-       NEW lift mechanism (SolidWorks scissor / lead-screw lift export, meshes in
-       meshes/lift_v2).  The full CAD assembly is grafted onto the robot.
-         * base_link  -> lift_base_link, FIXED-mounted on the robot at z=0.165
-         * lead screws, nuts and the 8 scissor bars are reproduced from the CAD
-           and FROZEN (fixed joints) as faithful decoration
-         * table_link -> lift_link, the ONE actuated DOF, driven up/down by the
-           existing JointPositionController on /lift_joint/cmd_pos
-       Only the table carries collision (a clean box) so the lifting contact
-       with the rack is stable.  Physical stroke = 5 cm (the real bench rig).
+       Scissor lift: two scissor units side by side, one motor + T8 lead screw
+       (SolidWorks "[L-01] 2 Scissors + Motor", export _5, re-posed and fixed by
+       the mechanical team's build_fixed_urdf.py; meshes in meshes/scissor_lift).
 
-       Geometry in WORLD frame (robot base_link sits ~0.036 m above ground,
-       table top world Z = base_link_z + mount_z + 0.1553).
-         stowed table top                         is 0.320 m
-         shelf_1 underside                        is 0.350 m  (rack/model.sdf)
-         -> drive-under clearance                 is 0.030 m
-         raised table top = 0.320 + 0.05          is 0.370 m
-         -> rack lifted off floor                 is 0.020 m
-       Only the table has collision, so the frozen scissor bars (visually ~0.33)
-       never block driving under.
+       Interface (unchanged for the rest of the stack):
+         lift_joint   prismatic, platform height above the lowered pose [m],
+                      0 .. lift_range.  Commanded on /lift_joint/cmd_pos.
+
+       Everything else is the real linkage, one revolute joint per pin:
+         lift_base_link
+          |- lift_screw_joint    screw / motor angle [rad], 8 mm lead
+          |- lift_arm_b_joint    pin B (base pivot)         q
+          |   |- lift_arm_f_joint     pin C (crossing pin)  -2q
+          |   |   '- lift_carriage_joint pin P (nut carriage) q
+          |   '- lift_slider_joint    pin S (platform rail)  -q
+          '- lift_joint          platform (lift_link), straight up
+       q = theta - theta0 is the arm swing.  The height -> q -> screw relation is
+       nonlinear (asin/acos), which URDF <mimic> cannot express, so these joints
+       carry NO mimic tags: amr_description/scripts/lift_joint_states.py
+       computes them from lift_joint and publishes them on /joint_states (and,
+       in Gazebo, drives them with position controllers).  Without that node
+       the linkage stays at the lowered pose while the platform moves.
+
+       Frame of lift_base_link: x lateral (pin axes, the 0.44 m long side),
+       y along the lead screw (motor at -y), z up, origin at the centre of the
+       bottom of the base plate.  lift_link: centre of the platform top surface.
+
+       Lowered: platform top 0.102 m above lift_base_link; raised: 0.185 m.
+       Only the platform has collision.
        ===================================================================== -->
 
-  <xacro:property name="lift_range"   value="0.05" />    <!-- 5 cm stroke -->
-  <xacro:property name="lift_mount_z" value="0.165" />   <!-- base mount height -->
+  <!-- Full rail envelope (82.8 mm).  The carriage may hit the screw coupler
+       near 63 mm of lift; measure on the hardware and lower this if so. -->
+  <xacro:property name="lift_range" value="0.0828" />
+  <!-- Platform speed limit [m/s].  The screw has to spin ~31 rad/s per 1 cm/s
+       of lift near the top of travel, so set this from the real motor speed. -->
+  <xacro:property name="lift_speed" value="0.05" />
+
+  <!-- Where the lift sits on the chassis (centre of the lift's base plate,
+       in parent_link).  PLACEHOLDER until the new mobile base is integrated:
+       z is the top of the current chassis, yaw 0 puts the long side along the
+       robot's x and the motor on the robot's right. -->
+  <xacro:property name="lift_mount_xyz" value="0 0 0.165" />
+  <xacro:property name="lift_mount_rpy" value="0 0 0" />
+
+  <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
 
   <xacro:macro name="lift_mechanism" params="prefix parent_link">
 
-    <!-- Fixed mount: lift base onto the robot chassis.  Yaw = 90 deg so the
-         lift's long axis runs along the robot (front-back) instead of across
-         it.  Flip to -1.5708 if it ends up facing the wrong way. -->
     <joint name="${prefix}lift_mount_joint" type="fixed">
-      <origin xyz="0 0 ${lift_mount_z}" rpy="0 0 1.5708"/>
+      <origin xyz="${lift_mount_xyz}" rpy="${lift_mount_rpy}"/>
       <parent link="${prefix}${parent_link}"/>
       <child link="${prefix}lift_base_link"/>
     </joint>
 
     <link name="${prefix}lift_base_link">
       <inertial>
-        <origin xyz="-3.40389888021849E-16 0.0162456940272311 -2.39641703952862E-16" rpy="0 0 0"/>
-        <mass value="1.68121625180425"/>
-        <inertia ixx="0.0272950436547983" ixy="-2.92223113526388E-20" ixz="-1.84544191038011E-11" iyy="0.0343155917992195" iyz="-1.05679271570795E-18" izz="0.00716778008863357"/>
+        <origin xyz="0 0.009247909 0.0224256295" rpy="0 0 0"/>
+        <mass value="1.37721087"/>
+        <inertia ixx="0.00133034083" ixy="0" ixz="0" iyy="0.000455230031" iyz="-5.62785543e-07" izz="0.00165068504"/>
       </inertial>
       <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/base_link.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <origin xyz="0 0.135 0" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_base.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
     </link>
-    <link name="${prefix}lead_screw_left">
+    <link name="${prefix}lift_screw">
       <inertial>
-        <origin xyz="-1.34057314777475E-05 -6.77644773028273E-06 0.0294401866597978" rpy="0 0 0"/>
-        <mass value="0.0379707312460712"/>
-        <inertia ixx="3.37228023983108E-05" ixy="-1.3889874635159E-09" ixz="1.15131781987586E-09" iyy="3.37251058671091E-05" iyz="-1.45877067588279E-10" izz="4.86890781190937E-07"/>
+        <origin xyz="-1.19022821e-05 5.42070627e-06 0.0606735349" rpy="0 0 0"/>
+        <mass value="0.0485985357"/>
+        <inertia ixx="6.17769206e-05" ixy="-2.05324028e-10" ixz="-5.29860448e-10" iyy="6.17773708e-05" iyz="5.21636479e-10" izz="5.68511399e-07"/>
       </inertial>
       <visual>
         <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/lead_screw_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_screw.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
     </link>
-    <link name="${prefix}nut_left">
+    <link name="${prefix}lift_carriage">
       <inertial>
-        <origin xyz="0.00687314050972793 1.96121777595063E-08 -0.0181466873810528" rpy="0 0 0"/>
-        <mass value="0.140907892389316"/>
-        <inertia ixx="0.00011787445699265" ixy="9.41333437036286E-12" ixz="3.90054331323103E-06" iyy="2.82481439477633E-05" iyz="-2.31817021112486E-11" izz="0.000112986783640138"/>
+        <origin xyz="0.0121962259 1.82432992e-09 -8.93085322e-05" rpy="0 0 0"/>
+        <mass value="0.848435924"/>
+        <inertia ixx="0.00162765808" ixy="1.39890317e-11" ixz="-2.18745245e-09" iyy="8.80712345e-05" iyz="0" izz="0.00158917237"/>
       </inertial>
       <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/nut_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <origin xyz="0.043 0 -0.015" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_carriage.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
     </link>
-    <link name="${prefix}center_front_left_y_link">
-    </link>
-    <link name="${prefix}center_front_left_link">
-    </link>
-    <link name="${prefix}center_front_left_bar2_link">
-    </link>
-    <link name="${prefix}center_back_left_y_link">
-    </link>
-    <link name="${prefix}center_back_left_link">
-    </link>
-    <link name="${prefix}center_back_left_bar2_link">
-    </link>
-    <link name="${prefix}center_front_right_y_link">
-    </link>
-    <link name="${prefix}center_front_right_link">
-    </link>
-    <link name="${prefix}center_front_right_bar2_link">
-    </link>
-    <link name="${prefix}center_back_right_y_link">
-    </link>
-    <link name="${prefix}center_back_right_link">
-    </link>
-    <link name="${prefix}center_back_right_bar2_link">
-    </link>
-    <link name="${prefix}bar1_front_left">
+    <link name="${prefix}lift_arm_f">
       <inertial>
-        <origin xyz="0.0339784017036739 -0.0310075509781577 0.00249999999999832" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693072E-06" ixy="5.01950408025561E-06" ixz="1.81142454407637E-21" iyy="5.73960989932836E-06" iyz="-2.15372225713115E-21" izz="1.07733604168283E-05"/>
+        <origin xyz="0.00358415148 -2.33935404e-07 0.107525371" rpy="0 0 0"/>
+        <mass value="0.467352583"/>
+        <inertia ixx="6.91962005e-05" ixy="-7.30643882e-09" ixz="0" iyy="0.00059422123" iyz="0" izz="0.000637810518"/>
       </inertial>
       <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar1_front_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <origin xyz="0.324479928 -0.294443555 0" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_arm_f.STL"/></geometry>
+        <material name="lift_silver"/>
+      </visual>
+      <visual>
+        <origin xyz="0.324479928 -0.294443555 0" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_arm_f_fill.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
     </link>
-    <link name="${prefix}bar1_front_left_pivot">
-    </link>
-    <link name="${prefix}bar2_front_left">
+    <link name="${prefix}lift_arm_b">
       <inertial>
-        <origin xyz="0.0339784017037323 0.0310075509782255 0.00250000000000257" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.0775047269301E-06" ixy="-5.01950408025557E-06" ixz="-4.03983328207751E-21" iyy="5.73960989932899E-06" iyz="-3.9463507309067E-21" izz="1.07733604168283E-05"/>
+        <origin xyz="-0.00788301084 -0.0810258033 -0.195447731" rpy="0 0 0"/>
+        <mass value="0.616130258"/>
+        <inertia ixx="0.000616758618" ixy="-5.05988809e-05" ixz="0" iyy="0.000101574511" iyz="0" izz="0.000641644721"/>
       </inertial>
       <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar2_front_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <origin xyz="-0.006052 -0.0622062963 0" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_arm_b.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
-    </link>
-    <link name="${prefix}bar2_front_left_pivot">
-    </link>
-    <link name="${prefix}bar1_back_left">
-      <inertial>
-        <origin xyz="0.0339784017036705 0.031007550978158 0.00249999999999828" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693075E-06" ixy="-5.01950408025561E-06" ixz="5.37170297248244E-22" iyy="5.73960989932835E-06" iyz="6.52703100217084E-22" izz="1.07733604168283E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar1_back_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar1_back_left_pivot">
-    </link>
-    <link name="${prefix}bar2_back_left">
-      <inertial>
-        <origin xyz="0.0339784017036686 -0.0310075509781337 0.00750000000000017" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693083E-06" ixy="-5.01950408025562E-06" ixz="1.79424580795874E-20" iyy="5.73960989932826E-06" iyz="1.8445717642294E-20" izz="1.07733604168283E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar2_back_left.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar2_back_left_pivot">
-    </link>
-    <link name="${prefix}lead_screw_right">
-      <inertial>
-        <origin xyz="-8.38384201601736E-06 1.24638268456587E-05 0.0294401868655245" rpy="0 0 0"/>
-        <mass value="0.0379707308333357"/>
-        <inertia ixx="3.37247292269576E-05" ixy="1.62934721088606E-09" ixz="-2.16795035695576E-12" iyy="3.37231787880296E-05" iyz="-1.16053781683565E-09" izz="4.86890758262234E-07"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/lead_screw_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}nut_right">
-      <inertial>
-        <origin xyz="-3.36005681736585E-15 0.00604801520217706 0.030622553676596" rpy="0 0 0"/>
-        <mass value="0.160132140662421"/>
-        <inertia ixx="6.10007415528193E-05" ixy="-4.29551257693597E-15" ixz="1.70295720214787E-20" iyy="0.000150619716774013" iyz="3.90053563340027E-06" izz="0.000112479317861735"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/nut_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar1_front_right">
-      <inertial>
-        <origin xyz="0.0339784017036908 0.0310075509781517 0.00249999999999984" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693072E-06" ixy="-5.01950408025561E-06" ixz="1.7089799883492E-21" iyy="5.73960989932837E-06" iyz="2.1046159842614E-21" izz="1.07733604168283E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar1_front_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar1_front_right_pivot">
-    </link>
-    <link name="${prefix}bar2_front_right">
-      <inertial>
-        <origin xyz="0.0339784017036935 -0.0310075509781497 0.00250000000000021" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.0775047269301E-06" ixy="5.01950408025556E-06" ixz="-3.42222599771135E-21" iyy="5.73960989932898E-06" iyz="3.44933124273791E-21" izz="1.07733604168283E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar2_front_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar2_front_right_pivot">
-    </link>
-    <link name="${prefix}bar1_back_right">
-      <inertial>
-        <origin xyz="0.0339784017036878 -0.0310075509781518 0.00249999999999986" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693073E-06" ixy="5.01950408025562E-06" ixz="4.09849221752053E-22" iyy="5.73960989932837E-06" iyz="-8.43277392565816E-22" izz="1.07733604168284E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar1_back_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar1_back_right_pivot">
-    </link>
-    <link name="${prefix}bar2_back_right">
-      <inertial>
-        <origin xyz="0.033978401703696 0.0310075509781494 0.00249999999999974" rpy="0 0 0"/>
-        <mass value="0.0105010102633798"/>
-        <inertia ixx="5.07750472693009E-06" ixy="-5.01950408025556E-06" ixz="-2.03690201844286E-21" iyy="5.73960989932898E-06" iyz="-2.01367005459732E-21" izz="1.07733604168283E-05"/>
-      </inertial>
-      <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/bar2_back_right.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
-      </visual>
-    </link>
-    <link name="${prefix}bar2_back_right_pivot">
     </link>
     <link name="${prefix}lift_link">
       <inertial>
-        <origin xyz="-9.37010239009259E-17 6.17838764671444E-16 0.00578440190069766" rpy="0 0 0"/>
-        <mass value="0.395241194912214"/>
-        <inertia ixx="0.00859776795504631" ixy="2.81406844390508E-18" ixz="1.83372734384748E-18" iyy="0.00182878805013723" iyz="9.07083694915163E-18" izz="0.0103772362248568"/>
+        <origin xyz="9.34505521e-07 0.00216501794 -0.0155950414" rpy="0 0 0"/>
+        <mass value="1.00360451"/>
+        <inertia ixx="0.00136717044" ixy="-5.49524641e-08" ixz="0" iyy="7.7102693e-05" iyz="2.49293368e-08" izz="0.00140501796"/>
+      </inertial>
+      <visual>
+        <origin xyz="0.135 -0.0594999974 -0.0120377457" rpy="-1.57079633 2.82041345e-09 1.57079633"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_platform.STL"/></geometry>
+        <material name="lift_silver"/>
+      </visual>
+      <!-- Only the platform collides: a flat box flush with the top surface, so the rack contact is stable. -->
+      <collision>
+        <origin xyz="0 0 -0.01" rpy="0 0 0"/>
+        <geometry><box size="0.388 0.171 0.02"/></geometry>
+      </collision>
+    </link>
+    <link name="${prefix}lift_slider_l">
+      <inertial>
+        <origin xyz="-0.00986499669 0.31 -2.66163188e-05" rpy="0 0 0"/>
+        <mass value="0.144624817"/>
+        <inertia ixx="5.20600232e-05" ixy="0" ixz="1.24653591e-08" iyy="2.49400693e-05" iyz="6.17557423e-12" izz="3.6980059e-05"/>
+      </inertial>
+      <visual>
+        <origin xyz="0.0166 0 1.06731937e-07" rpy="0 0 0"/>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_slider_l.STL"/></geometry>
+        <material name="lift_silver"/>
+      </visual>
+    </link>
+    <link name="${prefix}lift_slider_r">
+      <inertial>
+        <origin xyz="-0.0264649967 -0.31 -2.65829224e-05" rpy="0 0 0"/>
+        <mass value="0.144624817"/>
+        <inertia ixx="5.20600232e-05" ixy="0" ixz="1.24653591e-08" iyy="2.49400693e-05" iyz="0" izz="3.6980059e-05"/>
       </inertial>
       <visual>
         <origin xyz="0 0 0" rpy="0 0 0"/>
-        <geometry><mesh filename="file://$(find amr_description)/meshes/lift_v2/table_link.STL"/></geometry>
-        <material name="lift_silver"><color rgba="0.79 0.82 0.93 1"/></material>
+        <geometry><mesh filename="file://$(find amr_description)/meshes/scissor_lift/lift_slider_r.STL"/></geometry>
+        <material name="lift_silver"/>
       </visual>
-      <collision>
-        <origin xyz="0 0 0.014" rpy="0 0 0"/>
-        <geometry><box size="0.20 0.467 0.028"/></geometry>
-      </collision>
     </link>
-    <joint name="${prefix}joint_lead_screw_left" type="fixed">
-      <origin xyz="0 0.1618 0.036" rpy="1.5708 -1.5708 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}lead_screw_left"/>
-    </joint>
-    <joint name="${prefix}joint_nut_left" type="fixed">
-      <origin xyz="0 0.121485 0.036" rpy="1.5708 -1.5708 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}nut_left"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_left_y" type="fixed">
-      <origin xyz="-0.0795 0.17673249 0.07145525" rpy="0 0 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}center_front_left_y_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_left_z" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_left_y_link"/>
-      <child link="${prefix}center_front_left_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_left_bar2" type="fixed">
-      <origin xyz="-0.005 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_left_link"/>
-      <child link="${prefix}center_front_left_bar2_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_left_y" type="fixed">
-      <origin xyz="0.0795 0.17673249 0.07145525" rpy="0 0 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}center_back_left_y_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_left_z" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_left_y_link"/>
-      <child link="${prefix}center_back_left_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_left_bar2" type="fixed">
-      <origin xyz="0.005 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_left_link"/>
-      <child link="${prefix}center_back_left_bar2_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_right_y" type="fixed">
-      <origin xyz="-0.0795 -0.17673249 0.07145525" rpy="0 0 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}center_front_right_y_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_right_z" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_right_y_link"/>
-      <child link="${prefix}center_front_right_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_front_right_bar2" type="fixed">
-      <origin xyz="-0.005 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_right_link"/>
-      <child link="${prefix}center_front_right_bar2_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_right_y" type="fixed">
-      <origin xyz="0.0795 -0.17673249 0.07145525" rpy="0 0 0"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}center_back_right_y_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_right_bar2" type="fixed">
-      <origin xyz="0.005001 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_right_link"/>
-      <child link="${prefix}center_back_right_bar2_link"/>
-    </joint>
-    <joint name="${prefix}joint_center_back_right_z" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_right_y_link"/>
-      <child link="${prefix}center_back_right_link"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_front_left" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_left_link"/>
-      <child link="${prefix}bar1_front_left_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_front_left_mesh" type="fixed">
-      <origin xyz="0.0025 -0.01705 -0.042724" rpy="-1.570796 -0.811374 1.570796"/>
-      <parent link="${prefix}bar1_front_left_pivot"/>
-      <child link="${prefix}bar1_front_left"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_front_left" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_left_bar2_link"/>
-      <child link="${prefix}bar2_front_left_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_front_left_mesh" type="fixed">
-      <origin xyz="0.0025 0.01705 -0.042724" rpy="1.570796 -0.811374 -1.570796"/>
-      <parent link="${prefix}bar2_front_left_pivot"/>
-      <child link="${prefix}bar2_front_left"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_back_left" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_left_link"/>
-      <child link="${prefix}bar1_back_left_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_back_left_mesh" type="fixed">
-      <origin xyz="-0.0025 -0.01705 -0.042724" rpy="1.570796 -0.811374 1.570796"/>
-      <parent link="${prefix}bar1_back_left_pivot"/>
-      <child link="${prefix}bar1_back_left"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_back_left" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_left_bar2_link"/>
-      <child link="${prefix}bar2_back_left_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_back_left_mesh" type="fixed">
-      <origin xyz="0.0025 0.041781 -0.019246" rpy="1.570796 -0.811374 -1.570796"/>
-      <parent link="${prefix}bar2_back_left_pivot"/>
-      <child link="${prefix}bar2_back_left"/>
-    </joint>
-    <joint name="${prefix}joint_lead_screw_right" type="fixed">
-      <origin xyz="0 -0.1618 0.036" rpy="1.5708 0 3.1416"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}lead_screw_right"/>
-    </joint>
-    <joint name="${prefix}joint_nut_right" type="fixed">
-      <origin xyz="0 -0.117585 0.036" rpy="1.5708 0 3.1416"/>
-      <parent link="${prefix}lift_base_link"/>
-      <child link="${prefix}nut_right"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_front_right" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_right_link"/>
-      <child link="${prefix}bar1_front_right_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_front_right_mesh" type="fixed">
-      <origin xyz="0.0025 0.01705 -0.042724" rpy="1.570796 -0.811374 -1.570796"/>
-      <parent link="${prefix}bar1_front_right_pivot"/>
-      <child link="${prefix}bar1_front_right"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_front_right" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_front_right_bar2_link"/>
-      <child link="${prefix}bar2_front_right_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_front_right_mesh" type="fixed">
-      <origin xyz="0.0025 -0.01705 -0.042724" rpy="-1.570796 -0.811374 1.570796"/>
-      <parent link="${prefix}bar2_front_right_pivot"/>
-      <child link="${prefix}bar2_front_right"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_back_right" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_right_link"/>
-      <child link="${prefix}bar1_back_right_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar1_back_right_mesh" type="fixed">
-      <origin xyz="-0.0025 0.01705 -0.042724" rpy="-1.570796 -0.811374 -1.570796"/>
-      <parent link="${prefix}bar1_back_right_pivot"/>
-      <child link="${prefix}bar1_back_right"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_back_right" type="fixed">
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <parent link="${prefix}center_back_right_bar2_link"/>
-      <child link="${prefix}bar2_back_right_pivot"/>
-    </joint>
-    <joint name="${prefix}joint_bar2_back_right_mesh" type="fixed">
-      <origin xyz="-0.0025 -0.01705 -0.042724" rpy="1.570796 -0.811374 1.570796"/>
-      <parent link="${prefix}bar2_back_right_pivot"/>
-      <child link="${prefix}bar2_back_right"/>
-    </joint>
 
-    <!-- The ONE actuated joint: raises the table (lift_link).  Origin/axis
-         copied from the CAD's joint_table_link so the platform sits correctly;
-         positive command = up. -->
+    <joint name="${prefix}lift_screw_joint" type="revolute">
+      <origin xyz="0 0.017081374 0.072" rpy="-1.57079633 1.57079633 0"/>
+      <parent link="${prefix}lift_base_link"/>
+      <child link="${prefix}lift_screw"/>
+      <axis xyz="0 0 -1"/>
+      <limit lower="0" upper="69.1150384" effort="1" velocity="2000"/>
+    </joint>
+    <joint name="${prefix}lift_arm_b_joint" type="revolute">
+      <origin xyz="-0.196 -0.028 0.029" rpy="-1.57079633 1.35668869 1.57079633"/>
+      <parent link="${prefix}lift_base_link"/>
+      <child link="${prefix}lift_arm_b"/>
+      <axis xyz="0 0 -1"/>
+      <limit lower="0" upper="1.00908951" effort="50" velocity="50"/>
+    </joint>
+    <joint name="${prefix}lift_arm_f_joint" type="revolute">
+      <origin xyz="-0.006052 -0.0622062963 -0.076" rpy="-3.14159265 0 2.09599557"/>
+      <parent link="${prefix}lift_arm_b"/>
+      <child link="${prefix}lift_arm_f"/>
+      <axis xyz="0 0 1"/>
+      <limit lower="-2.01817902" upper="0" effort="50" velocity="50"/>
+    </joint>
+    <joint name="${prefix}lift_carriage_joint" type="revolute">
+      <origin xyz="-0.0625 0 0.12" rpy="-1.57079633 0 -1.25970473"/>
+      <parent link="${prefix}lift_arm_f"/>
+      <child link="${prefix}lift_carriage"/>
+      <axis xyz="0 -1 0"/>
+      <limit lower="0" upper="1.00908951" effort="50" velocity="50"/>
+    </joint>
+    <joint name="${prefix}lift_slider_joint" type="revolute">
+      <origin xyz="-0.012104 -0.124412593 -0.041" rpy="-1.57079633 0 -2.92748502"/>
+      <parent link="${prefix}lift_arm_b"/>
+      <child link="${prefix}lift_slider_l"/>
+      <axis xyz="0 1 0"/>
+      <limit lower="-1.00908951" upper="0" effort="50" velocity="50"/>
+    </joint>
+    <joint name="${prefix}lift_slider_r_joint" type="fixed">
+      <origin xyz="0.0166 0.31 -1.03196164e-06" rpy="0 0 0"/>
+      <parent link="${prefix}lift_slider_l"/>
+      <child link="${prefix}lift_slider_r"/>
+    </joint>
     <joint name="${prefix}lift_joint" type="prismatic">
-      <origin xyz="0 0 0.11956" rpy="3.1416 0 3.1416"/>
+      <origin xyz="0 0.0315 0.1023" rpy="0 0 0"/>
       <parent link="${prefix}lift_base_link"/>
       <child link="${prefix}lift_link"/>
-      <axis xyz="0 0 -1"/>
-      <limit lower="0" upper="${lift_range}" effort="200" velocity="0.20"/>
+      <axis xyz="0 0 1"/>
+      <limit lower="0" upper="${lift_range}" effort="200" velocity="${lift_speed}"/>
       <dynamics damping="15.0" friction="2.0"/>
     </joint>
 
@@ -432,17 +223,13 @@
       </actuator>
     </transmission>
 
-    <!-- High friction on the table so the carried rack doesn't slip -->
+    <!-- High friction on the platform so the carried rack doesn't slip -->
     <gazebo reference="${prefix}lift_link">
-      <material>Gazebo/Grey</material>
       <collision>
         <surface>
           <friction><ode><mu>10.0</mu><mu2>10.0</mu2></ode></friction>
         </surface>
       </collision>
-    </gazebo>
-    <gazebo reference="${prefix}lift_base_link">
-      <material>Gazebo/DarkGrey</material>
     </gazebo>
 
   </xacro:macro>

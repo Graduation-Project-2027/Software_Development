@@ -43,5 +43,29 @@
         <topic>lift_joint/cmd_pos</topic>
     </plugin>
   </gazebo>
+
+  <!-- Scissor linkage (screw, arms, carriage, sliders).  Gazebo only moves the
+       platform (lift_joint, above); these passive joints follow it through
+       position commands from amr_description/lift_joint_states.py
+       (sim_commands:=true), bridged in amr_bringup/config/gz_bridge.yaml.
+       Velocity mode: no PID to tune, moves to the target at up to cmd_max.
+       They are deliberately not in the JointStatePublisher above: the node
+       publishes their exact values, a second source would make TF jitter. -->
+  <xacro:macro name="lift_follower" params="joint cmd_max">
+    <gazebo>
+      <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
+        <joint_name>$(arg prefix)${joint}</joint_name>
+        <use_velocity_commands>true</use_velocity_commands>
+        <cmd_max>${cmd_max}</cmd_max>
+        <cmd_min>-${cmd_max}</cmd_min>
+        <topic>lift_sim/$(arg prefix)${joint}/cmd_pos</topic>
+      </plugin>
+    </gazebo>
+  </xacro:macro>
+  <xacro:lift_follower joint="lift_screw_joint" cmd_max="2000"/>
+  <xacro:lift_follower joint="lift_arm_b_joint" cmd_max="50"/>
+  <xacro:lift_follower joint="lift_arm_f_joint" cmd_max="50"/>
+  <xacro:lift_follower joint="lift_carriage_joint" cmd_max="50"/>
+  <xacro:lift_follower joint="lift_slider_joint" cmd_max="50"/>
   <!-- 2.5.1 End -->
 </robot>

@@ -12,4 +12,10 @@ install(
     DESTINATION share/${PROJECT_NAME}/
 )
 
+install(
+    PROGRAMS scripts/lift_joint_states.py
+    DESTINATION lib/${PROJECT_NAME}
+    RENAME lift_joint_states
+)
+
 ament_package()

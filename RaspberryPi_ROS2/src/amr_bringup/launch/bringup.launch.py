@@ -57,6 +57,15 @@ def generate_launch_description():
         parameters=[{"robot_description": robot_description, "use_sim_time": sim}],
     )
 
+    # Scissor lift: arms, carriage, sliders and screw follow lift_joint (closed
+    # loop, not expressible as URDF mimics). In sim it also drives them in Gazebo.
+    lift_joint_states = Node(
+        package="amr_description",
+        executable="lift_joint_states",
+        output="screen",
+        parameters=[{"sim_commands": sim, "use_sim_time": sim}],
+    )
+
     ekf = Node(
         package="robot_localization",
         executable="ekf_node",
@@ -124,6 +133,7 @@ def generate_launch_description():
 
     return LaunchDescription(args + [
         robot_state_publisher,
+        lift_joint_states,
         ekf,
         hardware,
         gz_resource_path,

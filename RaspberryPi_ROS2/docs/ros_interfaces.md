@@ -11,11 +11,20 @@ map ──(slam_toolbox)──> odom ──(EKF)──> base_footprint ──> b
                                                                       ├─> imu_link
                                                                       ├─> {left,right}_wheel_link   (drive wheels)
                                                                       ├─> {front,back}_{left,right}_caster_link
-                                                                      └─> lift_base_link ─> ... ─> lift_link
+                                                                      └─> lift_base_link ─┬─> lift_link  (platform, lift_joint)
+                                                                                          ├─> lift_screw
+                                                                                          └─> lift_arm_b ─> lift_arm_f ─> lift_carriage
+                                                                                               └─> lift_slider_l ─> lift_slider_r
 ```
 
 `robot_state_publisher` publishes everything below `base_footprint` from the URDF and
-`/joint_states` (wheels: CAN bridge or Gazebo; lift: Gazebo, later the lift controller).
+`/joint_states` (wheels: CAN bridge or Gazebo; `lift_joint`: Gazebo or the CAN bridge).
+
+The scissor lift is a closed loop driven by one motor. Only `lift_joint` (platform height,
+metres) is commanded and measured. `amr_description/lift_joint_states` reads it from
+`/joint_states` and publishes the screw, arm, carriage and slider angles that go with it
+(exact `asin`/`acos` relations, which URDF `<mimic>` cannot express). In simulation it also
+sends them to Gazebo on `/lift_sim/<joint>/cmd_pos`, so the linkage moves there too.
 
 ## Topics
 

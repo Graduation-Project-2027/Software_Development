@@ -82,7 +82,7 @@ rosdep update --rosdistro=jazzy
 ROSDEP_ARGS=(--from-paths "${SCRIPT_DIR}/src" --ignore-src -r -y)
 if ! $SIM; then
     # Simulation / desktop-only keys: keep Gazebo and RViz off the robot.
-    ROSDEP_ARGS+=(--skip-keys "ros_gz_sim ros_gz_bridge rviz2 urdf_launch")
+    ROSDEP_ARGS+=(--skip-keys "ros_gz_sim ros_gz_bridge rviz2 joint_state_publisher_gui")
 fi
 rosdep install "${ROSDEP_ARGS[@]}"
 echo "  ✓ rosdep dependencies resolved"

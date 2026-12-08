@@ -51,7 +51,7 @@ mission_manager:
     inflation_radius_carrying: 0.25
 
     # ── Transport task timing ─────────────────────────────────────────
-    lift_height: 0.05         # lift target — matches URDF lift_range (new 5 cm stroke)
+    lift_height: 0.05         # lift target [m]; scissor lift stroke is 0.0828 (URDF lift_range), keep below ~0.063 until the coupler clearance is measured
     lift_wait_time: 6.0       # seconds to wait after sending lift command (simulation; the real lift reports when it is there)
     lift_timeout: 40.0        # real lift: longest time to reach a height, homing included
     costmap_settle_time: 1.0  # seconds to wait after carrying mode switch

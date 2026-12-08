@@ -1,45 +1,52 @@
+"""Show the robot model in RViz with joint sliders.
+
+    ros2 launch amr_description display_urdf.launch.py
+
+The scissor lift is a closed loop: move the `lift_joint` slider and the arms,
+carriage, sliders and screw follow (lift_joint_states, passthrough mode). The
+GUI also shows sliders for those passive joints; they are overridden, ignore them.
+"""
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
-    
-    # Set urdf package path, replace it with your package
-    pkg_urdf_path = FindPackageShare('amr_description')
-    default_rviz_config_path = PathJoinSubstitution([pkg_urdf_path, 'rviz', 'urdf_config.rviz'])
+    pkg = FindPackageShare('amr_description')
+    gui = LaunchConfiguration('gui')
 
-    # Show joint state publisher GUI for joints
-    gui_arg = DeclareLaunchArgument(name='gui', default_value='true', choices=['true', 'false'],
-                                    description='Flag to enable joint_state_publisher_gui')
-    
-    # RViz config file path
-    rviz_arg = DeclareLaunchArgument(name='rvizconfig', default_value=default_rviz_config_path,
-                                    description='Absolute path to rviz config file')
-    
+    args = [
+        DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false'],
+                              description='Use joint_state_publisher_gui (sliders)'),
+        DeclareLaunchArgument('rvizconfig',
+                              default_value=PathJoinSubstitution([pkg, 'rviz', 'urdf_config.rviz']),
+                              description='Absolute path to rviz config file'),
+        DeclareLaunchArgument('model', default_value='robot.urdf.xacro',
+                              description='Name of the URDF description to load'),
+    ]
 
-    # URDF model path within your package
-    model_arg = DeclareLaunchArgument(
-        'model', default_value='robot.urdf.xacro',
-        description='Name of the URDF description to load'
-    )
+    robot_description = ParameterValue(
+        Command(['xacro ', PathJoinSubstitution([pkg, 'urdf', 'urdf', LaunchConfiguration('model')])]),
+        value_type=str)
 
-    # Use built-in ROS2 URDF launch package with our own arguments
-    urdf = IncludeLaunchDescription(
-        PathJoinSubstitution([FindPackageShare('urdf_launch'), 'launch', 'display.launch.py']),
-        launch_arguments={
-            'urdf_package': 'amr_description',
-            'urdf_package_path': PathJoinSubstitution(['urdf', 'urdf', LaunchConfiguration('model')]),
-            'rviz_config': LaunchConfiguration('rvizconfig'),
-            'jsp_gui': LaunchConfiguration('gui')}.items()
-    )
+    # The slider GUI publishes on joint_states_gui; lift_joint_states adds the
+    # exact linkage angles and republishes everything on joint_states.
+    jsp_remap = [('joint_states', 'joint_states_gui')]
+    jsp_params = [{'robot_description': robot_description}]
 
-    launchDescriptionObject = LaunchDescription()
-
-    launchDescriptionObject.add_action(gui_arg)
-    launchDescriptionObject.add_action(rviz_arg)
-    launchDescriptionObject.add_action(model_arg)
-    launchDescriptionObject.add_action(urdf)
-
-    return launchDescriptionObject
+    return LaunchDescription(args + [
+        Node(package='robot_state_publisher', executable='robot_state_publisher',
+             parameters=[{'robot_description': robot_description}]),
+        Node(package='joint_state_publisher_gui', executable='joint_state_publisher_gui',
+             remappings=jsp_remap, parameters=jsp_params, condition=IfCondition(gui)),
+        Node(package='joint_state_publisher', executable='joint_state_publisher',
+             remappings=jsp_remap, parameters=jsp_params, condition=UnlessCondition(gui)),
+        Node(package='amr_description', executable='lift_joint_states',
+             parameters=[{'input_topic': 'joint_states_gui', 'passthrough': True}]),
+        Node(package='rviz2', executable='rviz2', output='screen',
+             arguments=['-d', LaunchConfiguration('rvizconfig')]),
+    ])
