@@ -159,8 +159,21 @@ comparing `/odom`: a wrong distance means a wrong radius, a wrong angle means a 
 
 ## 3. Lidars (RPLidar A1M8)
 
-- **Ports**: `ttyUSB0/1` depend on plug-in order. Use the stable paths from
-  `ls -l /dev/serial/by-path/` as `serial_port` in `hardware.yaml`.
+- **Ports**: the drivers open `/dev/lidar_front` and `/dev/lidar_rear`, which follow each lidar in
+  any USB port. Our CP2102 adapters all report USB serial `0001`, so udev can't tell them apart by
+  USB data; `scripts/lidar-id` asks the lidar head for its own serial number instead
+  (`scripts/99-amr-lidar.rules`). `setup_pi_hardware.sh` installs both. Name each lidar once:
+
+  ```bash
+  lidar-id --show                                                    # serial and port of each lidar
+  sudo bash scripts/setup_pi_hardware.sh --lidar <SERIAL> front      # and the other one: rear
+  ```
+
+  To find out which serial is the front one, unplug the rear lidar and run `lidar-id --show`.
+  Stop the stack first: `lidar-id` can't read a port the driver has open.
+- **USB current**: two A1M8s are more than the 600 mA a Pi 5 gives its USB ports by default (the
+  kernel logs `over-current` and `failed set request ... -110`, and the lidars stop answering).
+  `setup_pi_hardware.sh` sets `usb_max_current_enable=1`; reboot after running it.
 - **Mounting**: the URDF places the front lidar at (0.29, 0, 0.15) m from `base_link` and the rear
   one at (-0.29, 0, 0.15) m rotated 180°. Measure the real positions and update the two
   `lidar_sensor` blocks in `amr_description/urdf/urdf/robot.urdf.xacro`.

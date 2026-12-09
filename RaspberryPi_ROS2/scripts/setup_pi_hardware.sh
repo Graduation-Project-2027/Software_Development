@@ -9,7 +9,14 @@
 # What it does (safe to run again):
 #   1. /boot/firmware/config.txt: SPI + the MCP2515 overlay (can0), I2C (IMU), full USB current
 #   2. can0.service: brings can0 up at boot with an explicit bit timing
-#   3. reminds you to reboot
+#   3. lidars: /dev/lidar_front and /dev/lidar_rear by each lidar's own serial
+#      number, in any USB port (udev + lidar-id); ModemManager off
+#   4. reminds you to reboot
+#
+# Name the lidars once, after the reboot:
+#   sudo bash scripts/setup_pi_hardware.sh --lidar SERIAL front
+#   sudo bash scripts/setup_pi_hardware.sh --lidar SERIAL rear
+#   lidar-id --show                     # which serial is in which port, and its name
 #
 # Why an explicit bit timing: the hoverboard board has no crystal (internal RC oscillator,
 # up to ~2 % off). The kernel's default timing uses a synchronisation jump width of 1 time
@@ -24,6 +31,10 @@ OSCILLATOR=16000000
 BITRATE=1000000
 INTERRUPT=25
 USB=false
+LIDAR_SERIAL=""
+LIDAR_ROLE=""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIDAR_CONF=/etc/amr/lidars.conf
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,7 +42,8 @@ while [ $# -gt 0 ]; do
         --bitrate)    BITRATE="$2"; shift 2 ;;
         --interrupt)  INTERRUPT="$2"; shift 2 ;;
         --usb)        USB=true; shift ;;
-        -h|--help)    sed -n '2,20p' "$0"; exit 0 ;;
+        --lidar)      LIDAR_SERIAL="${2^^}"; LIDAR_ROLE="$3"; shift 3 ;;
+        -h|--help)    sed -n '2,27p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
@@ -39,6 +51,25 @@ done
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run with sudo: sudo bash $0 $*"
     exit 1
+fi
+
+# ── Name one lidar and stop ───────────────────────────────────────────
+if [ -n "$LIDAR_SERIAL" ]; then
+    if ! [[ "$LIDAR_SERIAL" =~ ^[0-9A-F]{32}$ ]] || ! [[ "$LIDAR_ROLE" =~ ^[a-z0-9_]+$ ]]; then
+        echo "Usage: --lidar SERIAL ROLE   (32 hex digits from 'lidar-id --show'; role like front or rear)"
+        exit 1
+    fi
+    mkdir -p "$(dirname "$LIDAR_CONF")"
+    touch "$LIDAR_CONF"
+    # One line per serial and per role.
+    sed -i -E "/^${LIDAR_SERIAL}[[:space:]]/d; /^[0-9A-F]{32}[[:space:]]+${LIDAR_ROLE}([[:space:]]|$)/d" "$LIDAR_CONF"
+    echo "${LIDAR_SERIAL} ${LIDAR_ROLE}" >> "$LIDAR_CONF"
+    udevadm control --reload
+    udevadm trigger --action=add --subsystem-match=tty --sysname-match='ttyUSB*'
+    udevadm settle
+    echo "  ✓ ${LIDAR_SERIAL} is /dev/lidar_${LIDAR_ROLE}"
+    ls -l /dev/lidar_* 2>/dev/null || true
+    exit 0
 fi
 
 # ── Bit timing (same layouts as Blackpill_CAN_Software/lib/MCP2515) ───
@@ -129,10 +160,30 @@ if ip link show can0 > /dev/null 2>&1; then
     systemctl restart can0.service && echo "  ✓ can0 is up" || echo "  ! can0 did not come up: journalctl -u can0"
 fi
 
+# ── 3. Lidars by their own serial number ─────────────────────────────
+install -D -m 0755 "${SCRIPT_DIR}/lidar-id" /usr/local/lib/amr/lidar-id
+ln -sf /usr/local/lib/amr/lidar-id /usr/local/bin/lidar-id
+install -m 0644 "${SCRIPT_DIR}/99-amr-lidar.rules" /etc/udev/rules.d/99-amr-lidar.rules
+mkdir -p "$(dirname "$LIDAR_CONF")"
+if [ ! -f "$LIDAR_CONF" ]; then
+    cat > "$LIDAR_CONF" <<'EOF'
+# RPLidar serial number -> name, for /dev/lidar_<name> (see scripts/99-amr-lidar.rules).
+# Add a line with:  sudo bash scripts/setup_pi_hardware.sh --lidar SERIAL front
+EOF
+fi
+# The robot has no modem, and ModemManager probing a lidar port can wedge it.
+if systemctl list-unit-files ModemManager.service > /dev/null 2>&1; then
+    systemctl disable --now ModemManager.service > /dev/null 2>&1 || true
+    systemctl mask ModemManager.service > /dev/null 2>&1 || true
+fi
+udevadm control --reload
+echo "  ✓ lidar naming installed (/dev/lidar_<name>, names in ${LIDAR_CONF}); ModemManager off"
+
 echo ""
 echo "  Reboot to load the overlay:  sudo reboot"
 echo "  Then check:"
 echo "    ip -details link show can0      # state ERROR-ACTIVE, the timing above"
 echo "    candump can0                    # 0x011 from the body controller, 0x181/0x281/0x381 from the drive"
 echo "    sudo i2cdetect -y 1             # 68 = MPU9250"
+echo "    lidar-id --show                 # each lidar's serial; name them with --lidar SERIAL front|rear"
 echo "═══════════════════════════════════════════════════════════════"

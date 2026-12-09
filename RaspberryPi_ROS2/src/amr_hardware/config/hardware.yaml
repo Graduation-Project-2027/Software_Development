@@ -3,11 +3,11 @@
 # Setup and wiring: docs/hardware.md.
 
 # ── RPLidar A1M8 x2 (rplidar_ros) ───────────────────────────────────────
-# ttyUSB numbering depends on plug-in order: pin the ports with
-# /dev/serial/by-path/... or udev symlinks (docs/hardware.md).
+# /dev/lidar_front and /dev/lidar_rear follow each lidar's own serial number in
+# any USB port (scripts/setup_pi_hardware.sh, docs/hardware.md "Lidars").
 /front_lidar/rplidar:
   ros__parameters:
-    serial_port: /dev/ttyUSB0
+    serial_port: /dev/lidar_front
     serial_baudrate: 115200        # A1M8
     frame_id: laser_frame          # front lidar link in the URDF
     angle_compensate: true
@@ -16,7 +16,7 @@
 
 /rear_lidar/rplidar:
   ros__parameters:
-    serial_port: /dev/ttyUSB1
+    serial_port: /dev/lidar_rear
     serial_baudrate: 115200
     frame_id: laser_rear_frame     # rear lidar link in the URDF
     angle_compensate: true

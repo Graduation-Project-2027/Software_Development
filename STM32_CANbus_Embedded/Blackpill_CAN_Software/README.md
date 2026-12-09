@@ -161,6 +161,9 @@ Open any serial terminal on the Blackpill's USB port; the baud rate does not mat
 | `log rx` / `log all` / `log off` | Trace received, or all, CAN frames |
 | `send ID B0 … B7` | Send a standard frame, in hex, for example `send 010 01` |
 | `selftest` | MCP2515 loopback test (bus traffic paused for a few ms) |
+| `hbtest` | Hoverboard link check, about 5 s: frames received, then e-stop on/off and a 0 rpm command to prove it hears us. Motors never move |
+| `canscan` | Listens at every bitrate without sending and counts the hoverboard frames at each: finds a bitrate mismatch |
+| `hbdrive L R [ms]` | Wheels at L / R rpm (+ = robot forward, at most 80) for ms (default 2000), then 0 and a report of steps, speed and current per wheel. Wheels off the ground |
 | `lamptest` | All three lights on for 3 s and one beep |
 | `lift` | Lift state, raw encoder counts, limit switches, duty |
 | `lift home` / `lift stop` / `lift up` / `lift down` / `lift 25` | Home, stop, or go to a height in mm |

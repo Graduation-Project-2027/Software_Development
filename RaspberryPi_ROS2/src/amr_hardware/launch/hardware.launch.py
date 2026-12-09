@@ -17,7 +17,9 @@ def generate_launch_description():
     return LaunchDescription([
         Node(
             package="rplidar_ros",
-            executable="rplidar_node",
+            executable="rplidar_composition",   # the only driver node the Jazzy package ships
+            respawn=True,           # an A1M8 sometimes times out on start-up: try again
+            respawn_delay=3.0,
             name="rplidar",
             namespace="front_lidar",
             parameters=[config],
@@ -26,7 +28,9 @@ def generate_launch_description():
         ),
         Node(
             package="rplidar_ros",
-            executable="rplidar_node",
+            executable="rplidar_composition",   # the only driver node the Jazzy package ships
+            respawn=True,           # an A1M8 sometimes times out on start-up: try again
+            respawn_delay=3.0,
             name="rplidar",
             namespace="rear_lidar",
             parameters=[config],

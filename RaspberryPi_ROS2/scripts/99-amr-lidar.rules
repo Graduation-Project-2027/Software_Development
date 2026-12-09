@@ -1,0 +1,23 @@
+# RPLidars on CP210x USB adapters (installed by setup_pi_hardware.sh).
+#
+# Our adapters all report USB serial 0001, so they are named by the lidar's
+# own serial number instead (lidar-id asks the lidar head for it). Each lidar
+# keeps its name in any USB port:  /dev/lidar_front, /dev/lidar_rear.
+# Roles: /etc/amr/lidars.conf. Unknown lidars get /dev/lidar_<serial>.
+
+ACTION!="add", GOTO="amr_lidar_end"
+SUBSYSTEM!="tty", GOTO="amr_lidar_end"
+KERNEL!="ttyUSB[0-9]*", GOTO="amr_lidar_end"
+# USB vendor/product live on a parent device: match them with == (a "!=" here matches the tty
+# itself, which has neither, and would skip every lidar).
+ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GOTO="amr_lidar_name"
+GOTO="amr_lidar_end"
+
+LABEL="amr_lidar_name"
+# ModemManager sends AT commands to every new serial port; a lidar takes them badly.
+ENV{ID_MM_DEVICE_IGNORE}="1"
+MODE="0660", GROUP="dialout"
+IMPORT{program}="/usr/local/lib/amr/lidar-id %k"
+ENV{LIDAR_ROLE}=="?*", SYMLINK+="lidar_$env{LIDAR_ROLE}"
+
+LABEL="amr_lidar_end"

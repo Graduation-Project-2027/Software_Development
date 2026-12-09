@@ -148,6 +148,9 @@ void printHelp() {
     reply("  log off|rx|all      trace received (rx) or all CAN frames\r\n");
     reply("  send ID [B0..B7]    send a standard frame, hex: send 010 01\r\n");
     reply("  selftest            MCP2515 loopback test (bus traffic paused for a few ms)\r\n");
+    reply("  hbdrive L R [ms]    wheels at L / R rpm (max 80) for ms (default 2000), then a report. Wheels off the ground!\r\n");
+    reply("  canscan             listen at every bitrate without sending: finds the hoverboard's real bitrate\r\n");
+    reply("  hbtest              check the hoverboard link both ways (motors stay at 0 rpm)\r\n");
     reply("  lamptest            all lights on for 3 s and one beep (wiring check)\r\n");
     reply("  lift                lift state, encoder counts, limit switches\r\n");
     reply("  lift home|stop|up|down|MM   home, stop, or go to a height in mm\r\n");
@@ -194,6 +197,282 @@ void cmdLift(char **argv, int argc, uint32_t now) {
         if (*end || mm < 0 || mm > LIFT_TRAVEL_MM) reply("usage: lift [raw|home|stop|up|down|jog DUTY|MM]   (0..%d mm)\r\n", LIFT_TRAVEL_MM);
         else { liftHw::goToTenthMm((uint16_t)(mm * 10 + 0.5)); reply("going to %s mm\r\n", a); }
     }
+}
+
+// ---------------------------------------------------------------- bitrate scan ("canscan")
+// Listens at each bitrate in listen-only mode: nothing is sent, no ACKs, no error frames, so a node at
+// another bitrate is not disturbed and our error counters cannot hide anything. Counts clean frames and
+// which IDs they carry. Blocks ~1.2 s per bitrate (the MCU watchdog is fed; the safety loop pauses).
+void cmdCanScan() {
+    static const uint32_t RATES[] = {1000000, 800000, 500000, 250000, 125000, 100000};
+    reply("listen-only scan, %lu MHz crystal. The safety loop pauses for about 8 s.\r\n",
+          (unsigned long)(MCP2515_CRYSTAL_HZ / 1000000));
+    for (uint32_t br : RATES) {
+        CanTiming t;
+        if (!MCP2515::computeTiming(MCP2515_CRYSTAL_HZ, br, t)) {
+            reply("  %7lu bit/s: not reachable with this crystal\r\n", (unsigned long)br);
+            continue;
+        }
+        if (app::can.begin(MCP2515_CRYSTAL_HZ, br, MCP2515::LISTEN_ONLY) != MCP2515::OK) {
+            reply("  %7lu bit/s: MCP2515 did not enter listen-only mode\r\n", (unsigned long)br);
+            continue;
+        }
+        uint32_t total = 0, hb = 0, ids[4] = {0}, nid = 0;
+        const uint32_t t0 = millis();
+        CanFrame f;
+        while (millis() - t0 < 1200) {
+            IWatchdog.reload();
+            while (app::can.receive(f)) {
+                total++;
+                const uint32_t base = f.id - HOVERBOARD_NODE_ID;
+                if (!f.ext && (base == proto::ID_HB_ODOM_BASE || base == proto::ID_HB_MOTION_BASE ||
+                               base == proto::ID_HB_STATUS_BASE)) hb++;
+                bool seen = false;
+                for (uint32_t i = 0; i < nid; i++) seen |= ids[i] == f.id;
+                if (!seen && nid < 4) ids[nid++] = f.id;
+            }
+        }
+        const uint8_t e = app::can.eflg();
+        reply("  %7lu bit/s: %3lu frames, %3lu from the hoverboard, REC %3u%s   ids", (unsigned long)br,
+              (unsigned long)total, (unsigned long)hb, app::can.rec(), (e & MCP2515::EFLG_RXEP) ? " rx-passive" : "");
+        for (uint32_t i = 0; i < nid; i++) reply(" %03lX", (unsigned long)ids[i]);
+        reply("\r\n");
+    }
+    const MCP2515::Result r = app::can.begin(MCP2515_CRYSTAL_HZ, CAN_BITRATE);
+    reply("back to %lu bit/s, normal mode: %s\r\n", (unsigned long)CAN_BITRATE, r == MCP2515::OK ? "ok" : "FAILED");
+    reply("A row with many hoverboard frames and REC 0 is the hoverboard's real bitrate.\r\n");
+}
+
+// ---------------------------------------------------------------- hoverboard link test ("hbtest")
+// Proves both directions with the motors never commanded above 0 rpm:
+//   1 listen     the board's 0x181 / 0x281 / 0x381 arrive            (hoverboard -> us)
+//   2 e-stop     ESTOP=1 shows up in its status flags, ESTOP=0 clears (us -> hoverboard)
+//   3 command    HB_CMD 0 rpm clears its "command timeout" flag
+// Runs from poll(), so the safety loop and the watchdog keep going.
+enum class Hb : uint8_t { IDLE, LISTEN, ESTOP, RELEASE, COMMAND };
+
+struct HbTest {
+    Hb phase = Hb::IDLE;
+    uint32_t since = 0, lastSend = 0;
+    uint32_t odom = 0, motion = 0, status = 0;
+    uint8_t d[8] = {0};
+    bool sawLatched = false, sawReleased = false, sawCommanded = false;
+} hb_;
+
+constexpr uint32_t HB_LISTEN_MS = 3000, HB_STEP_MS = 700;
+
+void hbFrame(const CanFrame &f) {
+    if (hb_.phase == Hb::IDLE || f.ext || f.rtr) return;
+    if (f.id == proto::ID_HB_ODOM_BASE + HOVERBOARD_NODE_ID) hb_.odom++;
+    else if (f.id == proto::ID_HB_MOTION_BASE + HOVERBOARD_NODE_ID) hb_.motion++;
+    else if (f.id == proto::ID_HB_STATUS_BASE + HOVERBOARD_NODE_ID && f.len == 8) {
+        hb_.status++;
+        memcpy(hb_.d, f.data, 8);
+        const bool latched = f.data[proto::HB_STATUS_FLAGS_BYTE] & proto::HB_STATUS_ESTOP_BIT;
+        if (hb_.phase == Hb::ESTOP && latched) hb_.sawLatched = true;
+        if (hb_.phase == Hb::RELEASE && !latched) hb_.sawReleased = true;
+        if (hb_.phase == Hb::COMMAND && !(f.data[proto::HB_STATUS_FLAGS_BYTE] & 0x02)) hb_.sawCommanded = true;
+    }
+}
+
+void hbStart(uint32_t now) {
+    if (!app::canReady()) {
+        reply("FAIL: the MCP2515 on this board is not answering (SPI wiring or power)\r\n");
+        return;
+    }
+    hb_ = HbTest();
+    hb_.phase = Hb::LISTEN;
+    hb_.since = now;
+    reply("listening for hoverboard node %u for %lu s...\r\n", HOVERBOARD_NODE_ID, (unsigned long)(HB_LISTEN_MS / 1000));
+}
+
+void hbFinish(bool listened) {
+    hb_.phase = Hb::IDLE;
+    if (!listened) {
+        const uint8_t tec = app::can.tec(), rec = app::can.rec();
+        reply("FAIL: nothing received from the hoverboard. TEC %u, REC %u\r\n", tec, rec);
+        if (rec > 0)
+            reply("  something is on the bus but unreadable: bitrate or crystal setting differs, or CANH/CANL swapped\r\n");
+        else
+            reply("  bus silent and nobody acknowledges us: hoverboard powered? VARIANT_CAN flashed? CANH/CANL,\r\n"
+                  "  its transceiver's 5 V and GND, TXD on pin 62 (PB9), RXD on pin 61 (PB8)\r\n");
+        return;
+    }
+    const bool tx = hb_.sawLatched && hb_.sawReleased && hb_.sawCommanded;
+    reply("e-stop latched: %s, released: %s, 0 rpm command accepted: %s\r\n", hb_.sawLatched ? "yes" : "NO",
+          hb_.sawReleased ? "yes" : "NO", hb_.sawCommanded ? "yes" : "NO");
+    if (tx) reply("PASS: both directions work\r\n");
+    else reply("FAIL: we hear the hoverboard but it does not react to us: check its RXD wire (PB8, pin 61)\r\n");
+}
+
+// ---------------------------------------------------------------- wheel test ("hbdrive L R [ms]")
+// Drives the hoverboard's wheels at fixed speeds (rpm, + = robot forward) for a short time, then brings
+// them to 0 and reports what the board measured: speed, DC current and hall steps per wheel.
+// Stops at once if the e-stop latches. Bench use, wheels off the ground.
+struct HbDrive {
+    bool on = false, stopping = false;
+    int16_t cmdL = 0, cmdR = 0;
+    uint32_t since = 0, runMs = 0, lastSend = 0, lastShow = 0;
+    bool haveStart = false;
+    int32_t startL = 0, startR = 0, lastL = 0, lastR = 0;
+    int16_t rpmL = 0, rpmR = 0, peakL = 0, peakR = 0;
+    int16_t curL = 0, curR = 0, peakCurL = 0, peakCurR = 0;
+    uint32_t odomFrames = 0;
+} drv_;
+
+constexpr int16_t DRIVE_MAX_RPM = 80;
+constexpr uint32_t DRIVE_MAX_MS = 5000, DRIVE_STOP_MS = 800;
+constexpr int32_t HALL_STEPS_PER_REV = 90;
+
+int16_t abs16(int16_t v) { return v < 0 ? (int16_t)-v : v; }
+int32_t le32(const uint8_t *p) { return (int32_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24); }
+
+void driveFrame(const CanFrame &f) {
+    if (!drv_.on || f.ext || f.rtr || f.len < 8) return;
+    if (f.id == proto::ID_HB_ODOM_BASE + HOVERBOARD_NODE_ID) {
+        drv_.lastL = le32(&f.data[0]);
+        drv_.lastR = le32(&f.data[4]);
+        if (!drv_.haveStart) {
+            drv_.startL = drv_.lastL;
+            drv_.startR = drv_.lastR;
+            drv_.haveStart = true;
+        }
+        drv_.odomFrames++;
+    } else if (f.id == proto::ID_HB_MOTION_BASE + HOVERBOARD_NODE_ID) {
+        drv_.rpmL = proto::le16(&f.data[0]);
+        drv_.rpmR = proto::le16(&f.data[2]);
+        drv_.curL = proto::le16(&f.data[4]);
+        drv_.curR = proto::le16(&f.data[6]);
+        if (abs16(drv_.rpmL) > abs16(drv_.peakL)) drv_.peakL = drv_.rpmL;
+        if (abs16(drv_.rpmR) > abs16(drv_.peakR)) drv_.peakR = drv_.rpmR;
+        if (abs16(drv_.curL) > abs16(drv_.peakCurL)) drv_.peakCurL = drv_.curL;
+        if (abs16(drv_.curR) > abs16(drv_.peakCurR)) drv_.peakCurR = drv_.curR;
+    }
+}
+
+void sendWheels(int16_t l, int16_t r) {
+    CanFrame f;
+    f.id = proto::ID_HB_CMD_BASE + HOVERBOARD_NODE_ID;
+    f.len = 4;
+    f.data[0] = (uint8_t)l;
+    f.data[1] = (uint8_t)((uint16_t)l >> 8);
+    f.data[2] = (uint8_t)r;
+    f.data[3] = (uint8_t)((uint16_t)r >> 8);
+    app::sendFrame(f);
+}
+
+// Hundredths of an ampere as "1.23".
+void amps(char *buf, size_t n, int16_t centi) {
+    const int v = centi < 0 ? -centi : centi;
+    snprintf(buf, n, "%s%d.%02d", centi < 0 ? "-" : "", v / 100, v % 100);
+}
+
+void wheelLine(const char *name, int16_t cmd, int32_t steps, int16_t peak, int16_t peakCur) {
+    char a[12];
+    amps(a, sizeof a, peakCur);
+    const int32_t turns10 = steps * 10 / HALL_STEPS_PER_REV;
+    const int32_t mag = turns10 < 0 ? -turns10 : turns10;
+    const char *dir = steps > 10 ? "forward (+)" : steps < -10 ? "BACKWARD (-)" : "did not turn";
+    reply("  %-5s commanded %4d rpm: %5ld hall steps (%s%ld.%ld turns) %s, peak %d rpm, peak %s A\r\n", name, cmd,
+          (long)steps, turns10 < 0 ? "-" : "", (long)(mag / 10), (long)(mag % 10), dir, peak, a);
+}
+
+void driveReport() {
+    drv_.on = false;
+    if (drv_.odomFrames == 0) {
+        reply("FAIL: no odometry from the hoverboard during the test (is it on the bus? run hbtest)\r\n");
+        return;
+    }
+    const int32_t dL = drv_.lastL - drv_.startL, dR = drv_.lastR - drv_.startR;
+    reply("result:\r\n");
+    wheelLine("left", drv_.cmdL, dL, drv_.peakL, drv_.peakCurL);
+    wheelLine("right", drv_.cmdR, dR, drv_.peakR, drv_.peakCurR);
+    reply("check by eye: a positive command must turn that wheel so the robot would roll FORWARD.\r\n");
+}
+
+void cmdHbDrive(char **argv, int argc, uint32_t now) {
+    if (argc < 3) {
+        reply("usage: hbdrive LEFT RIGHT [ms]   rpm, + = robot forward, |rpm| <= %d, ms <= %lu. e.g. hbdrive 30 0\r\n",
+              DRIVE_MAX_RPM, (unsigned long)DRIVE_MAX_MS);
+        return;
+    }
+    if (!app::canReady()) { reply("refused: the MCP2515 is not ready\r\n"); return; }
+    if (app::safety.active()) { reply("refused: the e-stop is latched (type release)\r\n"); return; }
+    long l = strtol(argv[1], nullptr, 10), r = strtol(argv[2], nullptr, 10);
+    long ms = argc > 3 ? strtol(argv[3], nullptr, 10) : 2000;
+    if (l > DRIVE_MAX_RPM) l = DRIVE_MAX_RPM;
+    if (l < -DRIVE_MAX_RPM) l = -DRIVE_MAX_RPM;
+    if (r > DRIVE_MAX_RPM) r = DRIVE_MAX_RPM;
+    if (r < -DRIVE_MAX_RPM) r = -DRIVE_MAX_RPM;
+    if (ms < 200) ms = 200;
+    if (ms > (long)DRIVE_MAX_MS) ms = DRIVE_MAX_MS;
+    drv_ = HbDrive();
+    drv_.on = true;
+    drv_.cmdL = (int16_t)l;
+    drv_.cmdR = (int16_t)r;
+    drv_.runMs = (uint32_t)ms;
+    drv_.since = drv_.lastShow = now;
+    reply("driving left %ld rpm, right %ld rpm for %ld ms (estop stops it)...\r\n", l, r, ms);
+}
+
+void drivePoll(uint32_t now) {
+    if (!drv_.on) return;
+    if (app::safety.active()) {
+        sendWheels(0, 0);
+        drv_.on = false;
+        reply("stopped: e-stop latched\r\n");
+        return;
+    }
+    const uint32_t t = now - drv_.since;
+    if (!drv_.stopping && t >= drv_.runMs) drv_.stopping = true;
+    if (now - drv_.lastSend >= 20) {          // 50 Hz, like the Pi's bridge
+        drv_.lastSend = now;
+        if (drv_.stopping) sendWheels(0, 0);
+        else sendWheels(drv_.cmdL, drv_.cmdR);
+    }
+    if (!drv_.stopping && now - drv_.lastShow >= 500) {
+        drv_.lastShow = now;
+        char a[12], b[12];
+        amps(a, sizeof a, drv_.curL);
+        amps(b, sizeof b, drv_.curR);
+        reply("  %2lu.%lu s  rpm L %4d R %4d   current L %s A R %s A\r\n", (unsigned long)(t / 1000),
+              (unsigned long)(t % 1000 / 100), drv_.rpmL, drv_.rpmR, a, b);
+    }
+    if (drv_.stopping && t >= drv_.runMs + DRIVE_STOP_MS) driveReport();
+}
+
+void hbPoll(uint32_t now) {
+    if (hb_.phase == Hb::IDLE) return;
+    const uint32_t t = now - hb_.since;
+    if (hb_.phase == Hb::LISTEN) {
+        if (t < HB_LISTEN_MS) return;
+        reply("received: odometry %lu, motion %lu, status %lu frames\r\n", (unsigned long)hb_.odom,
+              (unsigned long)hb_.motion, (unsigned long)hb_.status);
+        if (hb_.status == 0) { hbFinish(false); return; }
+        const int mv10 = hb_.d[0] | (hb_.d[1] << 8);
+        reply("  battery %d.%02d V, board %d C, motor errors L %u R %u, its CAN error counter %u\r\n", mv10 / 100,
+              mv10 % 100, (int8_t)hb_.d[3], hb_.d[4] & 0x0F, hb_.d[4] >> 4, hb_.d[6]);
+        hb_.phase = Hb::ESTOP;
+        hb_.since = now;
+        return;
+    }
+    const uint32_t period = hb_.phase == Hb::COMMAND ? 20 : 100;
+    if (now - hb_.lastSend >= period) {
+        hb_.lastSend = now;
+        if (hb_.phase == Hb::COMMAND) {
+            CanFrame f;
+            f.id = proto::ID_HB_CMD_BASE + HOVERBOARD_NODE_ID;
+            f.len = 4;                       // left 0 rpm, right 0 rpm
+            app::sendFrame(f);
+        } else {
+            app::sendEstop(hb_.phase == Hb::ESTOP);
+        }
+    }
+    if (t < HB_STEP_MS) return;
+    hb_.since = now;
+    if (hb_.phase == Hb::ESTOP) hb_.phase = Hb::RELEASE;
+    else if (hb_.phase == Hb::RELEASE) hb_.phase = Hb::COMMAND;
+    else hbFinish(true);
 }
 
 bool parseHex(const char *s, uint32_t &v) {
@@ -257,6 +536,12 @@ void run(char *cmdline, uint32_t now) {
         char msg[96];
         bool ok = app::canSelfTest(msg, sizeof msg);
         reply("selftest %s: %s\r\n", ok ? "PASSED" : "FAILED", msg);
+    } else if (!strcmp(c, "hbdrive")) {
+        cmdHbDrive(argv, argc, now);
+    } else if (!strcmp(c, "canscan")) {
+        cmdCanScan();
+    } else if (!strcmp(c, "hbtest")) {
+        hbStart(now);
     } else if (!strcmp(c, "lift")) {
         cmdLift(argv, argc, now);
     } else if (!strcmp(c, "lamptest")) {
@@ -309,6 +594,8 @@ void event(const char *msg) {
 }
 
 void onFrame(const CanFrame &f, bool tx) {
+    if (!tx) hbFrame(f);
+    if (!tx) driveFrame(f);
     if (trace_ == Trace::OFF || (tx && trace_ != Trace::ALL)) return;
     char buf[80];
     stamp(buf, sizeof buf);
@@ -334,6 +621,8 @@ void poll(uint32_t now) {
             line_[lineLen_++] = (char)ch;
         }
     }
+    hbPoll(now);
+    drivePoll(now);
     if (stream_ && now - lastStream_ >= STREAM_PERIOD_MS) {
         lastStream_ = now;
         streamLine(now);

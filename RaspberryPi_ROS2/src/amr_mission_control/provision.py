@@ -9,7 +9,8 @@ connect with its address, user and password, then one job
   2. installs ROS 2 Jazzy if missing (official ros2-apt-source method)
   3. uploads this workspace (RaspberryPi_ROS2, no build output, LF line
      endings, scripts executable)
-  4. runs install_dependencies.sh, then colcon build
+  4. runs install_dependencies.sh, then colcon build, then
+     scripts/setup_pi_hardware.sh (CAN, I2C, lidar names, USB power; needs a reboot)
   5. sets the Robot ID and installs launcher_server.py as a systemd service
      (amr-launcher) that starts at boot
   6. installs the laptop's SSH key, so later deploys need no password
@@ -47,8 +48,46 @@ SKIP_DIRS = {"build", "install", "log", "node_modules", "dist", "__pycache__", "
 # Simulation-only assets a robot never loads (the folder stays, so CMake installs fine).
 SKIP_PATHS = {"src/amr_description/models/Distribution_Warehouse"}
 TEXT_EXT = {".py", ".sh", ".yaml", ".yml", ".xml", ".launch", ".txt", ".cfg", ".md", ".json", ".urdf",
-            ".xacro", ".rviz", ".js", ".jsx", ".css", ".html", ".service", ".ini", ".toml", ""}
+            ".xacro", ".rviz", ".js", ".jsx", ".css", ".html", ".service", ".ini", ".toml", ".rules", ".conf", ""}
+WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+# Some Ubuntu Pi images ship with only noble + noble-security. Then a library
+# updated by security (liblz4-1, ...) has no matching -dev package and ROS
+# fails with "held broken packages". Turn noble-updates on.
+#
+# Also: after every apt run, Ubuntu's needrestart restarts the services that use
+# updated libraries, ssh, systemd-networkd and the Wi-Fi among them. That drops
+# the SSH session this job runs in. List them instead of restarting.
+#
+# And: a robot must not upgrade itself. unattended-upgrades holds the apt lock
+# (the install fails), shares a slow link with it, and can replace ROS or
+# restart services mid-mission. Updates are done on purpose (Deploy, or apt).
+APT_UPDATES = r"""set -e
+mkdir -p /etc/needrestart/conf.d
+echo "\$nrconf{restart} = 'l';  # AMR setup: never restart ssh or the network mid-install" \
+    > /etc/needrestart/conf.d/90-amr-no-auto-restart.conf
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+systemctl disable unattended-upgrades.service >/dev/null 2>&1 || true
+pkill -f '[/]usr/bin/unattended-upgrade' || true    # [/]: never matches this script's own command line
+echo "automatic upgrades off"
+for i in $(seq 1 120); do
+    fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1 || break
+    [ "$i" = 1 ] && echo "waiting for apt to finish..."
+    sleep 5
+done
+f=/etc/apt/sources.list.d/ubuntu.sources
+if [ -f "$f" ] && ! grep -qE '^Suites:.*noble-updates' "$f"; then
+    sed -i -E 's/^Suites:[[:space:]]*noble[[:space:]]*$/Suites: noble noble-updates/' "$f"
+    echo "enabled noble-updates in $f"
+fi
+if [ -f /etc/apt/sources.list ] && grep -qE '^deb .* noble main' /etc/apt/sources.list \
+   && ! grep -qE '^deb .* noble-updates ' /etc/apt/sources.list; then
+    sed -n -E 's/^(deb .*) noble (main.*)$/\1 noble-updates \2/p' /etc/apt/sources.list >> /etc/apt/sources.list
+    echo "enabled noble-updates in /etc/apt/sources.list"
+fi
+"""
 
 ROS_INSTALL = r"""set -e
 export DEBIAN_FRONTEND=noninteractive
@@ -109,6 +148,8 @@ def pack_workspace():
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")
                              and f"{rel_root}/{d}".lstrip("./") not in SKIP_PATHS)
             for name in sorted(files):
+                if os.path.splitext(name)[0].upper() in WINDOWS_DEVICES:
+                    continue   # e.g. a stray "nul" left by a "> nul" in Git Bash: not a real file on Windows
                 path = os.path.join(root, name)
                 rel = os.path.relpath(path, WORKSPACE).replace(os.sep, "/")
                 with open(path, "rb") as f:
@@ -257,6 +298,7 @@ SETUP_STEPS = [
     ("upload", "Upload the workspace"),
     ("deps", "Install dependencies"),
     ("build", "Build (colcon)"),
+    ("hardware", "CAN, I2C, lidar names, USB power"),
     ("identity", "Robot ID and launcher service"),
     ("key", "Laptop key for later deploys"),
     ("password", "New login password"),
@@ -285,8 +327,10 @@ def _build(r, job, ws, clean=False):
     job.step("build", "now")
     pre = f"rm -rf {ws}/build {ws}/install {ws}/log && " if clean else ""
     # Two workers keep a 4–8 GB Pi from running out of memory on the C++ packages.
-    r.must(f"{pre}cd {ws} && source /opt/ros/jazzy/setup.bash && "
-           "colcon build --symlink-install --parallel-workers 2 --event-handlers console_direct-",
+    # Also kept in ~/amr-setup.log on the robot, so it can be followed there (tail -F).
+    r.must(f"set -o pipefail; {pre}cd {ws} && source /opt/ros/jazzy/setup.bash && "
+           "colcon build --symlink-install --parallel-workers 2 --event-handlers console_direct- "
+           "2>&1 | tee -a ~/amr-setup.log",
            job, "colcon build", timeout=3 * 3600)
     job.step("build", "done")
 
@@ -309,7 +353,10 @@ def run_setup(job, host, user, password, opts, on_done):
 
         hostname = opts["hostname"]
         job.step("name", "now")
-        r.must(f"hostnamectl set-hostname {hostname} && "
+        r.must(APT_UPDATES, job, "Preparing apt (archives, no automatic upgrades)", sudo=True, timeout=900)
+        # cloud-init (Ubuntu's Pi images) puts the first-boot name back on every boot unless told not to.
+        r.must("test -d /etc/cloud/cloud.cfg.d && echo 'preserve_hostname: true' > /etc/cloud/cloud.cfg.d/99-amr-hostname.cfg || true; "
+               f"hostnamectl set-hostname {hostname} && "
                f"(grep -q '^127.0.1.1' /etc/hosts && sed -i 's/^127.0.1.1.*/127.0.1.1 {hostname}/' /etc/hosts "
                f"|| echo '127.0.1.1 {hostname}' >> /etc/hosts) && "
                "DEBIAN_FRONTEND=noninteractive apt-get install -y avahi-daemon >/dev/null && systemctl enable --now avahi-daemon "
@@ -337,6 +384,14 @@ def run_setup(job, host, user, password, opts, on_done):
             job.step("deps", "skipped")
 
         _build(r, job, ws, clean=True)
+
+        job.step("hardware", "now")
+        # Boot config (CAN overlay, I2C, full USB current for two lidars), can0 at boot,
+        # lidar names by serial number. Takes effect after a reboot.
+        r.must(f"set -o pipefail; bash {ws}/scripts/setup_pi_hardware.sh 2>&1 | tee -a /home/{user}/amr-setup.log",
+               job, "setup_pi_hardware.sh", sudo=True)
+        job.result["reboot"] = True
+        job.step("hardware", "done")
 
         job.step("identity", "now")
         rid = opts["robot_id"]
@@ -375,10 +430,12 @@ def run_setup(job, host, user, password, opts, on_done):
         job.step("check", "done")
         job.state = "done"
         job.log(f"{rid} is set up. It appears in the fleet as {hostname} ({hostname}.local).", "step")
+        job.log("Reboot the robot once (sudo reboot) to load the CAN, I2C and USB power settings, "
+                "then name its lidars: lidar-id --show.", "step")
     except ProvisionError as e:
         _fail(job, str(e))
     except Exception as e:  # noqa: BLE001 - never leave a job hanging
-        _fail(job, f"Unexpected error: {e}")
+        _fail(job, f"Unexpected error: {type(e).__name__}: {e}")
     finally:
         if r is not None:
             try:
@@ -408,7 +465,7 @@ def run_deploy(job, host, user, opts, on_done):
     except ProvisionError as e:
         _fail(job, str(e))
     except Exception as e:  # noqa: BLE001
-        _fail(job, f"Unexpected error: {e}")
+        _fail(job, f"Unexpected error: {type(e).__name__}: {e}")
     finally:
         if r is not None:
             r.close()

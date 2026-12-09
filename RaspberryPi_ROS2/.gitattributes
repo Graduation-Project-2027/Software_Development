@@ -1,0 +1,4 @@
+# Files that run on the Raspberry Pi must keep LF line endings in any checkout.
+*.sh            text eol=lf
+*.rules         text eol=lf
+scripts/*       text eol=lf

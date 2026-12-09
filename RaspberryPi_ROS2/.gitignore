@@ -1,6 +1,7 @@
 .*
 !.git
 !.gitignore
+!.gitattributes
 install
 build
 log

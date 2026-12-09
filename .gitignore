@@ -13,3 +13,16 @@ __pycache__/
 # Editors
 .vscode/
 .idea/
+
+# Claude Code and other local assistant files
+.claude/
+CLAUDE.local.md
+*.local.json
+
+# Operating system
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Windows device names that tools sometimes create by accident
+nul
