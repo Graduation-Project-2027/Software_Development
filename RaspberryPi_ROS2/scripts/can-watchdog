@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Keeps the Pi's CAN interface (MCP2515 on SPI) working without anyone logging in.
+
+Two failures it repairs, both seen on the bench:
+
+1. Transmit stalls, receive still works. One failed SPI transfer (it happened when a USB device was
+   plugged into the Pi while the bus was running) leaves the mcp251x driver's transmit queue stopped
+   for good. Frames still arrive, nothing goes out, every send from can_bridge fails, and the body
+   controller trips the e-stop because the Pi has gone quiet. Only taking the interface down and up
+   again clears it.
+   Detected as: frames waiting in the queue, the transmit counter not moving for --stall seconds, and
+   the controller still error-active or error-warning. (Error-passive means nobody acknowledges, for
+   example the Pi is alone on the bus. Restarting would not help, so it is left alone. Bus-off is
+   already handled by the kernel's restart-ms.)
+
+2. can0 missing after boot. The driver checks for the MCP2515 once, a few seconds after boot. If the
+   module was not powered or wired yet, can0 never appears. This asks the driver to look again every
+   --rebind seconds; can0.service brings the interface up as soon as it exists.
+
+Runs as the can-watchdog systemd service (installed by setup_pi_hardware.sh). Every action is logged
+to the journal:  journalctl -u can-watchdog
+
+    can-watchdog [--interface can0] [--interval 1] [--stall 2] [--rebind 10]
+    can-watchdog --status        # one line: state, queue, counters
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+MIN_RESTART_GAP = 5.0       # [s] never restart more often than this
+STALL_STATES = ("ERROR-ACTIVE", "ERROR-WARNING")
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def link_state(iface):
+    """Controller state from 'ip -details -json link show': ERROR-ACTIVE, BUS-OFF, ... or None."""
+    try:
+        out = subprocess.run(["ip", "-details", "-json", "link", "show", iface],
+                             capture_output=True, text=True, timeout=2).stdout
+        info = json.loads(out)[0]
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None, False
+    up = "UP" in info.get("flags", [])
+    state = info.get("linkinfo", {}).get("info_data", {}).get("state")
+    return state, up
+
+
+def queue_backlog(iface):
+    """Frames waiting in the interface's queue (qdisc backlog), or None."""
+    try:
+        out = subprocess.run(["tc", "-s", "qdisc", "show", "dev", iface],
+                             capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"backlog \S+ (\d+)p", out)
+    return int(m.group(1)) if m else None
+
+
+class StallDetector:
+    """Decides when a transmit path has stalled. No system calls, so it can be tested."""
+
+    def __init__(self, stall_seconds):
+        self.stall_seconds = stall_seconds
+        self.last_tx = None
+        self.since = None          # when the current stall started
+        self.last_restart = -1e9
+
+    def update(self, now, tx_packets, backlog, state, up):
+        """Returns True when the interface should be restarted now."""
+        stuck = (up and state in STALL_STATES and backlog is not None and backlog > 0
+                 and tx_packets is not None and tx_packets == self.last_tx)
+        self.last_tx = tx_packets
+        if not stuck:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        if now - self.since >= self.stall_seconds and now - self.last_restart >= MIN_RESTART_GAP:
+            self.last_restart = now
+            self.since = None
+            return True
+        return False
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def restart(iface):
+    unit = f"{iface}.service"
+    r = subprocess.run(["systemctl", "restart", unit], capture_output=True, text=True)
+    if r.returncode != 0:
+        # No service for this interface: do it by hand. The bit timing is kept by the kernel.
+        subprocess.run(["ip", "link", "set", iface, "down"])
+        subprocess.run(["ip", "link", "set", iface, "up"])
+
+
+def unbound_mcp2515():
+    """SPI devices that should run the mcp251x driver but have no driver bound."""
+    found = []
+    base = "/sys/bus/spi/devices"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return found
+    for name in names:
+        dev = os.path.join(base, name)
+        try:
+            with open(os.path.join(dev, "modalias")) as f:
+                alias = f.read().strip()
+        except OSError:
+            continue
+        if alias.startswith("spi:mcp251") and not os.path.exists(os.path.join(dev, "driver")):
+            found.append(name)
+    return found
+
+
+def rebind(dev):
+    try:
+        with open("/sys/bus/spi/drivers/mcp251x/bind", "w") as f:
+            f.write(dev)
+        return True
+    except OSError:
+        return False   # still not answering (no power, wiring)
+
+
+def status(iface):
+    stats = f"/sys/class/net/{iface}/statistics"
+    state, up = link_state(iface)
+    if state is None and not os.path.exists(f"/sys/class/net/{iface}"):
+        missing = unbound_mcp2515()
+        return f"{iface}: missing" + (f" (MCP2515 on {', '.join(missing)} not answering)" if missing else "")
+    return (f"{iface}: {'up' if up else 'down'}, {state}, queue {queue_backlog(iface)} frames, "
+            f"tx {read_int(stats + '/tx_packets')}, rx {read_int(stats + '/rx_packets')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--interface", default="can0")
+    ap.add_argument("--interval", type=float, default=1.0, help="seconds between checks")
+    ap.add_argument("--stall", type=float, default=2.0, help="seconds of stalled transmit before a restart")
+    ap.add_argument("--rebind", type=float, default=10.0, help="seconds between looks for a missing MCP2515")
+    ap.add_argument("--status", action="store_true", help="print the interface state once and exit")
+    args = ap.parse_args()
+    iface = args.interface
+
+    if args.status:
+        print(status(iface))
+        return 0
+    if os.geteuid() != 0:
+        print("can-watchdog needs root (it restarts the interface). Use: sudo can-watchdog --status")
+        return 1
+
+    detector = StallDetector(args.stall)
+    last_rebind = -1e9
+    reported_missing = False
+    log(f"watching {iface}: restart after {args.stall:g} s of stalled transmit")
+    while True:
+        now = time.monotonic()
+        if not os.path.exists(f"/sys/class/net/{iface}"):
+            detector.last_tx = None
+            if now - last_rebind >= args.rebind:
+                last_rebind = now
+                for dev in unbound_mcp2515():
+                    if rebind(dev):
+                        log(f"MCP2515 on {dev} answered on a second look: {iface} created")
+                        reported_missing = False
+                    elif not reported_missing:
+                        log(f"{iface} missing: the MCP2515 on {dev} does not answer "
+                            f"(power, wiring, crystal?). Trying again every {args.rebind:g} s")
+                        reported_missing = True
+        else:
+            stats = f"/sys/class/net/{iface}/statistics"
+            tx = read_int(stats + "/tx_packets")
+            state, up = link_state(iface)
+            backlog = queue_backlog(iface)
+            if detector.update(now, tx, backlog, state, up):
+                log(f"{iface} transmit stalled ({backlog} frames queued, tx counter stuck at {tx}, "
+                    f"{state}): restarting the interface")
+                restart(iface)
+                time.sleep(0.5)
+                log(status(iface))
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

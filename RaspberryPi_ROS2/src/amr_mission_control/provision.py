@@ -10,7 +10,7 @@ connect with its address, user and password, then one job
   3. uploads this workspace (RaspberryPi_ROS2, no build output, LF line
      endings, scripts executable)
   4. runs install_dependencies.sh, then colcon build, then
-     scripts/setup_pi_hardware.sh (CAN, I2C, lidar names, USB power; needs a reboot)
+     scripts/setup_pi_hardware.sh (CAN with self-recovery, I2C, lidar names, USB power; needs a reboot)
   5. sets the Robot ID and installs launcher_server.py as a systemd service
      (amr-launcher) that starts at boot
   6. installs the laptop's SSH key, so later deploys need no password
@@ -298,7 +298,7 @@ SETUP_STEPS = [
     ("upload", "Upload the workspace"),
     ("deps", "Install dependencies"),
     ("build", "Build (colcon)"),
-    ("hardware", "CAN, I2C, lidar names, USB power"),
+    ("hardware", "CAN with self-recovery, I2C, lidar names, USB power"),
     ("identity", "Robot ID and launcher service"),
     ("key", "Laptop key for later deploys"),
     ("password", "New login password"),

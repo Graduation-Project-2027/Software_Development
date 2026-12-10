@@ -4,7 +4,9 @@ Owns the robot's CAN bus (one process for every CAN device):
   * hoverboard mainboard (Hoverboard_Firmware VARIANT_CAN, node id board_id): the two
     hub motors of the differential drive on the centre axle;
   * STM32F411 body controller: e-stop authority (its relay switches the hoverboard
-    board's power), stack light and buzzer. The lift frames belong in this node too.
+    board's power), stack light and buzzer. The lift frames belong in this node too;
+  * IMU frames 0x2A0-0x2A3 (MPU9250, orientation filtered on the microcontroller). The body
+    controller sends them for now; a separate IMU node will send the same frames later.
 
 Subscribes:  cmd_vel            geometry_msgs/Twist (linear.x, angular.z; linear.y is ignored)
              indicator          amr_interfaces/Indicator (stack light + buzzer request)
@@ -14,6 +16,8 @@ Publishes:   odom               nav_msgs/Odometry (wheel odometry, no TF)
              hoverboard/status  amr_interfaces/HoverboardStatus
              estop/status       amr_interfaces/SafetyStatus
              lift/status        amr_interfaces/LiftStatus
+             imu/data           sensor_msgs/Imu (orientation, rates, acceleration; robot axes)
+             imu/mag            sensor_msgs/MagneticField (calibrated in the firmware) [T]
 Services:    estop              std_srvs/SetBool (true = latch e-stop, false = request release)
              lift/home          std_srvs/Trigger (home the lift on its limit switches; clears a lift fault)
 """
@@ -30,7 +34,8 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
+from builtin_interfaces.msg import Time
+from sensor_msgs.msg import Imu, JointState, MagneticField
 from std_msgs.msg import Float64
 from std_srvs.srv import SetBool, Trigger
 
@@ -57,6 +62,19 @@ def _diagonal(values):
 # x, y, z, roll, pitch, yaw. The EKF fuses only vx, vy (always 0) and vyaw from this message.
 POSE_COVARIANCE = _diagonal([0.01, 0.01, 1e3, 1e3, 1e3, 0.05])
 TWIST_COVARIANCE = _diagonal([0.0025, 0.0025, 1e3, 1e3, 1e3, 0.01])
+
+# IMU. Roll and pitch are held to gravity; yaw comes from the integrated gyro and drifts, so its
+# variance is large and the EKF takes the yaw rate instead (amr_bringup/config/ekf.yaml).
+IMU_ORIENTATION_COVARIANCE = [0.0025, 0, 0, 0, 0.0025, 0, 0, 0, 1.0]
+IMU_GYRO_COVARIANCE = [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]
+IMU_ACCEL_COVARIANCE = [0.04, 0, 0, 0, 0.04, 0, 0, 0, 0.04]
+MAG_COVARIANCE = [1e-12, 0, 0, 0, 1e-12, 0, 0, 0, 1e-12]
+
+
+def _stamp(seconds):
+    """SocketCAN receive time (seconds since the epoch) as a ROS time."""
+    ns = int(seconds * 1e9)
+    return Time(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
 
 
 class Board:
@@ -96,6 +114,9 @@ class CanBridge(Node):
         self.release_host_timeout = param("release_host_timeout_on_start", True)
         self.odom_frame = param("odom_frame", "odom")
         self.base_frame = param("base_frame", "base_footprint")
+        self.imu_frame = param("imu_frame", "imu_link")
+        self.imu_timeout = param("imu_timeout", 0.5)
+        self.imu = hb.ImuAssembler(param("imu_send_divider", 2))
         rate = param("rate", 50.0)
         status_rate = param("status_rate", 10.0)
 
@@ -116,6 +137,10 @@ class CanBridge(Node):
         self._lift_time = None
         self._lift_target = None           # last commanded height [m], re-sent at 5 Hz
         self._lift_fault_logged = False
+        self._imu_time = None
+        self._imu_status = 0
+        self._imu_state_logged = None
+        self._started = time.monotonic()
 
         node_id = self.board.node_id
         self._frames = {
@@ -124,6 +149,7 @@ class CanBridge(Node):
             hb.status_id(node_id): "status",
             hb.SAFETY_STATUS_ID: "safety",
             hb.LIFT_STATUS_ID: "lift",
+            **{i: "imu" for i in hb.IMU_IDS},
         }
         self.bus = can.Bus(
             interface="socketcan",
@@ -136,6 +162,8 @@ class CanBridge(Node):
         self.board_pub = self.create_publisher(HoverboardStatus, "hoverboard/status", 10)
         self.safety_pub = self.create_publisher(SafetyStatus, "estop/status", 10)
         self.lift_pub = self.create_publisher(LiftStatus, "lift/status", 10)
+        self.imu_pub = self.create_publisher(Imu, "imu/data", 20)
+        self.mag_pub = self.create_publisher(MagneticField, "imu/mag", 10)
         self.create_subscription(Float64, "lift_joint/cmd_pos", self._on_lift_cmd, 10)
         self.create_service(Trigger, "lift/home", self._on_lift_home)
         self.create_subscription(Twist, "cmd_vel", self._on_cmd_vel, 10)
@@ -154,6 +182,9 @@ class CanBridge(Node):
     def _on_frame(self, msg):
         kind = self._frames.get(msg.arbitration_id)
         if kind is None or msg.is_extended_id or msg.is_remote_frame or msg.is_error_frame:
+            return
+        if kind == "imu":
+            self._on_imu_frame(msg)
             return
         try:
             if kind == "odom":
@@ -186,6 +217,65 @@ class CanBridge(Node):
             else:
                 self._safety = value
                 self._safety_time = now
+
+    def _on_imu_frame(self, msg):
+        try:
+            sample = self.imu.feed(msg.arbitration_id, msg.data, msg.timestamp)
+        except (struct.error, IndexError):
+            return
+        if isinstance(sample, hb.MagSample):
+            m = MagneticField()
+            m.header.stamp = _stamp(sample.stamp)
+            m.header.frame_id = self.imu_frame
+            m.magnetic_field.x, m.magnetic_field.y, m.magnetic_field.z = sample.field
+            m.magnetic_field_covariance = MAG_COVARIANCE
+            self.mag_pub.publish(m)
+            return
+        if sample is None:
+            return
+        with self._lock:
+            self._imu_time = time.monotonic()
+            self._imu_status = sample.status
+        if not sample.calibrated:
+            return   # still measuring the gyro bias: rates and orientation are not usable yet
+        out = Imu()
+        out.header.stamp = _stamp(sample.stamp)
+        out.header.frame_id = self.imu_frame
+        q = out.orientation
+        q.w, q.x, q.y, q.z = sample.orientation
+        out.orientation_covariance = IMU_ORIENTATION_COVARIANCE
+        out.angular_velocity.x, out.angular_velocity.y, out.angular_velocity.z = sample.angular_velocity
+        out.angular_velocity_covariance = IMU_GYRO_COVARIANCE
+        a = out.linear_acceleration
+        a.x, a.y, a.z = sample.acceleration
+        out.linear_acceleration_covariance = IMU_ACCEL_COVARIANCE
+        self.imu_pub.publish(out)
+
+    def _check_imu(self, now):
+        with self._lock:
+            seen, status = self._imu_time, self._imu_status
+        if seen is None:
+            state = "missing" if now - self._started > 5.0 else None
+        elif now - seen > self.imu_timeout:
+            state = "lost"
+        elif not status & hb.IMU_STATUS_GYRO_CAL:
+            state = "calibrating"
+        else:
+            state = "ok"
+        if state is None or state == self._imu_state_logged:
+            return
+        log = self.get_logger()
+        if state == "missing":
+            log.warning("No IMU frames (0x2A0-0x2A3) on the bus: /imu/data is not published. "
+                        "Type 'imu' in the body controller console")
+        elif state == "lost":
+            log.warning(f"IMU frames stopped ({self.imu.samples} samples so far)")
+        elif state == "calibrating":
+            log.info("IMU found, measuring its gyro bias: keep the robot still")
+        else:
+            mag = "with" if status & hb.IMU_STATUS_MAG_OK else "without"
+            log.info(f"IMU running {mag} magnetometer: publishing imu/data")
+        self._imu_state_logged = state
 
     def _send(self, arbitration_id, data):
         try:
@@ -343,6 +433,7 @@ class CanBridge(Node):
 
     def _publish_status(self):
         now = time.monotonic()
+        self._check_imu(now)
         stamp = self.get_clock().now().to_msg()
         b = self.board
         with self._lock:

@@ -23,36 +23,16 @@
     inverted: false
     flip_x_axis: false
 
-# ── MPU9250 on the Pi 5 I2C header (SDA pin 3, SCL pin 5) ──────────────
-mpu9250:
-  ros__parameters:
-    i2c_bus: 1
-    i2c_address: 104               # 0x68 (AD0 low); use 105 = 0x69 if AD0 is high
-    frame_id: imu_link
-    rate: 100.0
-    accel_range_g: 4               # 2 / 4 / 8 / 16
-    gyro_range_dps: 500            # 250 / 500 / 1000 / 2000
-    gyro_calibration_samples: 200  # keep the robot still for ~2 s at start-up
-    linear_acceleration_stddev: 0.05
-    angular_velocity_stddev: 0.005
-    magnetic_field_stddev: 1.0e-6
-
-# ── Orientation filter: imu/data_raw (+ imu/mag) -> imu/data ───────────
-imu_filter:
-  ros__parameters:
-    use_mag: false                 # enable only after a hard-iron calibration (mag_bias_*)
-    publish_tf: false              # the EKF owns odom -> base_footprint
-    world_frame: enu
-    gain: 0.1
-    orientation_stddev: 0.05
-    mag_bias_x: 0.0                # [T]
-    mag_bias_y: 0.0
-    mag_bias_z: 0.0
-
-# ── CAN bridge: hoverboard drive board + STM32F411 body controller (e-stop, lights, buzzer) ───
+# ── CAN bridge: hoverboard drive board, STM32F411 body controller (e-stop, lights, buzzer, lift)
+# and the IMU. The MPU9250 is read and filtered on a microcontroller (the body controller for now)
+# and arrives as frames 0x2A0-0x2A3; its gyro bias, magnetometer calibration and axes are set in
+# that firmware's config.h, not here.
 can_bridge:
   ros__parameters:
     can_interface: can0
+    imu_frame: imu_link
+    imu_timeout: 0.5               # [s] without IMU frames -> warning
+    imu_send_divider: 2            # IMU_SEND_DIVIDER in the sender's config.h (gap detection only)
     board_id: 1                    # CAN_NODE_ID of the hoverboard board
     wheel_radius: 0.0825           # MEASURE [m] (6.5" hoverboard hub motor)
     wheel_separation: 0.55         # MEASURE left-to-right wheel contact distance [m]

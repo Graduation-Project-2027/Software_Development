@@ -24,7 +24,7 @@ drivers for Gazebo, switches every node to the simulation clock and opens RViz.
 | Launch file | Starts |
 |---|---|
 | `amr_bringup bringup.launch.py` | `robot_state_publisher`, EKF, and either `amr_hardware/hardware.launch.py` or Gazebo + spawn + bridge |
-| `amr_hardware hardware.launch.py` | 2x `rplidar_node`, `mpu9250_driver`, `imu_filter_madgwick`, `can_bridge` (included by bringup, not run directly) |
+| `amr_hardware hardware.launch.py` | 2x `rplidar_composition` (front, rear), `can_bridge` (drive, body controller, IMU; included by bringup, not run directly) |
 | `amr_mapping scan_pipeline.launch.py` | laser filters, payload filter, scan merger (included by mapping and navigation) |
 | `amr_mapping mapping.launch.py` | bringup + scan pipeline + `slam_toolbox` in mapping mode |
 | `amr_navigation navigation.launch.py` | bringup + scan pipeline + `slam_toolbox` localization + Nav2 |

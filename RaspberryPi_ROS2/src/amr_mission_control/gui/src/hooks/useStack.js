@@ -66,6 +66,12 @@ export function useStack(client) {
       if (s.running) await c.stop();
       return c.launch(opts);
     }),
+    restart: (opts) => run("launch", async (c) => {
+      if (c.restart) return c.restart(opts);
+      const s = await c.status();   // clients without /api/restart (Preview): stop, then launch
+      if (s.running) await c.stop();
+      return c.launch({ target: s.target, mode: s.mode, map: s.map || undefined, ...opts });
+    }),
     rviz: (on) => run("rviz", (c) => c.rviz(on)),
     saveMap: (name, overwrite) => run("save", (c) => c.saveMap(name, overwrite)),
     rename: (name, to) => run("rename", (c) => c.rename(name, to)),

@@ -25,7 +25,6 @@ setup(
     entry_points={
         "console_scripts": [
             "can_bridge = amr_hardware.can_bridge:main",
-            "mpu9250_driver = amr_hardware.mpu9250_driver:main",
         ],
     },
 )

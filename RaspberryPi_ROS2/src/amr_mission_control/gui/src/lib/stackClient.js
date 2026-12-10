@@ -33,6 +33,7 @@ export function createHttpStack(base = LAUNCHER_URL) {
     launch: ({ target, mode, map, rviz }) =>
       call(`/api/launch?target=${target}&mode=${mode}${map ? `&map=${enc(map)}` : ""}&rviz=${rviz ? 1 : 0}`, { method: "POST" }),
     stop: () => call("/api/stop", { method: "POST" }),
+    restart: ({ rviz } = {}) => call(`/api/restart?rviz=${rviz ? 1 : 0}`, { method: "POST" }),
     rviz: (on) => call(`/api/rviz?on=${on ? 1 : 0}`, { method: "POST" }),
     maps: () => call("/api/maps"),
     pgm: (name) => call(`/api/maps/${enc(name)}/pgm`, { raw: true }),

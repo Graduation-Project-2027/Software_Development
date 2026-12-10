@@ -16,9 +16,7 @@
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>amr_interfaces</exec_depend>
   <exec_depend>python3-can</exec_depend>
-  <exec_depend>python3-smbus2</exec_depend>
   <exec_depend>rplidar_ros</exec_depend>
-  <exec_depend>imu_filter_madgwick</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

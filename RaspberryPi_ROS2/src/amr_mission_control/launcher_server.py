@@ -18,6 +18,7 @@ Stack (CORS-open):
     GET  /api/logs?after=SEQ
     POST /api/launch?target=real|sim&mode=navigation|mapping&map=NAME&rviz=0|1
     POST /api/stop
+    POST /api/restart                stop, then launch again with the same target, mode and map
     POST /api/rviz?on=1|0
 
 Map library (maps live in src/amr_navigation/maps, or $AMR_MAPS_DIR):
@@ -88,7 +89,7 @@ RVIZ_CONFIGS = {
 
 _lock = threading.Lock()
 _maps_lock = threading.Lock()
-_proc = {"popen": None, "target": None, "mode": None, "map": None, "started": None}
+_proc = {"popen": None, "target": None, "mode": None, "map": None, "started": None, "stopping": False}
 _rviz = {"popen": None, "error": None}
 _last_exit = {"code": None, "at": None, "mode": None}
 _logs = deque(maxlen=600)
@@ -158,32 +159,51 @@ def _spawn(cmd, source):
     return popen
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_group(popen, pgid, timeout):
+    """Waits until the shell and every process it started are gone."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if popen.poll() is not None and not _group_alive(pgid):
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def _kill_group(popen, timeout=12):
+    # The whole group has to be gone, not only the shell: a lidar driver that outlives it keeps its
+    # serial port, and the next launch's driver then fails with 80008000.
     try:
         pgid = os.getpgid(popen.pid)
     except ProcessLookupError:
         return
-    try:
-        os.killpg(pgid, signal.SIGINT)   # graceful: ros2 launch shuts its nodes down
-    except ProcessLookupError:
-        return
-    try:
-        popen.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5), (signal.SIGKILL, 3)):
         try:
-            os.killpg(pgid, signal.SIGTERM)
-            popen.wait(timeout=5)
-        except Exception:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                pass
+            os.killpg(pgid, sig)   # SIGINT first: ros2 launch shuts its nodes down cleanly
+        except ProcessLookupError:
+            return
+        if _wait_group(popen, pgid, wait):
+            return
+        _log(f"Stack still running after {wait} s; sending {sig.name}.")
 
 
 # ── Stack ──────────────────────────────────────────────────────────────
 def _is_running():
     p = _proc["popen"]
-    return p is not None and p.poll() is None
+    return p is not None and p.poll() is None and not _proc["stopping"]
+
+
+def _is_stopping():
+    return _proc["stopping"]
 
 
 def _rviz_running():
@@ -194,7 +214,7 @@ def _rviz_running():
 def _watch(popen):
     code = popen.wait()
     with _lock:
-        if _proc["popen"] is popen:
+        if _proc["popen"] is popen and not _proc["stopping"]:
             _last_exit.update(code=code, at=time.time(), mode=_proc["mode"])
             _proc.update(popen=None, target=None, mode=None, map=None, started=None)
             stopped_by_user = False
@@ -226,7 +246,14 @@ def _launch(target, mode, map_name, rviz):
         nav = f"ros2 launch amr_mapping mapping.launch.py{sim} rviz:=false"
     cmd = (f"{nav} & ros2 launch amr_mission_control mission_control.launch.py{sim} "
            "start_gui:=false open_browser:=false; wait")
+    # A Start pressed while the previous stack is still shutting down waits for it: two stacks at
+    # once fight over the lidar ports and the CAN bus.
+    deadline = time.time() + 30
+    while _is_stopping() and time.time() < deadline:
+        time.sleep(0.2)
     with _lock:
+        if _is_stopping():
+            raise ApiError(409, "The previous stack is still shutting down. Try again in a few seconds.")
         if _is_running():
             raise ApiError(409, "The stack is already running. Stop it first.")
         popen = _spawn(cmd, "stack")
@@ -246,13 +273,29 @@ def _stop():
     _stop_rviz()
     with _lock:
         popen = _proc["popen"]
-        _proc.update(popen=None, target=None, mode=None, map=None, started=None)
-    if popen is None or popen.poll() is not None:
-        return "Nothing was running."
+        if popen is None or popen.poll() is not None or _proc["stopping"]:
+            if not _proc["stopping"]:
+                _proc.update(popen=None, target=None, mode=None, map=None, started=None)
+            return "Already stopping." if _proc["stopping"] else "Nothing was running."
+        _proc["stopping"] = True    # status shows "stopping" until every process is gone
     _log("Stopping the stack…")
-    _kill_group(popen)
+    try:
+        _kill_group(popen)
+    finally:
+        with _lock:
+            _proc.update(popen=None, target=None, mode=None, map=None, started=None, stopping=False)
     _log("Stack stopped.")
     return "Stopped."
+
+
+def _restart(rviz):
+    with _lock:
+        if not _is_running():
+            raise ApiError(409, "Nothing is running to restart.")
+        target, mode, map_name = _proc["target"], _proc["mode"], _proc["map"]
+    _log("Restarting the stack…")
+    _stop()
+    _launch(target, mode, map_name, rviz)
 
 
 def _start_rviz():
@@ -285,6 +328,7 @@ def _status():
         return {
             "version": 2,
             "running": running,
+            "stopping": _is_stopping(),
             "target": _proc["target"] if running else None,
             "mode": _proc["mode"] if running else None,
             "map": _proc["map"] if running else None,
@@ -742,6 +786,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/stop":
             msg = _stop()
             return self._json(200, {"ok": True, "message": msg, **_status()})
+        if method == "POST" and path == "/api/restart":
+            _restart(q.get("rviz") in ("1", "true"))
+            return self._json(200, {"ok": True, **_status()})
         if method == "GET" and path == "/api/robot":
             return self._json(200, _robot_public())
         if method == "POST" and path == "/api/robot":

@@ -1,4 +1,4 @@
-"""AMR CAN protocol (hoverboard VARIANT_CAN + e-stop controller) and diff-drive kinematics.
+"""AMR CAN protocol (hoverboard VARIANT_CAN, e-stop controller, IMU) and diff-drive kinematics.
 
 Pure Python (no ROS imports) so it can be unit-tested off the robot.
 The frame layout mirrors Hoverboard_Firmware/docs/hoverboard_can.dbc:
@@ -27,6 +27,22 @@ _STATUS = struct.Struct("<HBbBBBB")  # batV*100, bat%, temp, err, flags, can_err
 _SAFETY = struct.Struct("<BB")       # flags (bits 0-2) + cause (bits 4-6), heartbeat
 _LIFT_CMD = struct.Struct("<BH")     # command, target [0.1 mm]
 _LIFT_STATUS = struct.Struct("<BBhhBB")  # state, flags, position [0.1 mm], skew [0.1 mm], fault, heartbeat
+
+# IMU (MPU9250). Sent by the body controller for now, later by its own node; same frames either way.
+# Robot axes: x forward, y left, z up. 100 Hz, the magnetometer 20 Hz.
+IMU_QUAT_ID = 0x2A0                  # w, x, y, z  [1/16384]
+IMU_GYRO_ID = 0x2A1                  # x, y, z [mrad/s], u16 sample counter
+IMU_ACCEL_ID = 0x2A2                 # x, y, z [mm/s^2], status, counter low byte
+IMU_MAG_ID = 0x2A3                   # x, y, z [0.1 uT], counter low byte
+IMU_IDS = (IMU_QUAT_ID, IMU_GYRO_ID, IMU_ACCEL_ID, IMU_MAG_ID)
+_IMU_VEC = struct.Struct("<hhh")
+_IMU_QUAT = struct.Struct("<hhhh")
+
+IMU_STATUS_OK = 0x01                 # sensor answering
+IMU_STATUS_GYRO_CAL = 0x02           # gyro bias measured: orientation and rates usable
+IMU_STATUS_MAG_OK = 0x04
+IMU_STATUS_MAG_CAL = 0x08            # magnetometer offsets set in the firmware
+IMU_STATUS_ACCEL_REF = 0x10          # sample used to correct tilt (acceleration near 1 g)
 
 LIFT_STOP = 0
 LIFT_GOTO = 1
@@ -194,6 +210,92 @@ def decode_safety_status(data):
         cause=(flags >> 4) & 0x07,
         heartbeat=heartbeat,
     )
+
+
+@dataclass
+class ImuSample:
+    orientation: tuple       # (w, x, y, z)
+    angular_velocity: tuple  # (x, y, z) [rad/s]
+    acceleration: tuple      # (x, y, z) [m/s^2]
+    status: int
+    counter: int             # sample counter of the sender (wraps at 65536)
+    stamp: float             # arrival time of the last frame of the set
+
+    @property
+    def calibrated(self):
+        return bool(self.status & IMU_STATUS_GYRO_CAL)
+
+
+@dataclass
+class MagSample:
+    field: tuple             # (x, y, z) [T]
+    stamp: float
+
+
+def decode_imu_quat(data):
+    w, x, y, z = (v / 16384.0 for v in _IMU_QUAT.unpack_from(data))
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    return (w / n, x / n, y / n, z / n) if n > 0 else (1.0, 0.0, 0.0, 0.0)
+
+
+def decode_imu_gyro(data):
+    x, y, z = _IMU_VEC.unpack_from(data)
+    counter = data[6] | (data[7] << 8)
+    return (x / 1000.0, y / 1000.0, z / 1000.0), counter
+
+
+def decode_imu_accel(data):
+    x, y, z = _IMU_VEC.unpack_from(data)
+    return (x / 1000.0, y / 1000.0, z / 1000.0), data[6], data[7]
+
+
+def decode_imu_mag(data):
+    x, y, z = _IMU_VEC.unpack_from(data)
+    return (x * 1e-7, y * 1e-7, z * 1e-7)   # 0.1 uT -> T
+
+
+class ImuAssembler:
+    """Joins the orientation, gyro and accel frames of one sample.
+
+    The sender queues them in that order with the same counter in the gyro and accel frames.
+    A set is complete when the accel frame arrives, its counter matches the gyro frame's and an
+    orientation frame came in since the last set. Anything else (a lost frame) skips that sample.
+    """
+
+    def __init__(self, send_divider=2):
+        self.send_divider = send_divider   # IMU_SEND_DIVIDER in the sender's config.h
+        self._quat = None
+        self._gyro = None
+        self._last_counter = None
+        self.samples = 0
+        self.skipped = 0     # sets that could not be completed
+        self.gaps = 0        # samples the sender produced that never arrived
+
+    def feed(self, arbitration_id, data, stamp):
+        """Returns an ImuSample or a MagSample when one is complete, otherwise None."""
+        if arbitration_id == IMU_QUAT_ID:
+            self._quat = decode_imu_quat(data)
+        elif arbitration_id == IMU_GYRO_ID:
+            self._gyro = decode_imu_gyro(data)
+        elif arbitration_id == IMU_ACCEL_ID:
+            accel, status, counter_low = decode_imu_accel(data)
+            quat, gyro = self._quat, self._gyro
+            self._quat = self._gyro = None
+            if quat is None or gyro is None or (gyro[1] & 0xFF) != counter_low:
+                self.skipped += 1
+                return None
+            counter = gyro[1]
+            if self._last_counter is not None:
+                step = (counter - self._last_counter) & 0xFFFF
+                # The sender sends every send_divider-th sample; a larger step means lost sets.
+                if step > self.send_divider:
+                    self.gaps += 1
+            self._last_counter = counter
+            self.samples += 1
+            return ImuSample(quat, gyro[0], accel, status, counter, stamp)
+        elif arbitration_id == IMU_MAG_ID:
+            return MagSample(decode_imu_mag(data), stamp)
+        return None
 
 
 def tick_delta(new, old):

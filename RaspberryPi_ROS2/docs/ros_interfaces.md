@@ -34,10 +34,8 @@ sends them to Gazebo on `/lift_sim/<joint>/cmd_pos`, so the linkage moves there 
 |---|---|---|---|
 | `/scan` | `sensor_msgs/LaserScan` | front RPLidar / Gazebo | scan pipeline |
 | `/scan_rear` | `sensor_msgs/LaserScan` | rear RPLidar / Gazebo | scan pipeline |
-| `/imu/data_raw` | `sensor_msgs/Imu` | `mpu9250` (real only) | `imu_filter` |
-| `/imu/mag` | `sensor_msgs/MagneticField` | `mpu9250` (real only) | `imu_filter` (if `use_mag`) |
-| `/imu/temperature` | `sensor_msgs/Temperature` | `mpu9250` (real only) | monitoring |
-| `/imu/data` | `sensor_msgs/Imu` | `imu_filter` / Gazebo | EKF |
+| `/imu/data` | `sensor_msgs/Imu` | `can_bridge` (IMU frames 0x2A0–0x2A2, filtered on a microcontroller) / Gazebo | EKF (yaw rate, forward acceleration) |
+| `/imu/mag` | `sensor_msgs/MagneticField` | `can_bridge` (frame 0x2A3, real only) | monitoring; not fused |
 | `/odom` | `nav_msgs/Odometry` | `can_bridge` / Gazebo diff-drive plugin | EKF, teleop TUI |
 | `/joint_states` | `sensor_msgs/JointState` | `can_bridge` (wheels) / Gazebo (wheels + lift) | `robot_state_publisher` |
 | `/hoverboard/status` | `amr_interfaces/HoverboardStatus` | `can_bridge` (real only) | monitoring (`ros2 topic echo`) |
@@ -122,7 +120,6 @@ Editing the image of the map the stack navigates on (`PUT .../pgm`) reloads it l
 | Service | Type | Server | Effect |
 |---|---|---|---|
 | `/estop` | `std_srvs/SetBool` | `can_bridge` | `true` latches the e-stop on every CAN node (hoverboard brakes, controller cuts its power), `false` requests the release |
-| `/imu/calibrate_gyro` | `std_srvs/Trigger` | `mpu9250` | re-measure the gyro bias (robot still) |
 | `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar_node` | lidar motor on/off |
 | `/slam_toolbox/serialize_map` | `slam_toolbox/SerializePoseGraph` | slam_toolbox | save the map for localization |
 | `/local_costmap/local_costmap/set_parameters`, `/global_costmap/global_costmap/set_parameters`, `/velocity_smoother/set_parameters` | `rcl_interfaces/SetParameters` | Nav2 | used by the mission manager (footprint, inflation, speed) |
@@ -147,8 +144,8 @@ See [SafetyStatus.msg](../src/amr_interfaces/msg/SafetyStatus.msg).
 
 | File | Configures |
 |---|---|
-| `amr_hardware/config/hardware.yaml` | lidar ports/frames, IMU bus/ranges, Madgwick filter, CAN bridge (board id, wheel geometry, limits) |
-| `amr_bringup/config/ekf.yaml` | EKF: fuses `/odom` (vx, vy = 0 as the non-holonomic constraint, vyaw) and `/imu/data` (orientation, vyaw, ax) |
+| `amr_hardware/config/hardware.yaml` | lidar ports/frames, CAN bridge (board id, wheel geometry, limits, IMU frame) |
+| `amr_bringup/config/ekf.yaml` | EKF: fuses `/odom` (vx, vy = 0 as the non-holonomic constraint, vyaw) and `/imu/data` (vyaw, ax; not the IMU's yaw, which drifts) |
 | `amr_bringup/config/gz_bridge.yaml` | Gazebo ↔ ROS topic bridge (sim only) |
 | `amr_mapping/config/laser_filters.yaml` | per-lidar range and field-of-view filters |
 | `amr_mapping/config/slam_toolbox_mapping.yaml` | SLAM in mapping mode (`/scan_merged`) |

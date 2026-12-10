@@ -3,7 +3,7 @@
 | Component | Connection | ROS driver | ROS interface |
 |---|---|---|---|
 | 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_node` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
-| MPU9250 (+ AK8963 compass) | Pi I2C bus 1, address 0x68 | `amr_hardware/mpu9250_driver` + `imu_filter_madgwick` | `/imu/data_raw`, `/imu/mag`, `/imu/temperature` → `/imu/data` |
+| MPU9250 (+ AK8963 compass), filtered on a microcontroller | CAN frames 0x2A0–0x2A3 (sent by the body controller for now) | `amr_hardware/can_bridge` | `/imu/data`, `/imu/mag` |
 | 1x hoverboard mainboard: two hub motors on the centre axle (differential drive, 4 corner casters) | CAN, SocketCAN `can0` | `amr_hardware/can_bridge` | `/cmd_vel` in; `/odom`, `/joint_states`, `/hoverboard/status` out |
 | STM32F411CEU6 body controller: e-stop authority, relay that switches the hoverboard board on | same CAN bus | `amr_hardware/can_bridge` | `/estop` service, `/estop/status` |
 | Lift (two motors with encoders), stack light, buzzer | same STM32F411 | `amr_hardware/can_bridge` | `/lift_joint/cmd_pos` in, `/lift/status` out, `/lift/home` service; `/indicator` in |
@@ -43,7 +43,7 @@ sudo bash scripts/setup_pi_hardware.sh --usb                                  # 
 
 It enables SPI, the `mcp2515-can0` overlay (INT on GPIO25) and I2C in `/boot/firmware/config.txt`,
 raises the USB current limit for the lidars, and installs `can0.service`, which brings `can0` up at
-boot.
+boot, and `can-watchdog.service` (below).
 
 The service sets the bit timing explicitly instead of only a bitrate. The hoverboard board runs
 from an internal RC oscillator, and the kernel's default timing (synchronisation jump width of one
@@ -59,7 +59,33 @@ candump can0                  # from can-utils
 ```
 
 Wiring: CAN_H/CAN_L twisted pair, shared GND, **120 Ω termination only at the two physical ends**
-of the bus, which are the hoverboard PCB and the body controller. The Pi is in the middle.
+of the bus, which are the Pi box and the body controller. The hoverboard PCB is in the middle.
+
+### Self-recovery (`can-watchdog`)
+
+The MCP2515 sits on SPI, and the kernel driver does not recover from one failed SPI transfer: its
+transmit queue stays stopped while frames keep arriving. On the bench this happened twice, each time
+a few seconds after the body controller was plugged into one of the Pi's USB ports. The Pi went
+quiet on the bus, the body controller tripped the e-stop (host timeout) and every send from the
+bridge failed until `can0` was restarted by hand.
+
+`scripts/can-watchdog` runs as a service and checks `can0` every second:
+
+- **Transmit stalled**: frames waiting in the queue, the transmit counter not moving for 2 s, and
+  the controller still error-active. It restarts `can0.service` and logs it. It leaves an
+  error-passive controller alone (nobody acknowledges, for example the Pi alone on the bus;
+  restarting would not help) and bus-off (the kernel's `restart-ms` handles that).
+- **can0 missing**: the driver looks for the MCP2515 once, at boot. If the module had no power yet,
+  the watchdog asks the driver to look again every 10 s, and `can0.service` brings the interface up
+  as soon as it appears.
+
+```bash
+can-watchdog --status          # can0: up, ERROR-ACTIVE, queue 0 frames, tx ..., rx ...
+journalctl -u can-watchdog     # every restart, with the reason
+```
+
+After a stall the e-stop stays latched (cause host timeout) until it is released from the GUI or
+with `/estop false`; the watchdog only brings the link back.
 
 ### Hoverboard mainboard
 
@@ -187,25 +213,31 @@ comparing `/odom`: a wrong distance means a wrong radius, a wrong angle means a 
 
 ## 4. IMU (MPU9250)
 
-- **Wiring** (3.3 V part): VCC → pin 1 (3.3 V), GND → pin 6, SDA → pin 3, SCL → pin 5.
-  `sudo i2cdetect -y 1` must show `68` (and `0c`, the magnetometer, once the driver has run).
-- **Mounting**: x forward, y left, z up. Otherwise update the `imu_sensor` block (`xyz_offset`,
-  `rpy_offset`) in `robot.urdf.xacro`.
-- **Start-up**: keep the robot still for ~2 s while the gyro bias is measured. Re-measure at any time
-  (robot still):
+The IMU is read and filtered on a microcontroller, and its result arrives on CAN. For now that is
+the body controller (Blackpill), with the MPU9250 on its I2C3 pins; later a separate IMU node will
+send the same frames. Nothing on the Pi changes when that happens.
 
-  ```bash
-  ros2 service call /imu/calibrate_gyro std_srvs/srv/Trigger
-  ```
-
-- **Orientation**: `imu_filter_madgwick` turns `/imu/data_raw` into `/imu/data` (orientation +
-  rates), which the EKF fuses. `publish_tf` is off: the EKF owns the odometry transform.
-- **Compass**: `/imu/mag` is always published (in the accel/gyro axes, Tesla) but **not fused by
-  default** (`use_mag: false`): the hub-motor magnets and steel racks distort it. To use it, do a
-  hard-iron calibration first: rotate the robot a full turn while recording `/imu/mag`, set
-  `mag_bias_x/y/z` in `hardware.yaml` to `(max + min) / 2` of each axis, then set `use_mag: true`.
-- Boards that report `WHO_AM_I = 0x70` are MPU6500 clones without a magnetometer: the driver warns
-  and runs without `/imu/mag`.
+- **Wiring**: VCC → Blackpill 3V3, GND → G, SCL → PA8, SDA → PB4, AD0 → GND (address 0x68).
+  The stack light's green output moved from PA8 to PA1 for this.
+- **Mounting**: flat, the board's x arrow forward. Mounted another way (turned, or chip facing the
+  floor), set `IMU_MOUNT_YAW_DEG` and `IMU_MOUNT_UPSIDE_DOWN` in the firmware's `config.h`; the frames
+  are then already in robot axes. Its position goes in the `imu_sensor` block (`xyz_offset`) of
+  `robot.urdf.xacro`.
+- **Start-up**: keep the robot still for about a second while the gyro bias is measured. It starts
+  over by itself if the robot moves. `/imu/data` is published only once the bias is known; the
+  bridge logs "IMU running" when it starts. Re-measure from the body controller's console with
+  `imu cal`.
+- **Orientation**: a Mahony filter on the microcontroller, at 200 Hz. Roll and pitch are held to
+  gravity. Yaw is integrated gyro and drifts slowly, so its covariance is large and the EKF fuses
+  only the IMU's yaw rate and forward acceleration (`amr_bringup/config/ekf.yaml`). Absolute
+  heading comes from the map.
+- **Compass**: `/imu/mag` (Tesla, robot axes) is published at 20 Hz but nothing fuses it. Next to
+  the hub motors, the battery cables and steel racks, a magnetometer mostly measures the robot.
+  To try it: run `imu magcal` in the console, turn the robot (or the sensor) through every
+  direction, paste the printed offsets into the firmware's `config.h`, then drive laps and compare
+  its heading with the map's. Fuse it only if they agree within a few degrees.
+- **Check**: `ros2 topic hz /imu/data` (about 100 Hz), and the `imu` console command for
+  roll, pitch, yaw, rates and read errors. `candump can0,2A0:7F0` shows the raw frames.
 
 ## 5. Lift, lights and buzzer
 
@@ -237,7 +269,8 @@ beep every second while moving. A latched e-stop is shown by the controller with
 
 1. Wheels off the ground, e-stop within reach.
 2. `candump can0` shows 0x181/0x281/0x381 from the hoverboard and 0x011 from the e-stop controller.
-3. `ros2 launch amr_bringup bringup.launch.py` — no errors from `can_bridge`, `mpu9250`, both lidars.
+3. `ros2 launch amr_bringup bringup.launch.py`: no errors from `can_bridge` or either lidar, and
+   `can_bridge` logs "IMU running".
 4. `ros2 topic echo /hoverboard/status --once`: `online: true`, plausible battery.
    `ros2 topic echo /estop/status --once`: `online: true`, `hoverboard_power: true`.
 5. E-stop test: press the button → wheels brake, then the relay opens (`hoverboard_power: false`,

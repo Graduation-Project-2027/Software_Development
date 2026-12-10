@@ -51,9 +51,7 @@ CORE_PKGS=(
 )
 HARDWARE_PKGS=(
     ros-jazzy-rplidar-ros
-    ros-jazzy-imu-filter-madgwick
     python3-can
-    python3-smbus2
     can-utils
     i2c-tools
 )

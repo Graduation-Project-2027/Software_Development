@@ -40,7 +40,7 @@
 // Give every gate a pull-down so the outputs stay off while the MCU is in reset.
 #define PIN_LIGHT_RED      PB14
 #define PIN_LIGHT_AMBER    PB15
-#define PIN_LIGHT_GREEN    PA8
+#define PIN_LIGHT_GREEN    PA1          // was PA8; PA8 is now the IMU's I2C clock
 #define PIN_BUZZER         PB5
 #define OUTPUT_ACTIVE_HIGH 1            // 1: HIGH switches a light / the buzzer on
 
@@ -102,6 +102,41 @@
 #define INDICATOR_TIMEOUT_MS 1000       // no BODY_CMD (0x020) for this long: green blinks ("waiting for the Pi")
 #define ESTOP_BEEPS          3          // beeps when the e-stop trips
 #define ESTOP_BEEP_MS        150        // length of each beep and of the pause after it
+
+// ---------------------------------------------------------------- IMU (src/imu_hw.h)
+// MPU9250 on I2C3. BODY reads it for now and sends frames 0x2A0-0x2A3; the plan is a separate IMU node
+// (Electrical_Development: docs/wiring.md, section 8) that sends the same frames. Every other I2C pin
+// pair on this chip is taken by the lift, so these two are the only choice.
+#define IMU_ENABLED          1
+#define PIN_IMU_SCL          PA8          // I2C3 SCL
+#define PIN_IMU_SDA          PB4          // I2C3 SDA
+#define IMU_I2C_HZ           400000
+#define IMU_I2C_ADDRESS      0x68         // AD0 low; 0x69 with AD0 high
+#define IMU_RATE_HZ          200          // read and filter rate
+#define IMU_SEND_DIVIDER     2            // orientation, gyro and accel frames every 2nd sample: 100 Hz
+#define IMU_MAG_DIVIDER      10           // magnetometer frame every 10th sample: 20 Hz
+#define IMU_FILTER_KP        1.0f         // how fast tilt follows gravity (Mahony proportional gain)
+#define IMU_FILTER_KI        0.0f         // gyro bias tracking; 0 = use the start-up bias only
+#define IMU_GYRO_CAL_SAMPLES 200          // ~1 s still after power-up (or "imu cal") to measure the gyro bias
+#define IMU_GYRO_MAX_STD     0.035f       // [rad/s] (2 deg/s) gyro noise allowed while measuring it: vibration ok
+#define IMU_GYRO_MAX_BIAS    0.1f         // [rad/s] (5.7 deg/s) larger mean = turning, not a bias
+// The bias wanders as the chip warms up. While both wheels report 0 rpm (hoverboard motion frames), every
+// quiet second's leftover rate is bias: this share of it is moved into the bias. Without it the heading
+// creeps (0.08 deg/s measured on the bench, 5 deg a minute).
+#define IMU_BIAS_TRACK_GAIN  0.3f
+#define IMU_BIAS_TRACK_MAX   0.02f        // [rad/s] (1.1 deg/s) more than this with the wheels still = pushed by hand: ignored
+// How the board is mounted. The firmware turns its axes into the robot's (x forward, y left, z up).
+#define IMU_MOUNT_YAW_DEG    0            // 0/90/180/270: board turned anticlockwise (seen from above); 90 = x arrow points left
+#define IMU_MOUNT_UPSIDE_DOWN 0           // 1: chip facing the floor (accel z reads -9.8 when still)
+#define IMU_RETRY_MS         2000         // look for a missing sensor this often
+// Magnetometer calibration: type "imu magcal", turn the robot (or the sensor) through every direction,
+// then copy the printed lines here. Zero offsets and unit scales mean "not calibrated".
+#define IMU_MAG_OFFSET_X     0.0f         // [uT]
+#define IMU_MAG_OFFSET_Y     0.0f
+#define IMU_MAG_OFFSET_Z     0.0f
+#define IMU_MAG_SCALE_X      1.0f
+#define IMU_MAG_SCALE_Y      1.0f
+#define IMU_MAG_SCALE_Z      1.0f
 
 // ---------------------------------------------------------------- MCU watchdog
 #define IWDG_TIMEOUT_US      250000     // a hung firmware resets the MCU; the relay output then floats (pull-down: open)

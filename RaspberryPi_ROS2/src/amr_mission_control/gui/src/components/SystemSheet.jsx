@@ -75,8 +75,8 @@ export default function SystemSheet({ open, onOpenChange, stack, prefs, setPrefs
   const opts = { target, mode, map: mode === "navigation" ? chosenMap : undefined, rviz: prefs.rviz };
   const canLaunch = mode === "mapping" || !!chosenMap;
 
-  const go = () => (running ? stack.relaunch(opts) : stack.launch(opts))
-    .then(() => toast({ title: mode === "mapping" ? "Mapping starting" : `Navigation starting on ${chosenMap}` }))
+  const go = () => (same ? stack.restart({ rviz: prefs.rviz }) : running ? stack.relaunch(opts) : stack.launch(opts))
+    .then(() => toast({ title: same ? "Stack restarted" : mode === "mapping" ? "Mapping starting" : `Navigation starting on ${chosenMap}` }))
     .catch(fail);
 
   const toggleRviz = (on) => {
@@ -186,10 +186,13 @@ export default function SystemSheet({ open, onOpenChange, stack, prefs, setPrefs
                   <Button
                     variant="primary"
                     icon={running ? RotateCw : Play}
-                    disabled={!canLaunch || same || busy === "launch" || !status}
+                    disabled={!canLaunch || busy === "launch" || busy === "stop" || !status || status.stopping}
                     onClick={go}
                   >
-                    {busy === "launch" ? "Launching…" : running ? (same ? "Running" : "Restart with these settings") : mode === "mapping" ? "Start mapping" : "Launch navigation"}
+                    {busy === "launch" ? (same ? "Restarting…" : "Launching…")
+                      : status?.stopping ? "Stopping…"
+                      : running ? (same ? "Restart" : "Restart with these settings")
+                      : mode === "mapping" ? "Start mapping" : "Launch navigation"}
                   </Button>
                 </div>
               </section>

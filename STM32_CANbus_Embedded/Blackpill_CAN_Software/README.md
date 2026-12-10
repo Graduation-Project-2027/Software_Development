@@ -4,7 +4,7 @@ Firmware for the **BODY** node of the LEVERAGE AMR: a WeAct Blackpill (STM32F411
 MCP2515 CAN controller. It is the robot's **e-stop authority**. It switches the relay that powers the
 hoverboard motor board, reads the physical e-stop button, watches the Raspberry Pi, and reports its
 state on the CAN bus. It also runs the lift (two motors with encoders, homed on limit switches),
-the stack light and the buzzer.
+the stack light and the buzzer, and for now reads the IMU and sends its orientation on the bus.
 
 The project builds with PlatformIO (Arduino / STM32duino). **Blackpill Tool.bat** opens a small desktop
 tool that builds, uploads over **SWD** (ST-Link) or **USB DFU**, and has a serial terminal with a live
@@ -35,19 +35,21 @@ The full wiring, with the driver circuits and the cables to the other boxes, is 
 | MCP2515 INT | PB0 | Reserved. The firmware polls over SPI |
 | Relay (hoverboard power) | PB12 | HIGH = closed. **Fit a pull-down on the relay driver**, so the relay stays open while the MCU is in reset or being flashed |
 | E-stop button | PB13 | Normally-closed contact to GND, internal pull-up. Pressed **or a broken wire** reads as pressed |
-| Stack light red / amber / green | PB14 / PB15 / PA8 | HIGH = on, each through a low-side MOSFET |
+| Stack light red / amber / green | PB14 / PB15 / PA1 | HIGH = on, each through a low-side MOSFET. Green was on PA8 before the IMU took it |
 | Buzzer | PB5 | HIGH = on |
 | Lift PWM left / right | PA2 / PA3 | TIM9, 20 kHz, to the Cytron driver |
 | Lift direction left / right | PB8 / PB9 | |
 | Lift encoder left A / B | PB6 / PB7 | TIM4 |
 | Lift encoder right A / B | PA15 / PB3 | TIM2 |
 | Lift limit switch A / B | PB10 / PB1 | Normally-closed to GND. Actuated or a broken wire reads as actuated |
+| IMU (MPU9250) SCL / SDA | PA8 / PB4 | I2C3, 400 kHz. VCC to 3V3, GND to G, AD0 to GND (address 0x68) |
 | Status LED | PC13 | On-board blue LED |
 | USB-C | PA11 / PA12 | Debug console (USB CDC) and DFU uploads |
 | SWD | PA13 (SWDIO), PA14 (SWCLK), GND, 3V3 | ST-Link uploads and debugging |
 
 The lift pins are tied to their timers. Moving one means changing `src/lift_hw.cpp`, not only
-`config.h`.
+`config.h`. The IMU pins are the only free hardware I2C pair on this chip: every other one is used
+by the lift.
 
 - **MCP2515 module supply.** Common blue modules run the MCP2515 and TJA1050 from 5 V. At 5 V the
   MCP2515's input-high threshold is above the Blackpill's 3.3 V outputs, which is out of spec even
@@ -138,6 +140,34 @@ blinking amber), paused (amber) or fault (red), and a buzzer pattern. With no fr
 the green light blinks: the controller is alive and waiting for the Pi. A latched e-stop overrides
 all of it with a blinking red and three beeps.
 
+**IMU.** An MPU9250 on I2C3 is read at 200 Hz. After power-up the gyro bias is measured while the
+robot stands still (about a second; it starts over if the robot moves), then a Mahony filter turns
+gyro and accelerometer into an orientation: roll and pitch are held to gravity, yaw is integrated
+gyro and drifts slowly. Samples taken while the total acceleration is more than 15 % away from 1 g
+(bumps, hard braking) do not correct the tilt. Four frames go out, one per loop pass and after the
+safety frames, so they never delay an e-stop:
+
+| ID | Content | Rate |
+|---|---|---|
+| 0x2A0 | orientation quaternion w, x, y, z (int16, value / 16384) | 100 Hz |
+| 0x2A1 | angular rate x, y, z (int16, mrad/s), sample counter (uint16) | 100 Hz |
+| 0x2A2 | acceleration x, y, z (int16, mm/s²), status, counter low byte | 100 Hz |
+| 0x2A3 | magnetometer x, y, z (int16, 0.1 µT, calibrated) | 20 Hz |
+
+Axes are the robot's: x forward, y left, z up. If the board is mounted another way, set
+`IMU_MOUNT_YAW_DEG` (0/90/180/270) and `IMU_MOUNT_UPSIDE_DOWN` in `config.h`; upside down shows as
+accel z near -9.8 in the `imu` command. The gyro bias is accepted when the gyro's standard deviation
+over a second is under 2 °/s on every axis, so lidar and drive vibration do not hold it up; while it
+waits, `imu` prints the last second's noise. After that the bias is kept up to date: whenever the hoverboard
+reports both wheels at 0 rpm, each quiet second's leftover rate (under 1.1 °/s) is bias, and 30 % of
+it goes into the stored bias. A gyro's bias wanders as the chip warms up; without this the heading
+crept 0.08 °/s with the robot standing still.
+The magnetometer is sent but nothing on the robot uses it until it has been checked against the map
+heading (`imu magcal`, then the offsets in `config.h`). If the sensor stops answering, the firmware
+frees the I2C bus and looks for it again every 2 s. On the Pi, `can_bridge` publishes `/imu/data`
+and `/imu/mag`. The same frames will come from a separate IMU node later (wiring.md, section 8);
+nothing on the Pi changes then.
+
 **Robustness.**
 - A 250 ms MCU watchdog: a hung firmware resets, and the relay output floats, so the pull-down
   opens the relay.
@@ -168,6 +198,9 @@ Open any serial terminal on the Blackpill's USB port; the baud rate does not mat
 | `lift` | Lift state, raw encoder counts, limit switches, duty |
 | `lift home` / `lift stop` / `lift up` / `lift down` / `lift 25` | Home, stop, or go to a height in mm |
 | `lift jog 200` | Open-loop nudge for 300 ms, positive = up. For bring-up: no limits are checked |
+| `imu` | IMU found or not, roll / pitch / yaw, rates, acceleration, magnetometer, gyro bias, read errors |
+| `imu cal` | Measure the gyro bias again. Keep still for about a second; yaw restarts at 0 |
+| `imu magcal [s]` | Magnetometer calibration: turn the sensor through every direction (upside down too) for s seconds (default 30), then paste the printed lines into `config.h` |
 | `stream on` / `stream off` | Machine-readable `@S key=value` status lines every 200 ms (used by the tool) |
 | `version`, `dfu`, `reboot` | Build info, reboot into the DFU bootloader, restart |
 
@@ -178,8 +211,9 @@ printed with a timestamp as they happen.
 
 **Is 500 kbit/s enough?** Yes. With the hoverboard at 50 Hz (command, odometry and motion frames),
 its 10 Hz status, and this node's 10 Hz status, the bus carries about 20 kbit/s with worst-case bit
-stuffing. The lift and light frames add little to that: about **5 % of 500 kbit/s**, half that at
-1 Mbit/s.
+stuffing. The lift and light frames add little to that. The IMU adds about 40 kbit/s (three
+8-byte frames at 100 Hz, one at 20 Hz). Together that is about **12 % of 500 kbit/s**, or 6 % at
+the project's 1 Mbit/s.
 
 The rule is simply that **every node uses the same bitrate**: the hoverboard
 (`CAN_BITRATE` in `Hoverboard_Firmware/Inc/config.h`), the Pi
@@ -202,21 +236,25 @@ default is 1 Mbit/s.
 
 - [`include/config.h`](include/config.h): pins, hoverboard node ID, the safety timings above,
   `WATCHDOG_ARM_ON_BOOT`, `BOOT_LATCHED` (start with the relay open until the Pi releases), and
-  the lift: driver type, switch arrangement, motor and encoder directions, travel, gains.
+  the lift: driver type, switch arrangement, motor and encoder directions, travel, gains; the IMU:
+  `IMU_ENABLED`, address, rates, filter gain, magnetometer offsets.
 - [`platformio.ini`](platformio.ini): `CAN_BITRATE` and `MCP2515_CRYSTAL_HZ` (edited by the tool),
   and the USB product name "AMR Body Controller".
 
 ## Testing
 
-The e-stop logic (`src/safety.cpp`), the lift controller (`src/lift.cpp`) and the light patterns
-(`src/indicator.cpp`) have no hardware dependency, and each has a host test. The lift test runs
-the controller against a simulated pair of lead screws: homing, moves, unequal motors, a jammed
-side, a missing switch, the e-stop.
+The e-stop logic (`src/safety.cpp`), the lift controller (`src/lift.cpp`), the light patterns
+(`src/indicator.cpp`) and the IMU maths (`src/imu_math.cpp`) have no hardware dependency, and each
+has a host test. The lift test runs the controller against a simulated pair of lead screws: homing,
+moves, unequal motors, a jammed side, a missing switch, the e-stop. The IMU test checks that tilt
+converges to gravity, that yaw follows the gyro, that bumps are ignored, the gyro bias and
+magnetometer calibration, and the frame encoding.
 
 ```bash
 g++ -std=c++17 -Iinclude -Isrc test_host/safety_host_test.cpp src/safety.cpp -o safety_test && ./safety_test
 g++ -std=c++17 -Iinclude -Isrc test_host/lift_host_test.cpp src/lift.cpp -o lift_test && ./lift_test
 g++ -std=c++17 -Iinclude -Isrc test_host/indicator_host_test.cpp src/indicator.cpp -o indicator_test && ./indicator_test
+g++ -std=c++17 -Iinclude -Isrc test_host/imu_host_test.cpp src/imu_math.cpp -o imu_test && ./imu_test
 ```
 
 On Windows without a compiler: `pip install ziglang`, then use `python -m ziglang c++` instead of
@@ -240,9 +278,11 @@ Blackpill_CAN_Software/
 ├── src/lift.{h,cpp}            lift controller (hardware independent)
 ├── src/lift_hw.{h,cpp}         encoder timers, PWM, limit switches
 ├── src/indicator.{h,cpp}       stack light and buzzer patterns (hardware independent)
+├── src/imu_math.{h,cpp}        orientation filter, calibration, IMU frames (hardware independent)
+├── src/imu_hw.{h,cpp}          MPU9250 and AK8963 on I2C3, sampling, frame queue
 ├── src/console.{h,cpp}         USB debug console
 ├── src/bootloader.{h,cpp}      reboot into the DFU bootloader
-├── test_host/                  host tests: e-stop, lift, lights
+├── test_host/                  host tests: e-stop, lift, lights, IMU
 └── tools/blackpill_gui.py      Blackpill Tool
 ```
 
@@ -250,9 +290,15 @@ Blackpill_CAN_Software/
 
 | Verified | Not yet verified |
 |---|---|
-| Firmware builds without warnings (`-Wall -Wextra`), both environments | Anything on hardware |
-| E-stop, lift and light logic: host tests pass | MCP2515 communication on the real module |
-| Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path, run against the real PlatformIO, dfu-util and OpenOCD with no board connected | Relay, button, light and buzzer wiring |
-| | Lift: timer and pin setup, motor and encoder directions, travel counts, gains |
-| | The USB `dfu` reboot (uses an RTC backup register; if it doesn't work, use BOOT0 + NRST) |
-| | Behaviour on the bus with the hoverboard and the Pi |
+| Firmware builds without warnings (`-Wall -Wextra`), both environments | Relay, button, light and buzzer wiring |
+| E-stop, lift, light and IMU logic: host tests pass | Lift: timer and pin setup, motor and encoder directions, travel counts, gains |
+| MCP2515 on the real module, 16 MHz crystal, 1 Mbit/s | The IMU on the real sensor (driver, axes, magnetometer) |
+| On the bus with the hoverboard and the Pi: `hbtest`, `canscan`, `hbdrive`, and driving from ROS | The USB `dfu` reboot (uses an RTC backup register; if it doesn't work, use BOOT0 + NRST) |
+| Host watchdog trip when the Pi stops sending, and release from the GUI | |
+| Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path | |
+
+**Power on the bench.** Don't power this board from one of the Pi's USB ports while the Pi runs the
+CAN bus. Twice, about five seconds after the Blackpill appeared on the Pi's USB, the Pi's SPI link to
+its MCP2515, the USB controller that port is on (a lidar on it disconnected too) and the Pi's
+firmware link all timed out together. Use a phone charger, or the Pi's 5 V and GND header pins into
+the Blackpill's 5V and G pins. On the robot it gets its own 5 V converter.

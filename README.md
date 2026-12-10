@@ -15,6 +15,107 @@ motor-controller firmware and the Raspberry Pi ROS 2 robot framework with its we
 | [Hoverboard_Firmware/README.md](Hoverboard_Firmware/README.md) | Motor controller firmware and CAN protocol |
 | [Electrical_Development: docs/wiring.md](https://github.com/Graduation-Project-2027/Electrical_Development/blob/main/docs/wiring.md) | Wiring: power, CAN, e-stop chain, lift, lights, and the pinout of every controller (separate repository) |
 
+## Launch everything (Windows or Linux)
+
+The work is split between two machines. The robot's Pi runs ROS and starts its own services at
+boot. Your laptop runs the GUI, the fleet manager and the firmware tools. The laptop can run
+Windows or Linux and does not need ROS.
+
+### What runs where
+
+| Machine | Program | Port | How it starts |
+|---|---|---|---|
+| Robot (Pi 5) | `can0` link and `can-watchdog` | | systemd, at boot |
+| Robot (Pi 5) | `amr-launcher` (`launcher_server.py`) | 8088, UDP beacon 8089 | systemd, at boot |
+| Robot (Pi 5) | ROS stack, rosbridge | 9090 | the **Launch** button in the GUI |
+| Laptop | GUI (`npm run dev`) | 5173 | you, in a terminal |
+| Laptop | Fleet manager (`fleet_server.py`) | 8090 | you, in a terminal |
+| Laptop | Blackpill Tool, Hoverboard Tool | | you, when flashing firmware |
+
+The Pi services are installed once, either by **Set up a Pi** in the GUI's Fleet workspace
+([fleet.md](RaspberryPi_ROS2/docs/fleet.md#setting-up-a-raspberry-pi-from-the-gui)) or by hand on
+the Pi with `sudo bash scripts/setup_pi_hardware.sh` plus the launcher service
+([USER_GUIDE.md §3](USER_GUIDE.md#3-start-the-robot-and-open-the-gui)).
+
+### Laptop setup (once)
+
+| Need | Windows | Linux (Ubuntu 24.04) |
+|---|---|---|
+| Python 3 with tkinter | Installer from [python.org](https://www.python.org/downloads/), tick "Add python.exe to PATH" | `sudo apt install python3 python3-tk` |
+| paramiko (Pi setup over SSH) | `pip install paramiko` | `sudo apt install python3-paramiko` |
+| Node.js 18 or newer | LTS installer from [nodejs.org](https://nodejs.org) | `sudo apt install nodejs npm` |
+| PlatformIO (firmware only) | VS Code with the PlatformIO extension | VS Code with the PlatformIO extension |
+| USB access (firmware only) | ST-Link driver; [Zadig](https://zadig.akeo.ie) WinUSB for DFU ([details](STM32_CANbus_Embedded/Blackpill_CAN_Software/README.md#blackpill-tool)) | `sudo usermod -aG dialout $USER`, the [PlatformIO udev rules](https://docs.platformio.org/en/latest/core/installation/udev-rules.html), then log out and back in |
+
+Then install the GUI's packages once (and again after a pull that changes `package.json`):
+
+```bash
+cd RaspberryPi_ROS2/src/amr_mission_control/gui
+npm install
+```
+
+The first time the fleet manager runs on Windows, the firewall asks about Python. Allow it on
+private networks, otherwise robots never show up in the Fleet workspace.
+
+### Every session
+
+1. Power the robot and wait about a minute for the Pi to boot. To check it, open
+   `http://<pi-ip>:8088/api/status` in a browser; it answers with a short JSON line.
+2. On the laptop, start the fleet manager in one terminal and the GUI in a second one.
+
+   Windows (PowerShell, from the `Software_Development` folder):
+
+   ```powershell
+   cd RaspberryPi_ROS2
+   python src\amr_mission_control\fleet_server.py
+   ```
+
+   ```powershell
+   cd RaspberryPi_ROS2\src\amr_mission_control\gui
+   npm run dev
+   ```
+
+   Linux:
+
+   ```bash
+   cd RaspberryPi_ROS2
+   python3 src/amr_mission_control/fleet_server.py
+   ```
+
+   ```bash
+   cd RaspberryPi_ROS2/src/amr_mission_control/gui
+   npm run dev
+   ```
+
+3. Open <http://localhost:5173>. The robot appears in the **Fleet** workspace within a few
+   seconds; click it to open its robot view. With one robot you can skip the fleet manager and
+   go straight to `http://localhost:5173/?robot=<pi-ip>`.
+4. Open **System**, pick Navigation (and a map) or Mapping, and press **Launch**. Pressing it
+   again with the same settings restarts the stack. **Stop** waits until every ROS process has
+   exited, so the next launch never overlaps the old one.
+
+To stop, press **Stop** in the GUI, then Ctrl+C in both laptop terminals. The Pi can stay on or
+be shut down with `sudo poweroff` over SSH.
+
+### Flashing firmware
+
+| Board | Windows | Linux |
+|---|---|---|
+| Blackpill (e-stop, lift, lights, IMU) | Double-click `STM32_CANbus_Embedded/Blackpill_CAN_Software/Blackpill Tool.bat` | `cd STM32_CANbus_Embedded/Blackpill_CAN_Software && python3 tools/blackpill_gui.py` |
+| Hoverboard | Double-click `Hoverboard_Firmware/Hoverboard Tool.bat` | `cd Hoverboard_Firmware && python3 tools/hoverboard_gui.py` |
+
+When the Blackpill is on the laptop's USB, unplug its 5 V header wire from the robot first, and
+don't power it from the Pi's USB: that once crashed the Pi's SPI and USB together. Without the
+tools, `pio run -t upload` works the same on both systems.
+
+### No robot at hand
+
+`npm run dev` in the GUI folder and open <http://localhost:5173/?preview>. Preview simulates the
+robot and a small fleet in the browser. For Gazebo you need Ubuntu 24.04 with ROS 2 Jazzy:
+`bash install_dependencies.sh --sim`, build, then `ros2 launch amr_navigation navigation.launch.py sim:=true`
+([launch.md](RaspberryPi_ROS2/docs/launch.md)). Gazebo does not run on Windows; use WSL 2 or a
+Linux machine.
+
 ## Mission control at a glance
 
 One browser tab runs the robot: launch mapping or navigation, map a site and save it, edit maps,

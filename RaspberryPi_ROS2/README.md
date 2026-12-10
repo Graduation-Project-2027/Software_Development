@@ -25,6 +25,11 @@ Gazebo and open RViz instead.
 
 ## Quick start
 
+For day-to-day use (Pi services that start at boot, GUI and fleet manager on a Windows or Linux
+laptop, firmware tools) follow
+[Launch everything](../README.md#launch-everything-windows-or-linux) in the top-level README. The
+commands below are for building and for running the stack by hand.
+
 On the robot (Raspberry Pi 5, Ubuntu 24.04 + ROS 2 Jazzy):
 
 ```bash
@@ -99,14 +104,13 @@ Details: [docs/mission_control.md](docs/mission_control.md#gui) and
 flowchart LR
     subgraph HW["amr_hardware (real) / Gazebo (sim:=true)"]
         L["2x RPLidar A1M8<br>/scan, /scan_rear"]
-        I["MPU9250 + Madgwick<br>/imu/data"]
-        C["CAN bridge<br>hoverboard + e-stop controller"]
+        C["CAN bridge<br>hoverboard, e-stop controller, IMU"]
     end
     L --> P["scan pipeline<br>filters, payload filter, merger"]
     P --> S["slam_toolbox<br>map -> odom"]
     P --> N["Nav2 (MPPI)"]
     C -- /odom --> E["EKF<br>odom -> base_footprint"]
-    I --> E
+    C -- /imu/data --> E
     E --> N
     S --> N
     N -- /cmd_vel --> C

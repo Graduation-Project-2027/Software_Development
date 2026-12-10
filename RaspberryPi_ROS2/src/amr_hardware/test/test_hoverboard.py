@@ -218,3 +218,91 @@ def test_lift_frames_match_the_dbc():
     s = hb.decode_lift_status(raw)
     assert s.state == hb.LIFT_MOVING and s.homed and s.limit_a and not s.at_target
     assert s.position == pytest.approx(0.0214) and s.skew == pytest.approx(-0.0003)
+
+
+def _imu_set(counter, quat=(16384, 0, 0, 0), gyro=(0, 0, 500), accel=(0, 0, 9807),
+             status=hb.IMU_STATUS_OK | hb.IMU_STATUS_GYRO_CAL):
+    """The three frames the firmware queues for one sample, in its order."""
+    return [
+        (hb.IMU_QUAT_ID, struct.pack("<hhhh", *quat)),
+        (hb.IMU_GYRO_ID, struct.pack("<hhhH", *gyro, counter)),
+        (hb.IMU_ACCEL_ID, struct.pack("<hhhBB", *accel, status, counter & 0xFF)),
+    ]
+
+
+def test_imu_set_is_assembled_on_the_accel_frame():
+    asm = hb.ImuAssembler()
+    out = [asm.feed(i, d, 10.0 + n) for n, (i, d) in enumerate(_imu_set(1000))]
+    assert out[:2] == [None, None]
+    s = out[2]
+    assert isinstance(s, hb.ImuSample) and s.calibrated
+    assert s.orientation == pytest.approx((1.0, 0.0, 0.0, 0.0))
+    assert s.angular_velocity == pytest.approx((0.0, 0.0, 0.5))
+    assert s.acceleration == pytest.approx((0.0, 0.0, 9.807))
+    assert (s.counter, s.stamp) == (1000, 12.0)
+
+
+def test_imu_quaternion_is_normalised():
+    q = hb.decode_imu_quat(struct.pack("<hhhh", 11585, 0, 0, 11586))   # 45 deg yaw, rounded
+    assert math.sqrt(sum(v * v for v in q)) == pytest.approx(1.0)
+    assert hb.decode_imu_quat(bytes(8)) == (1.0, 0.0, 0.0, 0.0)
+
+
+def test_imu_lost_frame_skips_the_sample_and_counts_gaps():
+    asm = hb.ImuAssembler(send_divider=2)
+    frames = _imu_set(10)
+    asm.feed(*frames[0], 0.0)              # gyro frame lost
+    assert asm.feed(*frames[2], 0.0) is None
+    assert asm.skipped == 1
+    for i, d in _imu_set(12):
+        s = asm.feed(i, d, 0.0)
+    assert s.counter == 12
+    for i, d in _imu_set(18):              # 14 and 16 never arrived
+        s = asm.feed(i, d, 0.0)
+    assert asm.gaps == 1 and asm.samples == 2
+
+
+def test_imu_counter_mismatch_is_not_joined():
+    asm = hb.ImuAssembler()
+    a, b = _imu_set(300), _imu_set(302)
+    asm.feed(*a[0], 0.0)
+    asm.feed(*a[1], 0.0)
+    assert asm.feed(*b[2], 0.0) is None    # accel from another sample
+
+
+def test_imu_uncalibrated_and_magnetometer():
+    asm = hb.ImuAssembler()
+    for i, d in _imu_set(5, status=hb.IMU_STATUS_OK):
+        s = asm.feed(i, d, 0.0)
+    assert not s.calibrated
+    m = asm.feed(hb.IMU_MAG_ID, struct.pack("<hhhBB", 250, -100, 400, 5, 0), 3.5)
+    assert isinstance(m, hb.MagSample)
+    assert m.field == pytest.approx((25e-6, -10e-6, 40e-6))
+    assert m.stamp == 3.5
+
+
+def test_imu_frames_match_the_dbc():
+    cantools = pytest.importorskip("cantools")
+    dbc = os.path.join(os.path.dirname(__file__), *[".."] * 4,
+                       "Hoverboard_Firmware", "docs", "hoverboard_can.dbc")
+    if not os.path.exists(dbc):
+        pytest.skip("DBC file not found (package installed outside the repository)")
+    db = cantools.database.load_file(dbc)
+    assert [db.get_message_by_name(n).frame_id for n in ("IMU_QUAT", "IMU_GYRO", "IMU_ACCEL", "IMU_MAG")] \
+        == list(hb.IMU_IDS)
+
+    asm = hb.ImuAssembler()
+    asm.feed(hb.IMU_QUAT_ID, db.encode_message("IMU_QUAT", {"qw": 0.7071, "qx": 0, "qy": 0, "qz": 0.7071}), 0)
+    asm.feed(hb.IMU_GYRO_ID, db.encode_message(
+        "IMU_GYRO", {"gyro_x": 0.01, "gyro_y": -0.02, "gyro_z": 1.5, "counter": 4242}), 0)
+    s = asm.feed(hb.IMU_ACCEL_ID, db.encode_message("IMU_ACCEL", {
+        "accel_x": 0.5, "accel_y": 0, "accel_z": 9.81, "imu_ok": 1, "gyro_calibrated": 1, "mag_ok": 1,
+        "mag_calibrated": 0, "accel_reference": 1, "counter_low": 4242 & 0xFF}), 0)
+    assert s is not None and s.calibrated and s.counter == 4242
+    assert s.status & hb.IMU_STATUS_MAG_OK and s.status & hb.IMU_STATUS_ACCEL_REF
+    assert s.angular_velocity == pytest.approx((0.01, -0.02, 1.5))
+    assert s.acceleration == pytest.approx((0.5, 0.0, 9.81))
+    assert s.orientation == pytest.approx((0.7071, 0, 0, 0.7071), abs=1e-3)
+    m = asm.feed(hb.IMU_MAG_ID, db.encode_message(
+        "IMU_MAG", {"mag_x": 21.5, "mag_y": -3.2, "mag_z": -40.0, "counter_low": 9}), 0)
+    assert m.field == pytest.approx((21.5e-6, -3.2e-6, -40e-6))

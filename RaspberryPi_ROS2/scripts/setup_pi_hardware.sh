@@ -7,11 +7,15 @@
 #   sudo bash scripts/setup_pi_hardware.sh --usb                 # USB CAN adapter (gs_usb): no overlay
 #
 # What it does (safe to run again):
-#   1. /boot/firmware/config.txt: SPI + the MCP2515 overlay (can0), I2C (IMU), full USB current
+#   1. /boot/firmware/config.txt: SPI + the MCP2515 overlay (can0), I2C, full USB current
 #   2. can0.service: brings can0 up at boot with an explicit bit timing
-#   3. lidars: /dev/lidar_front and /dev/lidar_rear by each lidar's own serial
+#   3. can-watchdog.service: restarts can0 if its transmit path stalls, and finds an
+#      MCP2515 that was not answering at boot (scripts/can-watchdog)
+#   4. lidars: /dev/lidar_front and /dev/lidar_rear by each lidar's own serial
 #      number, in any USB port (udev + lidar-id); ModemManager off
-#   4. reminds you to reboot
+#   5. ROS shared memory: RemoveIPC=no and lingering for the robot user, so an SSH
+#      logout cannot cut the running stack off from new ROS tools and subscriptions
+#   6. reminds you to reboot
 #
 # Name the lidars once, after the reboot:
 #   sudo bash scripts/setup_pi_hardware.sh --lidar SERIAL front
@@ -43,7 +47,7 @@ while [ $# -gt 0 ]; do
         --interrupt)  INTERRUPT="$2"; shift 2 ;;
         --usb)        USB=true; shift ;;
         --lidar)      LIDAR_SERIAL="${2^^}"; LIDAR_ROLE="$3"; shift 3 ;;
-        -h|--help)    sed -n '2,27p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,31p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
@@ -160,7 +164,28 @@ if ip link show can0 > /dev/null 2>&1; then
     systemctl restart can0.service && echo "  ✓ can0 is up" || echo "  ! can0 did not come up: journalctl -u can0"
 fi
 
-# ── 3. Lidars by their own serial number ─────────────────────────────
+# ── 3. CAN self-recovery ─────────────────────────────────────────────
+install -D -m 0755 "${SCRIPT_DIR}/can-watchdog" /usr/local/lib/amr/can-watchdog
+ln -sf /usr/local/lib/amr/can-watchdog /usr/local/bin/can-watchdog
+cat > /etc/systemd/system/can-watchdog.service <<'EOF'
+[Unit]
+Description=AMR CAN self-recovery (restarts a stalled can0, finds a late MCP2515)
+After=can0.service
+
+[Service]
+ExecStart=/usr/local/lib/amr/can-watchdog --interface can0
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable can-watchdog.service > /dev/null
+systemctl restart can-watchdog.service
+echo "  ✓ can-watchdog installed and running (journalctl -u can-watchdog)"
+
+# ── 4. Lidars by their own serial number ─────────────────────────────
 install -D -m 0755 "${SCRIPT_DIR}/lidar-id" /usr/local/lib/amr/lidar-id
 ln -sf /usr/local/lib/amr/lidar-id /usr/local/bin/lidar-id
 install -m 0644 "${SCRIPT_DIR}/99-amr-lidar.rules" /etc/udev/rules.d/99-amr-lidar.rules
@@ -179,11 +204,34 @@ fi
 udevadm control --reload
 echo "  ✓ lidar naming installed (/dev/lidar_<name>, names in ${LIDAR_CONF}); ModemManager off"
 
+# ── 5. ROS shared memory ─────────────────────────────────────────────
+# Fast DDS passes data between ROS processes on the same machine through /dev/shm. systemd-logind
+# deletes a user's /dev/shm files when that user's last login session ends (RemoveIPC=yes). The
+# stack runs as the robot user from amr-launcher.service, so every SSH logout of that user removed
+# its files: processes already connected kept working, but ros2 CLI tools, a restarted node or a new
+# rosbridge subscription found nobody. Lingering keeps the user's session alive; RemoveIPC=no
+# covers users that do not linger.
+ROBOT_USER="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
+mkdir -p /etc/systemd/logind.conf.d
+cat > /etc/systemd/logind.conf.d/90-amr-keep-ipc.conf <<'EOF'
+[Login]
+# ROS 2 (Fast DDS) talks between processes through /dev/shm. With RemoveIPC=yes, logind deletes
+# those files whenever the robot user's last login session ends (an SSH logout), and nothing new
+# can reach the running stack any more. Written by setup_pi_hardware.sh.
+RemoveIPC=no
+EOF
+if [ -n "$ROBOT_USER" ] && [ "$ROBOT_USER" != "root" ]; then
+    loginctl enable-linger "$ROBOT_USER"
+fi
+systemctl restart systemd-logind
+echo "  ✓ ROS shared memory kept across logouts (RemoveIPC=no${ROBOT_USER:+, ${ROBOT_USER} lingers})"
+
 echo ""
 echo "  Reboot to load the overlay:  sudo reboot"
 echo "  Then check:"
 echo "    ip -details link show can0      # state ERROR-ACTIVE, the timing above"
-echo "    candump can0                    # 0x011 from the body controller, 0x181/0x281/0x381 from the drive"
-echo "    sudo i2cdetect -y 1             # 68 = MPU9250"
+echo "    candump can0                    # 0x011 from the body controller, 0x181/0x281/0x381 from the drive,"
+echo "                                    # 0x2A0-0x2A3 from the IMU"
+echo "    can-watchdog --status           # can0 state, queue and counters"
 echo "    lidar-id --show                 # each lidar's serial; name them with --lidar SERIAL front|rear"
 echo "═══════════════════════════════════════════════════════════════"

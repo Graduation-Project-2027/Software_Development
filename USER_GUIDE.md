@@ -70,16 +70,50 @@ with PlatformIO or the Hoverboard Firmware Tool.
 
 ## 3. Start the robot and open the GUI
 
-After every boot, in a sourced shell on the robot:
+The short version, with Windows and Linux commands side by side, is in
+[README.md: Launch everything](README.md#launch-everything-windows-or-linux).
+
+**On the robot nothing has to be typed.** A Pi set up from the GUI (§19.2) starts the CAN link,
+the CAN watchdog and the launcher (`amr-launcher`, port 8088) at boot. On a Pi set up by hand,
+install them once:
 
 ```bash
-cd RaspberryPi_ROS2
-python3 src/amr_mission_control/launcher_server.py                 # terminal 1: launcher (port 8088)
-cd src/amr_mission_control/gui && npm run dev -- --host            # terminal 2: GUI (port 5173)
+cd ~/RaspberryPi_ROS2
+sudo bash scripts/setup_pi_hardware.sh          # CAN, can-watchdog, lidar names, I2C, USB power
+sudo tee /etc/systemd/system/amr-launcher.service >/dev/null <<EOF
+[Unit]
+Description=LEVERAGE AMR launcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$USER
+WorkingDirectory=$PWD
+ExecStart=/bin/bash -lc 'source /opt/ros/jazzy/setup.bash && source install/setup.bash && exec python3 src/amr_mission_control/launcher_server.py'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now amr-launcher
 ```
 
-Open `http://<robot-ip>:5173` on any laptop, tablet or phone on the same network. From now on
-everything (navigation, mapping, RViz, maps) is started from the GUI.
+`systemctl status amr-launcher` and `journalctl -u amr-launcher -f` show whether it runs.
+
+**On the laptop (Windows or Linux),** start the GUI from `RaspberryPi_ROS2/src/amr_mission_control/gui`:
+
+```bash
+npm install        # first time only
+npm run dev
+```
+
+Open `http://localhost:5173/?robot=<robot-ip>`, or start the fleet manager as well (§19.1) and
+pick the robot in the Fleet workspace. From now on everything (navigation, mapping, RViz, maps)
+is started from the GUI's **System** sheet.
+
+You can also run the GUI on the Pi itself (`npm run dev -- --host` there) and open
+`http://<robot-ip>:5173` from a tablet or phone.
 
 <details>
 <summary>Starting from a terminal instead</summary>
@@ -324,13 +358,27 @@ traffic rules are the ones `fleet_server.py` runs.
 
 ### 19.1 Start the fleet manager (laptop)
 
-```bash
+From the `RaspberryPi_ROS2` folder, in two terminals.
+
+Windows (PowerShell):
+
+```powershell
 pip install paramiko                                  # once: needed to set up Pis over SSH
-python3 src/amr_mission_control/fleet_server.py       # http://<laptop>:8090
-cd src/amr_mission_control/gui && npm run dev         # open the Fleet workspace
+python src\amr_mission_control\fleet_server.py        # http://<laptop>:8090
+cd src\amr_mission_control\gui; npm run dev           # second terminal: open the Fleet workspace
 ```
 
-The laptop needs Python 3 and this repository; it does not need ROS.
+Linux:
+
+```bash
+sudo apt install python3-paramiko                     # once: needed to set up Pis over SSH
+python3 src/amr_mission_control/fleet_server.py       # http://<laptop>:8090
+cd src/amr_mission_control/gui && npm run dev         # second terminal: open the Fleet workspace
+```
+
+The laptop needs Python 3, Node.js and this repository; it does not need ROS. On Windows, allow
+Python through the firewall on private networks the first time, or the robots' UDP beacons
+(port 8089) never arrive and the Fleet workspace stays empty.
 
 ### 19.2 Set up a new robot from the GUI
 

@@ -3,7 +3,7 @@
  *
  * E-stop authority on the robot CAN bus: switches the relay that powers the hoverboard board, reads
  * the e-stop button, watches the Pi (HB_CMD) and reports SAFETY_STATUS (0x011). It also drives the
- * stack light and the buzzer (BODY_CMD 0x020). Behaviour and protocol: RaspberryPi_ROS2/docs/hardware.md
+ * stack light and the buzzer (BODY_CMD 0x020), and for now reads the IMU (frames 0x2A0-0x2A3). Behaviour and protocol: RaspberryPi_ROS2/docs/hardware.md
  * and Hoverboard_Firmware/docs/hoverboard_can.dbc. Wiring: docs/wiring.md in Electrical_Development.
  */
 #include <Arduino.h>
@@ -13,6 +13,7 @@
 #include "app.h"
 #include "config.h"
 #include "console.h"
+#include "imu_hw.h"
 #include "lift_hw.h"
 #include "protocol.h"
 
@@ -188,6 +189,10 @@ void sendPending(uint32_t now) {
             lastLiftState_ = lift.state();
         }
     }
+
+    // IMU last, one frame per pass: the safety frames above always get a transmit buffer first.
+    CanFrame imuFrame;
+    if (imuHw::peekFrame(imuFrame) && app::sendFrame(imuFrame)) imuHw::popFrame();
 }
 
 void updateLed(uint32_t now) {
@@ -270,6 +275,7 @@ void setup() {
     }
 
     liftHw::begin();
+    imuHw::begin();
     console::begin();
     const bool watchdogReset = IWatchdog.isReset(true);
     delay(5);   // button pull-up settles
@@ -300,6 +306,7 @@ void loop() {
     app::safety.update(now, readButton());
     writeRelay(app::safety.relayClosed());
     liftHw::update(now, app::safety.active());
+    imuHw::update(now, app::safety.motionFresh(now) && app::safety.rpmLeft() == 0 && app::safety.rpmRight() == 0);
     sendPending(now);
     updateIndicator(now);
     updateLed(now);

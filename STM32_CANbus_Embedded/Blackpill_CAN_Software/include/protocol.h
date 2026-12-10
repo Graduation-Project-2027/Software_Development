@@ -18,6 +18,20 @@ constexpr uint16_t ID_HB_CMD_BASE    = 0x200;  // Pi -> board: i16 left rpm, i16
 constexpr uint16_t ID_HB_MOTION_BASE = 0x280;  // board -> Pi: i16 rpm L/R, i16 current L/R [A x100]
 constexpr uint16_t ID_HB_STATUS_BASE = 0x380;  // board -> Pi: battery, temperature, errors, flags, heartbeat
 
+// IMU (MPU9250). Sent by BODY for now; later by a separate IMU node with the same frames. 100 Hz, the
+// magnetometer 20 Hz. Robot axes: x forward, y left, z up.
+constexpr uint16_t ID_IMU_QUAT  = 0x2A0;  // i16 w, x, y, z  [1/16384]
+constexpr uint16_t ID_IMU_GYRO  = 0x2A1;  // i16 x, y, z [mrad/s], u16 sample counter
+constexpr uint16_t ID_IMU_ACCEL = 0x2A2;  // i16 x, y, z [mm/s^2], u8 status (IMU_STATUS_*), u8 counter low byte
+constexpr uint16_t ID_IMU_MAG   = 0x2A3;  // i16 x, y, z [0.1 uT, calibrated], u8 counter low byte, u8 0
+
+// IMU_ACCEL byte 6.
+constexpr uint8_t IMU_STATUS_OK        = 0x01;  // sensor answering
+constexpr uint8_t IMU_STATUS_GYRO_CAL  = 0x02;  // gyro bias measured: orientation and rates are usable
+constexpr uint8_t IMU_STATUS_MAG_OK    = 0x04;  // magnetometer answering
+constexpr uint8_t IMU_STATUS_MAG_CAL   = 0x08;  // magnetometer offsets set in config.h
+constexpr uint8_t IMU_STATUS_ACCEL_REF = 0x10;  // last sample was used to correct tilt (near 1 g)
+
 enum Cause : uint8_t {
     CAUSE_NONE         = 0,
     CAUSE_HOST_REQUEST = 1,

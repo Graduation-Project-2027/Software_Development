@@ -17,8 +17,11 @@
 | `rplidar_node`: *cannot bind to the specified serial port* | Wrong `serial_port` or user not in `dialout` (log out/in after `install_dependencies.sh`). |
 | A scan appears behind/mirrored in RViz | `flip_x_axis` / `inverted` for that lidar in `hardware.yaml`. |
 | Lidar sees the robot itself | Narrow `lower_angle`/`upper_angle` in `amr_mapping/config/laser_filters.yaml`. |
-| `mpu9250`: *Cannot talk to the MPU9250* | Wiring, I2C disabled, user not in `i2c`, or address 0x69 (AD0 high): `sudo i2cdetect -y 1`. |
-| Heading drifts | Recalibrate the gyro with the robot still (`/imu/calibrate_gyro`). Do not enable `use_mag` without a hard-iron calibration. |
+| `can_bridge`: *No IMU frames (0x2A0-0x2A3) on the bus* | Type `imu` in the body controller's console. "not found": check 3V3, GND, SCL on PA8, SDA on PB4, AD0 to GND. |
+| `/imu/data` silent but the IMU is found | The gyro bias is still being measured: keep the robot still for a second. `imu cal` starts it again. |
+| Heading drifts | Expected for the IMU's own yaw; the EKF uses its yaw rate and the map gives the heading. If the rate itself is off, `imu cal` with the robot still. |
+| `CAN send failed`, e-stop "controller lost the robot computer" | The Pi's CAN transmit path stalled. `can-watchdog` restarts it within about 2 s (`journalctl -u can-watchdog`); then release the e-stop. If it keeps happening, check what was plugged into the Pi's USB at that moment ([hardware.md](hardware.md#self-recovery-can-watchdog)). |
+| `ros2 topic echo` / `ros2 node list` on the Pi see nothing while the stack runs, or new GUI panels stay empty | The stack's shared-memory files in `/dev/shm` were deleted by systemd-logind when the robot user's last SSH session ended (`RemoveIPC`). `ls -l /proc/$(pgrep -f can_bridge)/fd \| grep deleted` shows it. Fixed by `setup_pi_hardware.sh` (RemoveIPC=no, lingering); restart the stack once afterwards. |
 | RViz on the laptop shows nothing | Same `ROS_DOMAIN_ID` on both machines, multicast allowed on the network, and no `use_sim_time` on the laptop. |
 | Lift links shown without transform in RViz | The body controller is not reporting: check `ros2 topic echo /lift/status` ([hardware.md](hardware.md#5-lift-lights-and-buzzer)). |
 

@@ -39,14 +39,16 @@ ekf_filter_node:
                        false, false, true,
                        false, false, false]
 
+        # The IMU's yaw is integrated gyro and drifts, so only its yaw rate and forward acceleration
+        # are fused; absolute heading comes from the map (slam_toolbox / AMCL).
         imu0: imu/data
         imu0_config: [false, false, false,
-                      true,  true,  true,
+                      true,  true,  false,
                       false, false, false,
-                      false,  false,  true,
-                      true,  false,  false]
-                      
+                      false, false, true,
+                      true,  false, false]
         imu0_differential: false
+        imu0_remove_gravitational_acceleration: true
        
 
         # [ADVANCED] The process noise covariance matrix can be difficult to tune, and can vary for each application, so it is

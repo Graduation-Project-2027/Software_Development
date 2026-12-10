@@ -1,7 +1,8 @@
 """Real-robot drivers on the Raspberry Pi 5.
 
-2x RPLidar A1M8 (/scan, /scan_rear), MPU9250 + Madgwick filter (/imu/data) and
-the CAN bridge (hoverboard drive board + STM32F411 e-stop controller). Included by
+2x RPLidar A1M8 (/scan, /scan_rear) and the CAN bridge: hoverboard drive board,
+STM32F411 body controller (e-stop, lights, lift) and the IMU, whose orientation filter runs
+on a microcontroller and arrives on CAN (/imu/data). Included by
 amr_bringup/bringup.launch.py when sim:=false; parameters in config/hardware.yaml.
 """
 
@@ -35,20 +36,6 @@ def generate_launch_description():
             namespace="rear_lidar",
             parameters=[config],
             remappings=[("scan", "/scan_rear")],
-            output="screen",
-        ),
-        Node(
-            package="amr_hardware",
-            executable="mpu9250_driver",
-            name="mpu9250",
-            parameters=[config],
-            output="screen",
-        ),
-        Node(
-            package="imu_filter_madgwick",
-            executable="imu_filter_madgwick_node",
-            name="imu_filter",
-            parameters=[config],
             output="screen",
         ),
         Node(
