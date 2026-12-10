@@ -102,6 +102,10 @@ BO_ 675 IMU_MAG: 8 IMU
  SG_ mag_z : 32|16@1- (0.1,0) [-3276.8|3276.7] "uT" PI
  SG_ counter_low : 48|8@1+ (1,0) [0|255] "" PI
 
+BO_ 680 IMU_CMD: 2 PI
+ SG_ command : 0|8@1+ (1,0) [0|255] "" IMU,BODY
+ SG_ argument : 8|8@1+ (1,0) [0|255] "s" IMU,BODY
+
 
 CM_ "Hoverboard mainboard (VARIANT_CAN) protocol. IDs shown for CAN_NODE_ID = 1: CMD 0x200+n, ODOM 0x180+n, MOTION 0x280+n, STATUS 0x380+n. All wheel values: positive = robot moves forward.";
 CM_ BU_ PI "Raspberry Pi 5 host (ROS 2).";
@@ -123,12 +127,13 @@ CM_ BO_ 513 "Wheel speed command, send at 50 Hz. SPD_MODE: rpm, clamped to N_MOT
 CM_ BO_ 385 "Hall-sensor odometry, 50 Hz. 6 steps per electrical revolution (~90 per wheel revolution on 15 pole-pair hub motors). Counters wrap: use int32 differences. Reset to 0 at board power-on.";
 CM_ BO_ 641 "Measured wheel speed and DC link current per motor, 50 Hz. Current averaged over the frame period.";
 CM_ BO_ 897 "Status and heartbeat, 10 Hz.";
-CM_ BU_ IMU "MPU9250 reader with the orientation filter on the microcontroller. For now the BODY controller sends these frames; a separate Bluepill IMU node will take them over unchanged.";
+CM_ BU_ IMU "MPU9250 reader with the orientation filter on the microcontroller: the Bluepill IMU node (STM32_CANbus_Embedded/Bluepill_IMU_Node), or the BODY controller while the IMU is wired to it. Both run the same code (STM32_CANbus_Embedded/Libraries/amr_imu) and send the same frames; only one may have IMU_ENABLED.";
 CM_ BO_ 672 "IMU orientation quaternion, robot axes (x forward, y left, z up), 100 Hz. Roll and pitch held to gravity, yaw integrated from the gyro (drifts). w >= 0.";
-CM_ BO_ 673 "IMU angular rate with the start-up gyro bias removed, 100 Hz. counter: the sender's sample counter (200 Hz), the same value as in IMU_ACCEL.";
+CM_ BO_ 673 "IMU angular rate with the gyro bias removed (measured at start-up, then kept up to date while the hoverboard reports both wheels at 0 rpm), 100 Hz. counter: the sender's sample counter (200 Hz), the same value as in IMU_ACCEL.";
 CM_ BO_ 674 "IMU acceleration (specific force: reads +9.81 on z when level and still), 100 Hz, plus sensor status. Sent after IMU_QUAT and IMU_GYRO of the same sample.";
 CM_ BO_ 675 "Magnetometer (AK8963), hard- and soft-iron corrected with the offsets in the sender's config.h, 20 Hz. Not fused on the robot until it has been checked against the map heading.";
 CM_ SG_ 674 gyro_calibrated "0 while the gyro bias is being measured after power-up (keep still about 1 s). Orientation and rates are not usable until 1.";
+CM_ BO_ 680 "Calibration request to whichever node reads the IMU. command 1: measure the gyro bias again (robot still about 1 s; gyro_calibrated reads 0 meanwhile and yaw restarts at 0). command 2: magnetometer calibration for argument seconds (0 = 30 s); the result is printed on that node's console.";
 CM_ SG_ 674 accel_reference "1 when this sample was used to correct tilt (total acceleration within 15 % of 1 g).";
 CM_ SG_ 897 battery_percent "Estimated from Li-ion cell voltage under load (BAT_CELLS cells).";
 CM_ SG_ 897 err_left "BLDC controller error code: bit0 hall sensors not connected, bit1 hall sensor short circuit, bit2 motor not running (stall).";
@@ -142,3 +147,4 @@ VAL_ 34 state 0 "unhomed" 1 "homing" 2 "idle" 3 "moving" 4 "fault" ;
 VAL_ 34 fault 0 "none" 1 "homing_timeout" 2 "stall" 3 "skew" ;
 VAL_ 32 light_mode 0 "idle" 1 "moving" 2 "paused" 3 "fault" ;
 VAL_ 32 buzzer 0 "off" 1 "slow" 2 "fast" ;
+VAL_ 680 command 1 "gyro_cal" 2 "mag_cal" ;

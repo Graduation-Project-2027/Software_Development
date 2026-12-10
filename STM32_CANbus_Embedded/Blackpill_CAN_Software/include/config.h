@@ -103,13 +103,15 @@
 #define ESTOP_BEEPS          3          // beeps when the e-stop trips
 #define ESTOP_BEEP_MS        150        // length of each beep and of the pause after it
 
-// ---------------------------------------------------------------- IMU (src/imu_hw.h)
+// ---------------------------------------------------------------- IMU (../Libraries/amr_imu/src/imu_hw.h)
 // MPU9250 on I2C3. BODY reads it for now and sends frames 0x2A0-0x2A3; the plan is a separate IMU node
 // (Electrical_Development: docs/wiring.md, section 8) that sends the same frames. Every other I2C pin
 // pair on this chip is taken by the lift, so these two are the only choice.
 #define IMU_ENABLED          1
 #define PIN_IMU_SCL          PA8          // I2C3 SCL
 #define PIN_IMU_SDA          PB4          // I2C3 SDA
+#define IMU_BUS_NAME         "I2C3 (SCL PA8, SDA PB4)"   // for console messages
+                                         // no IMU_PIN_INT: the INT pin is not wired here, a timer paces the reads
 #define IMU_I2C_HZ           400000
 #define IMU_I2C_ADDRESS      0x68         // AD0 low; 0x69 with AD0 high
 #define IMU_RATE_HZ          200          // read and filter rate

@@ -14,17 +14,29 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install platformio
-      - name: Body controller host tests (e-stop, lift, lights, IMU)
+      - name: Body controller host tests (e-stop, lift, lights)
         working-directory: STM32_CANbus_Embedded/Blackpill_CAN_Software
         run: |
-          for t in safety lift indicator imu_math; do
-            name=${t%_math}
-            g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Isrc test_host/${name}_host_test.cpp src/${t}.cpp -o ${name}_test
-            ./${name}_test
+          for t in safety lift indicator; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Iinclude -Isrc test_host/${t}_host_test.cpp src/${t}.cpp -o ${t}_test
+            ./${t}_test
           done
+      - name: Shared IMU library host tests (filter, calibration, frames)
+        working-directory: STM32_CANbus_Embedded/Libraries/amr_imu
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Isrc test/imu_host_test.cpp src/imu_math.cpp -o imu_test
+          ./imu_test
+      - name: IMU node host tests (CAN bit timing, wheel gate, LED)
+        working-directory: STM32_CANbus_Embedded/Bluepill_IMU_Node
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Isrc test_host/node_host_test.cpp src/node_logic.cpp -o node_test
+          ./node_test
       - name: Build body controller
         working-directory: STM32_CANbus_Embedded/Blackpill_CAN_Software
         run: pio run -e blackpill
+      - name: Build IMU node
+        working-directory: STM32_CANbus_Embedded/Bluepill_IMU_Node
+        run: pio run -e bluepill
       - name: Build hoverboard firmware (VARIANT_CAN)
         working-directory: Hoverboard_Firmware
         run: pio run -e VARIANT_CAN

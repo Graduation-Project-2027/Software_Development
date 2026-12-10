@@ -166,6 +166,7 @@ class CanBridge(Node):
         self.mag_pub = self.create_publisher(MagneticField, "imu/mag", 10)
         self.create_subscription(Float64, "lift_joint/cmd_pos", self._on_lift_cmd, 10)
         self.create_service(Trigger, "lift/home", self._on_lift_home)
+        self.create_service(Trigger, "imu/calibrate_gyro", self._on_imu_calibrate)
         self.create_subscription(Twist, "cmd_vel", self._on_cmd_vel, 10)
         self.create_subscription(Indicator, "indicator", self._on_indicator, 10)
         self.create_service(SetBool, "estop", self._on_estop)
@@ -318,6 +319,14 @@ class CanBridge(Node):
             self._lift_target = None       # stays at home until the next command
         response.success = self._send(hb.LIFT_CMD_ID, hb.encode_lift_cmd(hb.LIFT_HOME))
         response.message = "Lift homing" if response.success else "CAN send failed"
+        return response
+
+    def _on_imu_calibrate(self, request, response):
+        # The IMU node stops sending a calibrated status while it measures, so imu/data pauses for
+        # about a second and resumes on its own; _check_imu logs both changes.
+        response.success = self._send(hb.IMU_CMD_ID, hb.encode_imu_cmd(hb.IMU_CMD_GYRO_CAL))
+        response.message = ("Measuring the gyro bias: keep the robot still for about a second"
+                             if response.success else "CAN send failed")
         return response
 
     def _on_estop(self, request, response):

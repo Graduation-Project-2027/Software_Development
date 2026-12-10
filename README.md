@@ -103,6 +103,7 @@ be shut down with `sudo poweroff` over SSH.
 |---|---|---|
 | Blackpill (e-stop, lift, lights, IMU) | Double-click `STM32_CANbus_Embedded/Blackpill_CAN_Software/Blackpill Tool.bat` | `cd STM32_CANbus_Embedded/Blackpill_CAN_Software && python3 tools/blackpill_gui.py` |
 | Hoverboard | Double-click `Hoverboard_Firmware/Hoverboard Tool.bat` | `cd Hoverboard_Firmware && python3 tools/hoverboard_gui.py` |
+| Bluepill IMU node | `cd STM32_CANbus_Embedded\Bluepill_IMU_Node`, then `pio run -t upload` (or Upload in VS Code) | the same, with `/` |
 
 When the Blackpill is on the laptop's USB, unplug its 5 V header wire from the robot first, and
 don't power it from the Pi's USB: that once crashed the Pi's SPI and USB together. Without the
@@ -166,9 +167,13 @@ Build and upload using the PlatformIO extension or CLI from the firmware directo
 
 [`STM32_CANbus_Embedded/Blackpill_CAN_Software/`](STM32_CANbus_Embedded/Blackpill_CAN_Software/README.md) is the firmware of the BODY node: a WeAct Blackpill (STM32F411CEU6) with an MCP2515 CAN controller. It is the robot's e-stop authority: it switches the relay that powers the hoverboard board, reads the e-stop button, trips when the Pi stops sending commands, and reports `SAFETY_STATUS` on the bus. It also runs the lift (two motors with encoders, homed on limit switches), the stack light and the buzzer. **Blackpill Tool.bat** builds it, uploads over SWD (ST-Link) or USB DFU, and has a serial terminal with a live status panel.
 
+### IMU node (Bluepill)
+
+[`STM32_CANbus_Embedded/Bluepill_IMU_Node/`](STM32_CANbus_Embedded/Bluepill_IMU_Node/README.md) reads the MPU9250 on a Bluepill (STM32F103C8) with its built-in CAN controller, runs the orientation filter at 200 Hz and sends the IMU frames 0x2A0 to 0x2A3. Today the Blackpill reads the sensor; both boards run the same code from [`STM32_CANbus_Embedded/Libraries/amr_imu`](STM32_CANbus_Embedded/Libraries/amr_imu/README.md), so moving the IMU to the node changes nothing on the Pi.
+
 ### Raspberry Pi ROS 2 framework
 
-[`RaspberryPi_ROS2/`](RaspberryPi_ROS2/) contains the ROS 2 AMR framework that runs on the robot's Raspberry Pi 5. Its packages cover the robot description, hardware drivers (CAN bridge to the hoverboard board and the e-stop controller, MPU9250 IMU, two RPLidar A1M8), mapping, localization, navigation, teleoperation, and web-based mission control. Every launch file targets the real robot by default; `sim:=true` runs the same stack in Gazebo with RViz.
+[`RaspberryPi_ROS2/`](RaspberryPi_ROS2/) contains the ROS 2 AMR framework that runs on the robot's Raspberry Pi 5. Its packages cover the robot description, hardware drivers (CAN bridge to the hoverboard board, the e-stop controller and the IMU, two RPLidar A1M8), mapping, localization, navigation, teleoperation, and web-based mission control. Every launch file targets the real robot by default; `sim:=true` runs the same stack in Gazebo with RViz.
 
 - Main documentation: [ROS 2 README](RaspberryPi_ROS2/README.md)
 - Launch files and workflows: [docs/launch.md](RaspberryPi_ROS2/docs/launch.md)

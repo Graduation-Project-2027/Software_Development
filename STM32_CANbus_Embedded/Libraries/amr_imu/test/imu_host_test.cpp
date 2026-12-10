@@ -1,5 +1,5 @@
-// Host test of the IMU maths (src/imu_math.cpp): filter, calibration, CAN payloads. From the project folder:
-//   g++ -std=c++17 -Iinclude -Isrc test_host/imu_host_test.cpp src/imu_math.cpp -o imu_test && ./imu_test
+// Host test of the IMU maths (src/imu_math.cpp): filter, calibration, CAN payloads. From Libraries/amr_imu:
+//   g++ -std=c++17 -Isrc test/imu_host_test.cpp src/imu_math.cpp -o imu_test && ./imu_test
 // (any host compiler: g++, clang++, or "python -m ziglang c++" after "pip install ziglang")
 #include <cmath>
 #include <cstdio>

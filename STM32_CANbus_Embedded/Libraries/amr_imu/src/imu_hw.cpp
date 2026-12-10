@@ -6,16 +6,19 @@
 #include <stdio.h>
 
 #include "config.h"
-#include "console.h"
-#include "protocol.h"
+
+static_assert(1000 % IMU_RATE_HZ == 0 && IMU_RATE_HZ >= 50 && IMU_RATE_HZ <= 500,
+              "IMU_RATE_HZ must divide the sensor's 1 kHz rate (50, 100, 125, 200, 250, 500)");
+static_assert(IMU_SEND_DIVIDER >= 1 && IMU_MAG_DIVIDER % IMU_SEND_DIVIDER == 0,
+              "IMU_MAG_DIVIDER must be a multiple of IMU_SEND_DIVIDER");
 
 namespace {
 
 // MPU9250 registers
 constexpr uint8_t MPU_ADDR = IMU_I2C_ADDRESS;
 constexpr uint8_t SMPLRT_DIV = 0x19, CONFIG = 0x1A, GYRO_CONFIG = 0x1B, ACCEL_CONFIG = 0x1C, ACCEL_CONFIG2 = 0x1D,
-                  INT_PIN_CFG = 0x37, ACCEL_XOUT_H = 0x3B, USER_CTRL = 0x6A, PWR_MGMT_1 = 0x6B, PWR_MGMT_2 = 0x6C,
-                  WHO_AM_I = 0x75;
+                  INT_PIN_CFG = 0x37, INT_ENABLE = 0x38, ACCEL_XOUT_H = 0x3B, USER_CTRL = 0x6A, PWR_MGMT_1 = 0x6B,
+                  PWR_MGMT_2 = 0x6C, WHO_AM_I = 0x75;
 // AK8963 magnetometer, reached through the MPU9250's I2C bypass
 constexpr uint8_t AK_ADDR = 0x0C;
 constexpr uint8_t AK_WIA = 0x00, AK_ST1 = 0x02, AK_CNTL1 = 0x0A, AK_ASAX = 0x10;
@@ -24,7 +27,9 @@ constexpr float ACCEL_SCALE = imu::GRAVITY / 8192.0f;          // +-4 g
 constexpr float GYRO_SCALE = (3.14159265f / 180.0f) / 65.5f;  // +-500 deg/s
 constexpr float MAG_SCALE = 0.15f;                             // uT per LSB, 16-bit output
 constexpr uint32_t PERIOD_US = 1000000UL / IMU_RATE_HZ;
-constexpr uint8_t MAG_READ_DIVIDER = IMU_RATE_HZ / 50;         // AK8963 runs at 100 Hz; read at 50 Hz
+constexpr uint8_t RATE_DIVIDER = 1000 / IMU_RATE_HZ - 1;       // SMPLRT_DIV: 1 kHz / (1 + div)
+constexpr uint8_t MAG_READ_DIVIDER = IMU_RATE_HZ / 50 > 0 ? IMU_RATE_HZ / 50 : 1;   // AK8963 at 100 Hz; read at 50 Hz
+constexpr uint32_t INT_SILENT_US = 100000;                     // no data-ready pulse this long: use the timer
 constexpr uint8_t FAILS_BEFORE_LOST = 5;
 constexpr uint8_t QUEUE_LEN = 8;
 
@@ -34,18 +39,32 @@ imu::BiasEstimator biasEstimator(IMU_GYRO_CAL_SAMPLES, IMU_GYRO_MAX_STD, IMU_GYR
 imu::BiasEstimator biasTracker(IMU_GYRO_CAL_SAMPLES, IMU_GYRO_MAX_STD, IMU_BIAS_TRACK_MAX);   // leftover, wheels still
 imu::MagCalibrator magCalibrator;
 imuHw::Info info_;
+imuHw::Log log_;
 
 const imu::Vec3 MAG_OFFSET = {IMU_MAG_OFFSET_X, IMU_MAG_OFFSET_Y, IMU_MAG_OFFSET_Z};
 const imu::Vec3 MAG_SCALE_CAL = {IMU_MAG_SCALE_X, IMU_MAG_SCALE_Y, IMU_MAG_SCALE_Z};
 
 float asa_[3] = {1, 1, 1};
-bool started_ = false;
+bool started_ = false, useInt_ = false;
 uint32_t lastUs_ = 0, lastRetry_ = 0, magCalEnd_ = 0;
 uint16_t counter_ = 0;
 uint8_t fails_ = 0, magTick_ = 0;
 
-CanFrame queue_[QUEUE_LEN];
+imuHw::Frame queue_[QUEUE_LEN];
 uint8_t head_ = 0, count_ = 0;
+
+#ifdef IMU_PIN_INT
+volatile uint32_t drdyUs_ = 0;
+volatile bool drdy_ = false;
+void onDataReady() {
+    drdyUs_ = micros();
+    drdy_ = true;
+}
+#endif
+
+void event(const char *msg) {
+    if (log_.event) log_.event(msg);
+}
 
 bool writeReg(uint8_t addr, uint8_t reg, uint8_t value) {
     bus.beginTransmission(addr);
@@ -66,10 +85,10 @@ bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
 int16_t be16(const uint8_t *p) { return (int16_t)((p[0] << 8) | p[1]); }
 int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }
 
-// The Blackpill can reset in the middle of a read (flashing, watchdog, the reset button) while the
-// sensor keeps its power. The sensor is then still half way through a byte: it may hold SDA low, or
-// answer every new request with garbage (WHO_AM_I 0xFF) until it is power-cycled. Clock pulses until
-// it lets go of SDA, then a STOP, put its I2C logic back to idle without touching its power.
+// The board can reset in the middle of a read (flashing, watchdog, the reset button) while the sensor
+// keeps its power. The sensor is then still half way through a byte: it may hold SDA low, or answer
+// every new request with garbage (WHO_AM_I 0xFF) until it is power-cycled. Clock pulses until it lets
+// go of SDA, then a STOP, put its I2C logic back to idle without touching its power.
 void releaseBus(bool started) {
     if (started) bus.end();
     const auto pause = [] { delayMicroseconds(5); };
@@ -101,7 +120,7 @@ void releaseBus(bool started) {
     bus.setClock(IMU_I2C_HZ);
 }
 
-void push(const CanFrame &f) {
+void push(const imuHw::Frame &f) {
     if (count_ == QUEUE_LEN) {   // CAN busy for a while: drop the oldest frame
         head_ = (head_ + 1) % QUEUE_LEN;
         count_--;
@@ -133,17 +152,23 @@ bool tryInit() {
     if (who != 0x71 && who != 0x73 && who != 0x70 && who != 0x74 && who != 0x75) return false;
     // Start from a known state: whatever an earlier firmware or a half-finished start left behind.
     if (!writeReg(MPU_ADDR, PWR_MGMT_1, 0x80)) return false;
-    delay(100);   // the datasheet's reset time; once per start, before the safety loop depends on it
+    delay(100);   // the datasheet's reset time; once per start
+    bool intEnabled = false;
+#ifdef IMU_PIN_INT
+    intEnabled = true;
+#endif
     const bool ok = writeReg(MPU_ADDR, PWR_MGMT_1, 0x01) &&      // awake, gyro PLL clock
                     (delay(5), true) &&
                     writeReg(MPU_ADDR, PWR_MGMT_2, 0x00) &&      // all axes on
                     writeReg(MPU_ADDR, CONFIG, 0x04) &&          // gyro low-pass 20 Hz (vibration), 1 kHz internal
-                    writeReg(MPU_ADDR, SMPLRT_DIV, 4) &&         // 1 kHz / 5 = 200 Hz output rate
+                    writeReg(MPU_ADDR, SMPLRT_DIV, RATE_DIVIDER) &&
                     writeReg(MPU_ADDR, GYRO_CONFIG, 0x08) &&     // +-500 deg/s
                     writeReg(MPU_ADDR, ACCEL_CONFIG, 0x08) &&    // +-4 g
                     writeReg(MPU_ADDR, ACCEL_CONFIG2, 0x04) &&   // accel low-pass 20 Hz
                     writeReg(MPU_ADDR, USER_CTRL, 0x00) &&       // internal I2C master off...
-                    writeReg(MPU_ADDR, INT_PIN_CFG, 0x02);       // ...and bypass on, so the AK8963 is on our bus
+                    writeReg(MPU_ADDR, INT_PIN_CFG, 0x02) &&     // ...and bypass on, so the AK8963 is on our bus.
+                                                                 // INT: active high, push-pull, 50 us pulse
+                    writeReg(MPU_ADDR, INT_ENABLE, intEnabled ? 0x01 : 0x00);   // pulse when a sample is ready
     if (!ok) return false;
     info_.magPresent = initMagnetometer();
     return true;
@@ -152,21 +177,22 @@ bool tryInit() {
 void finishMagCalibration() {
     info_.magCalRunning = false;
     if (!magCalibrator.usable()) {
-        console::event("IMU magcal: not enough rotation. Turn through every direction (roll it over too) and retry");
+        event("IMU magcal: not enough rotation. Turn through every direction (roll it over too) and retry");
         return;
     }
     const imu::Vec3 o = magCalibrator.offset(), s = magCalibrator.scale();
     const float ov[3] = {o.x, o.y, o.z}, sv[3] = {s.x, s.y, s.z};
     const char axis[3] = {'X', 'Y', 'Z'};
-    console::event("IMU magcal done. Paste into include/config.h and rebuild:");
+    event("IMU magcal done. Paste into include/config.h and rebuild:");
+    if (!log_.print) return;
     char a[16];
     for (int i = 0; i < 3; i++) {
         imu::formatFixed(a, sizeof a, ov[i], 1);
-        console::printf("#define IMU_MAG_OFFSET_%c     %sf\r\n", axis[i], a);
+        log_.print("#define IMU_MAG_OFFSET_%c     %sf\r\n", axis[i], a);
     }
     for (int i = 0; i < 3; i++) {
         imu::formatFixed(a, sizeof a, sv[i], 3);
-        console::printf("#define IMU_MAG_SCALE_%c      %sf\r\n", axis[i], a);
+        log_.print("#define IMU_MAG_SCALE_%c      %sf\r\n", axis[i], a);
     }
 }
 
@@ -192,7 +218,7 @@ void queueFrames(bool mag) {
                            (info_.magPresent ? proto::IMU_STATUS_MAG_OK : 0) |
                            (info_.magCalibrated ? proto::IMU_STATUS_MAG_CAL : 0) |
                            (filter.accelUsed() ? proto::IMU_STATUS_ACCEL_REF : 0);
-    CanFrame f;
+    imuHw::Frame f;
     f.len = 8;
 
     f.id = proto::ID_IMU_QUAT;
@@ -224,7 +250,7 @@ void lost() {
     info_.present = false;
     info_.gyroCalibrated = false;
     count_ = 0;
-    console::event("IMU stopped answering on I2C3 (PA8/PB4). Looking for it again every 2 s");
+    event("IMU stopped answering on " IMU_BUS_NAME ". Looking for it again every 2 s");
     releaseBus(true);
 }
 
@@ -232,10 +258,15 @@ void lost() {
 
 namespace imuHw {
 
-void begin() {
+void begin(const Log &log) {
+    log_ = log;
     info_.magCalibrated = MAG_OFFSET.x != 0 || MAG_OFFSET.y != 0 || MAG_OFFSET.z != 0 || MAG_SCALE_CAL.x != 1 ||
                           MAG_SCALE_CAL.y != 1 || MAG_SCALE_CAL.z != 1;
 #if IMU_ENABLED
+#ifdef IMU_PIN_INT
+    pinMode(IMU_PIN_INT, INPUT);
+    attachInterrupt(digitalPinToInterrupt(IMU_PIN_INT), onDataReady, RISING);
+#endif
     releaseBus(false);
     started_ = true;
     lastRetry_ = millis() - IMU_RETRY_MS;   // look for it on the first update
@@ -253,20 +284,45 @@ void update(uint32_t nowMs, bool wheelsStill) {
         info_.present = true;
         fails_ = 0;
         biasEstimator.restart();
+        biasTracker.restart();
         info_.gyroCalibrated = false;
         filter.reset();
         lastUs_ = micros();
+#ifdef IMU_PIN_INT
+        useInt_ = true;
+        drdy_ = false;
+#endif
+        info_.dataReady = useInt_;
         char msg[96];
         snprintf(msg, sizeof msg, "IMU found (WHO_AM_I 0x%02X), magnetometer %s. Keep still ~1 s for the gyro bias",
                  info_.whoAmI, info_.magPresent ? "found" : "not found");
-        console::event(msg);
+        event(msg);
         return;
     }
 
-    const uint32_t us = micros();
-    if (us - lastUs_ < PERIOD_US) return;
+    uint32_t us;
+#ifdef IMU_PIN_INT
+    if (useInt_) {
+        if (!drdy_) {
+            if (micros() - lastUs_ > INT_SILENT_US) {
+                useInt_ = false;
+                info_.dataReady = false;
+                event("IMU: no pulses on the INT pin; reading on a timer instead (check the INT wire)");
+            }
+            return;
+        }
+        noInterrupts();
+        us = drdyUs_;
+        drdy_ = false;
+        interrupts();
+    } else
+#endif
+    {
+        us = micros();
+        if (us - lastUs_ < PERIOD_US) return;
+    }
     float dt = (us - lastUs_) * 1e-6f;
-    if (dt > 0.05f) dt = 1.0f / IMU_RATE_HZ;   // after a stall, do not integrate the gap
+    if (dt > 0.05f || dt <= 0) dt = 1.0f / IMU_RATE_HZ;   // after a stall, do not integrate the gap
     lastUs_ = us;
 
     uint8_t b[14];   // accel x, y, z, temperature, gyro x, y, z (big-endian)
@@ -288,7 +344,8 @@ void update(uint32_t nowMs, bool wheelsStill) {
         info_.gyroCalibrated = true;
         info_.gyroBias = biasEstimator.bias();
         filter.initFromAccel(info_.accel);
-        console::event("IMU gyro bias measured; orientation running");
+        biasTracker.restart();
+        event("IMU gyro bias measured; orientation running");
     }
     const imu::Vec3 &bias = info_.gyroBias;
     info_.gyro = {gyroRaw.x - bias.x, gyroRaw.y - bias.y, gyroRaw.z - bias.z};
@@ -317,7 +374,7 @@ void update(uint32_t nowMs, bool wheelsStill) {
     if (counter_ % IMU_SEND_DIVIDER == 0) queueFrames(info_.magPresent && counter_ % IMU_MAG_DIVIDER == 0);
 }
 
-bool peekFrame(CanFrame &f) {
+bool peekFrame(Frame &f) {
     if (count_ == 0) return false;
     f = queue_[head_];
     return true;
@@ -327,6 +384,29 @@ void popFrame() {
     if (count_ == 0) return;
     head_ = (head_ + 1) % QUEUE_LEN;
     count_--;
+}
+
+bool command(const uint8_t *data, uint8_t len, uint32_t nowMs) {
+    if (len < 1) return false;
+    if (data[0] == proto::IMU_CMD_GYRO_CAL) {
+        recalibrateGyro();
+        event("IMU: gyro bias requested over CAN. Measuring; keep the robot still");
+        return true;
+    }
+    if (data[0] == proto::IMU_CMD_MAG_CAL) {
+        if (!info_.magPresent) {
+            event("IMU: magnetometer calibration requested over CAN, but there is no magnetometer");
+            return false;
+        }
+        const uint32_t sec = len > 1 && data[1] ? data[1] : 30;
+        startMagCalibration(nowMs, sec * 1000);
+        char msg[96];
+        snprintf(msg, sizeof msg, "IMU: magnetometer calibration requested over CAN, %lu s. Turn it every way",
+                 (unsigned long)sec);
+        event(msg);
+        return true;
+    }
+    return false;
 }
 
 const Info &info() { return info_; }

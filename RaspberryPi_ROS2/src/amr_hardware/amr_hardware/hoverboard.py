@@ -28,13 +28,17 @@ _SAFETY = struct.Struct("<BB")       # flags (bits 0-2) + cause (bits 4-6), hear
 _LIFT_CMD = struct.Struct("<BH")     # command, target [0.1 mm]
 _LIFT_STATUS = struct.Struct("<BBhhBB")  # state, flags, position [0.1 mm], skew [0.1 mm], fault, heartbeat
 
-# IMU (MPU9250). Sent by the body controller for now, later by its own node; same frames either way.
+# IMU (MPU9250). Sent by the Bluepill IMU node, or by the body controller while the IMU is wired to it;
+# same frames and the same firmware code either way.
 # Robot axes: x forward, y left, z up. 100 Hz, the magnetometer 20 Hz.
 IMU_QUAT_ID = 0x2A0                  # w, x, y, z  [1/16384]
 IMU_GYRO_ID = 0x2A1                  # x, y, z [mrad/s], u16 sample counter
 IMU_ACCEL_ID = 0x2A2                 # x, y, z [mm/s^2], status, counter low byte
 IMU_MAG_ID = 0x2A3                   # x, y, z [0.1 uT], counter low byte
 IMU_IDS = (IMU_QUAT_ID, IMU_GYRO_ID, IMU_ACCEL_ID, IMU_MAG_ID)
+IMU_CMD_ID = 0x2A8                   # Pi -> IMU: command, argument
+IMU_CMD_GYRO_CAL = 1                 # measure the gyro bias again (robot still ~1 s)
+IMU_CMD_MAG_CAL = 2                  # magnetometer calibration for `argument` seconds (0 = 30 s)
 _IMU_VEC = struct.Struct("<hhh")
 _IMU_QUAT = struct.Struct("<hhhh")
 
@@ -158,6 +162,11 @@ def encode_cmd(rpm_left, rpm_right):
 def encode_estop(active):
     """ESTOP payload: 1 = stop (latched on every node), 0 = release."""
     return bytes([1 if active else 0])
+
+
+def encode_imu_cmd(command, seconds=0):
+    """IMU_CMD payload for the node that reads the IMU."""
+    return bytes([command & 0xFF, max(0, min(255, int(seconds)))])
 
 
 def encode_body_cmd(light_mode, buzzer=BUZZER_OFF):

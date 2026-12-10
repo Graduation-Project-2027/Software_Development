@@ -165,8 +165,13 @@ crept 0.08 °/s with the robot standing still.
 The magnetometer is sent but nothing on the robot uses it until it has been checked against the map
 heading (`imu magcal`, then the offsets in `config.h`). If the sensor stops answering, the firmware
 frees the I2C bus and looks for it again every 2 s. On the Pi, `can_bridge` publishes `/imu/data`
-and `/imu/mag`. The same frames will come from a separate IMU node later (wiring.md, section 8);
-nothing on the Pi changes then.
+and `/imu/mag`, and its `imu/calibrate_gyro` service sends IMU_CMD (0x2A8), which runs `imu cal` here.
+
+The IMU code is not in this project's `src/`: it lives in
+[`../Libraries/amr_imu`](../Libraries/amr_imu/README.md) and is shared with the
+[Bluepill IMU node](../Bluepill_IMU_Node/README.md), which reads the same sensor with the same filter
+and sends the same frames. When the IMU moves to that node, set `IMU_ENABLED 0` in this
+`config.h` and rebuild: only one node may send the IMU frames. Nothing on the Pi changes.
 
 **Robustness.**
 - A 250 ms MCU watchdog: a hung firmware resets, and the relay output floats, so the pull-down
@@ -244,17 +249,15 @@ default is 1 Mbit/s.
 ## Testing
 
 The e-stop logic (`src/safety.cpp`), the lift controller (`src/lift.cpp`), the light patterns
-(`src/indicator.cpp`) and the IMU maths (`src/imu_math.cpp`) have no hardware dependency, and each
-has a host test. The lift test runs the controller against a simulated pair of lead screws: homing,
-moves, unequal motors, a jammed side, a missing switch, the e-stop. The IMU test checks that tilt
-converges to gravity, that yaw follows the gyro, that bumps are ignored, the gyro bias and
-magnetometer calibration, and the frame encoding.
+(`src/indicator.cpp`) have no hardware dependency, and each has a host test. The lift test runs the
+controller against a simulated pair of lead screws: homing, moves, unequal motors, a jammed side, a
+missing switch, the e-stop. The IMU maths has its own test in
+[`../Libraries/amr_imu`](../Libraries/amr_imu/README.md#testing).
 
 ```bash
 g++ -std=c++17 -Iinclude -Isrc test_host/safety_host_test.cpp src/safety.cpp -o safety_test && ./safety_test
 g++ -std=c++17 -Iinclude -Isrc test_host/lift_host_test.cpp src/lift.cpp -o lift_test && ./lift_test
 g++ -std=c++17 -Iinclude -Isrc test_host/indicator_host_test.cpp src/indicator.cpp -o indicator_test && ./indicator_test
-g++ -std=c++17 -Iinclude -Isrc test_host/imu_host_test.cpp src/imu_math.cpp -o imu_test && ./imu_test
 ```
 
 On Windows without a compiler: `pip install ziglang`, then use `python -m ziglang c++` instead of
@@ -278,11 +281,10 @@ Blackpill_CAN_Software/
 ├── src/lift.{h,cpp}            lift controller (hardware independent)
 ├── src/lift_hw.{h,cpp}         encoder timers, PWM, limit switches
 ├── src/indicator.{h,cpp}       stack light and buzzer patterns (hardware independent)
-├── src/imu_math.{h,cpp}        orientation filter, calibration, IMU frames (hardware independent)
-├── src/imu_hw.{h,cpp}          MPU9250 and AK8963 on I2C3, sampling, frame queue
 ├── src/console.{h,cpp}         USB debug console
 ├── src/bootloader.{h,cpp}      reboot into the DFU bootloader
-├── test_host/                  host tests: e-stop, lift, lights, IMU
+├── test_host/                  host tests: e-stop, lift, lights
+                                the IMU code: ../Libraries/amr_imu (shared with the Bluepill IMU node)
 └── tools/blackpill_gui.py      Blackpill Tool
 ```
 
@@ -292,9 +294,10 @@ Blackpill_CAN_Software/
 |---|---|
 | Firmware builds without warnings (`-Wall -Wextra`), both environments | Relay, button, light and buzzer wiring |
 | E-stop, lift, light and IMU logic: host tests pass | Lift: timer and pin setup, motor and encoder directions, travel counts, gains |
-| MCP2515 on the real module, 16 MHz crystal, 1 Mbit/s | The IMU on the real sensor (driver, axes, magnetometer) |
+| MCP2515 on the real module, 16 MHz crystal, 1 Mbit/s | IMU axes on the robot, and the magnetometer |
 | On the bus with the hoverboard and the Pi: `hbtest`, `canscan`, `hbdrive`, and driving from ROS | The USB `dfu` reboot (uses an RTC backup register; if it doesn't work, use BOOT0 + NRST) |
 | Host watchdog trip when the Pi stops sending, and release from the GUI | |
+| MPU9250 on the bench: found again after resets, bias in about 2 s, frames at 100 Hz on the Pi, no heading creep with the wheels still | |
 | Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path | |
 
 **Power on the bench.** Don't power this board from one of the Pi's USB ports while the Pi runs the

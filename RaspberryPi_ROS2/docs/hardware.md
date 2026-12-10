@@ -3,7 +3,7 @@
 | Component | Connection | ROS driver | ROS interface |
 |---|---|---|---|
 | 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_node` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
-| MPU9250 (+ AK8963 compass), filtered on a microcontroller | CAN frames 0x2A0–0x2A3 (sent by the body controller for now) | `amr_hardware/can_bridge` | `/imu/data`, `/imu/mag` |
+| MPU9250 (+ AK8963 compass), filtered on a microcontroller | CAN frames 0x2A0–0x2A3 (from the body controller now, the Bluepill IMU node later) | `amr_hardware/can_bridge` | `/imu/data`, `/imu/mag` |
 | 1x hoverboard mainboard: two hub motors on the centre axle (differential drive, 4 corner casters) | CAN, SocketCAN `can0` | `amr_hardware/can_bridge` | `/cmd_vel` in; `/odom`, `/joint_states`, `/hoverboard/status` out |
 | STM32F411CEU6 body controller: e-stop authority, relay that switches the hoverboard board on | same CAN bus | `amr_hardware/can_bridge` | `/estop` service, `/estop/status` |
 | Lift (two motors with encoders), stack light, buzzer | same STM32F411 | `amr_hardware/can_bridge` | `/lift_joint/cmd_pos` in, `/lift/status` out, `/lift/home` service; `/indicator` in |
@@ -213,20 +213,30 @@ comparing `/odom`: a wrong distance means a wrong radius, a wrong angle means a 
 
 ## 4. IMU (MPU9250)
 
-The IMU is read and filtered on a microcontroller, and its result arrives on CAN. For now that is
-the body controller (Blackpill), with the MPU9250 on its I2C3 pins; later a separate IMU node will
-send the same frames. Nothing on the Pi changes when that happens.
+The IMU is read and filtered on a microcontroller, and its result arrives on CAN. Two boards can do
+it, with the same code ([`STM32_CANbus_Embedded/Libraries/amr_imu`](../../STM32_CANbus_Embedded/Libraries/amr_imu/README.md))
+and the same frames:
 
-- **Wiring**: VCC → Blackpill 3V3, GND → G, SCL → PA8, SDA → PB4, AD0 → GND (address 0x68).
-  The stack light's green output moved from PA8 to PA1 for this.
+- the body controller (Blackpill), with the MPU9250 on its I2C3 pins. This is the setup today.
+- the [Bluepill IMU node](../../STM32_CANbus_Embedded/Bluepill_IMU_Node/README.md) on the HB PCB, with
+  its own TJA1050. Its README has the steps to move the sensor over; the only change elsewhere is
+  `IMU_ENABLED 0` on the Blackpill, because only one board may send the frames.
+
+Nothing on the Pi changes either way.
+
+- **Wiring (Blackpill)**: VCC → Blackpill 3V3, GND → G, SCL → PA8, SDA → PB4, AD0 → GND (address 0x68).
+  The stack light's green output moved from PA8 to PA1 for this. For the Bluepill node: SCL → PB6,
+  SDA → PB7, INT → PB0.
 - **Mounting**: flat, the board's x arrow forward. Mounted another way (turned, or chip facing the
   floor), set `IMU_MOUNT_YAW_DEG` and `IMU_MOUNT_UPSIDE_DOWN` in the firmware's `config.h`; the frames
   are then already in robot axes. Its position goes in the `imu_sensor` block (`xyz_offset`) of
   `robot.urdf.xacro`.
 - **Start-up**: keep the robot still for about a second while the gyro bias is measured. It starts
   over by itself if the robot moves. `/imu/data` is published only once the bias is known; the
-  bridge logs "IMU running" when it starts. Re-measure from the body controller's console with
-  `imu cal`.
+  bridge logs "IMU running" when it starts. Re-measure with
+  `ros2 service call /imu/calibrate_gyro std_srvs/srv/Trigger`, or `imu cal` on the board's console.
+  After that the board keeps the bias up to date by itself whenever the hoverboard reports both
+  wheels at 0 rpm.
 - **Orientation**: a Mahony filter on the microcontroller, at 200 Hz. Roll and pitch are held to
   gravity. Yaw is integrated gyro and drifts slowly, so its covariance is large and the EKF fuses
   only the IMU's yaw rate and forward acceleration (`amr_bringup/config/ekf.yaml`). Absolute

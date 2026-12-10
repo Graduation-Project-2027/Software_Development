@@ -281,6 +281,19 @@ def test_imu_uncalibrated_and_magnetometer():
     assert m.stamp == 3.5
 
 
+def test_imu_command_matches_the_dbc():
+    cantools = pytest.importorskip("cantools")
+    dbc = os.path.join(os.path.dirname(__file__), *[".."] * 4,
+                       "Hoverboard_Firmware", "docs", "hoverboard_can.dbc")
+    if not os.path.exists(dbc):
+        pytest.skip("DBC file not found (package installed outside the repository)")
+    msg = cantools.database.load_file(dbc).get_message_by_name("IMU_CMD")
+    assert msg.frame_id == hb.IMU_CMD_ID
+    assert hb.encode_imu_cmd(hb.IMU_CMD_GYRO_CAL) == msg.encode({"command": "gyro_cal", "argument": 0})
+    assert hb.encode_imu_cmd(hb.IMU_CMD_MAG_CAL, 45) == msg.encode({"command": "mag_cal", "argument": 45})
+    assert hb.encode_imu_cmd(hb.IMU_CMD_MAG_CAL, 1000)[1] == 255
+
+
 def test_imu_frames_match_the_dbc():
     cantools = pytest.importorskip("cantools")
     dbc = os.path.join(os.path.dirname(__file__), *[".."] * 4,

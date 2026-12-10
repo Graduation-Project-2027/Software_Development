@@ -120,6 +120,8 @@ Editing the image of the map the stack navigates on (`PUT .../pgm`) reloads it l
 | Service | Type | Server | Effect |
 |---|---|---|---|
 | `/estop` | `std_srvs/SetBool` | `can_bridge` | `true` latches the e-stop on every CAN node (hoverboard brakes, controller cuts its power), `false` requests the release |
+| `/imu/calibrate_gyro` | `std_srvs/Trigger` | `can_bridge` | sends IMU_CMD (0x2A8): the IMU's microcontroller measures the gyro bias again. Keep the robot still about a second; `/imu/data` pauses meanwhile |
+| `/lift/home` | `std_srvs/Trigger` | `can_bridge` | run the lift down to its limit switches and zero there |
 | `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar_node` | lidar motor on/off |
 | `/slam_toolbox/serialize_map` | `slam_toolbox/SerializePoseGraph` | slam_toolbox | save the map for localization |
 | `/local_costmap/local_costmap/set_parameters`, `/global_costmap/global_costmap/set_parameters`, `/velocity_smoother/set_parameters` | `rcl_interfaces/SetParameters` | Nav2 | used by the mission manager (footprint, inflation, speed) |

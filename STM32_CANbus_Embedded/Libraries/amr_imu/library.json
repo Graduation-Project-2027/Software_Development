@@ -1,0 +1,11 @@
+{
+  "name": "amr_imu",
+  "version": "1.0.0",
+  "description": "MPU9250 driver, Mahony filter, gyro bias tracking and the IMU CAN frames, shared by the Blackpill (BODY) and the Bluepill IMU node. Needs the project's include/config.h.",
+  "frameworks": "arduino",
+  "platforms": "ststm32",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src"
+  }
+}

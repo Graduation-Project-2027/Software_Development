@@ -111,6 +111,8 @@ void dispatch(const CanFrame &f, uint32_t now) {
         app::safety.onHostCommand(now);
     } else if (id == proto::ID_HB_MOTION_BASE + HOVERBOARD_NODE_ID) {
         if (f.len >= 4) app::safety.onMotion(proto::le16(&f.data[0]), proto::le16(&f.data[2]), now);
+    } else if (id == proto::ID_IMU_CMD) {
+        imuHw::command(f.data, f.len, now);
     } else if (id == proto::ID_HB_STATUS_BASE + HOVERBOARD_NODE_ID) {
         if (f.len > proto::HB_STATUS_FLAGS_BYTE)
             app::safety.onHoverboardStatus(f.data[proto::HB_STATUS_FLAGS_BYTE] & proto::HB_STATUS_ESTOP_BIT, now);
@@ -191,8 +193,14 @@ void sendPending(uint32_t now) {
     }
 
     // IMU last, one frame per pass: the safety frames above always get a transmit buffer first.
-    CanFrame imuFrame;
-    if (imuHw::peekFrame(imuFrame) && app::sendFrame(imuFrame)) imuHw::popFrame();
+    imuHw::Frame imu;
+    if (imuHw::peekFrame(imu)) {
+        CanFrame f;
+        f.id = imu.id;
+        f.len = imu.len;
+        memcpy(f.data, imu.data, sizeof f.data);
+        if (app::sendFrame(f)) imuHw::popFrame();
+    }
 }
 
 void updateLed(uint32_t now) {
@@ -275,7 +283,10 @@ void setup() {
     }
 
     liftHw::begin();
-    imuHw::begin();
+    imuHw::Log imuLog;
+    imuLog.event = console::event;
+    imuLog.print = console::printf;
+    imuHw::begin(imuLog);
     console::begin();
     const bool watchdogReset = IWatchdog.isReset(true);
     delay(5);   // button pull-up settles
