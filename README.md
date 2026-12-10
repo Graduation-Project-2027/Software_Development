@@ -9,6 +9,7 @@ motor-controller firmware and the Raspberry Pi ROS 2 robot framework with its we
 | Document | For |
 |---|---|
 | [FEATURES.md](FEATURES.md) | Every feature, large and small, grouped for presentation |
+| [STATE_MACHINES.md](STATE_MACHINES.md) | The robot's four state machines (mission, e-stop, lift, lights) with transition tables, and its control layers |
 | [USER_GUIDE.md](USER_GUIDE.md) | Step-by-step: setup, mapping, maps, lanes, missions, safety, troubleshooting |
 | [RaspberryPi_ROS2/README.md](RaspberryPi_ROS2/README.md) | Robot software: packages, launch files, architecture |
 | [RaspberryPi_ROS2/docs/fleet.md](RaspberryPi_ROS2/docs/fleet.md) | Fleet management: several robots from one laptop, traffic rules, Pi setup over SSH |
@@ -204,7 +205,7 @@ cd src/amr_mission_control/gui && npm run dev -- --host
 
 ## Software relationship
 
-The ROS 2 framework provides the robot-level navigation and mission-control software. The hoverboard firmware provides low-level motor control and describes its CAN interface in the DBC file. The `amr_hardware/can_bridge` node implements that protocol on the Raspberry Pi. The robot is a differential drive: one mainboard (CAN node 1) drives the two hub motors on the centre axle, and four casters sit at the corners. An STM32F411CEU6 on the same bus is the e-stop controller: it switches the relay that powers the hoverboard board, and it drives the lift, the stack light and the buzzer. Odometry, telemetry and the e-stop state are published as ROS topics. The bridge has not yet been validated on the assembled robot; follow the first-drive checklist in [docs/hardware.md](RaspberryPi_ROS2/docs/hardware.md).
+The ROS 2 framework provides the robot-level navigation and mission-control software. The hoverboard firmware provides low-level motor control and describes its CAN interface in the DBC file. The `amr_hardware/can_bridge` node implements that protocol on the Raspberry Pi. The robot is a differential drive: one mainboard (CAN node 1) drives the two hub motors on the centre axle, and four casters sit at the corners. An STM32F411CEU6 on the same bus is the e-stop controller: it switches the relay that powers the hoverboard board, and it drives the lift, the stack light and the buzzer. Odometry, telemetry and the e-stop state are published as ROS topics. How these pieces decide and hand over control is in [STATE_MACHINES.md](STATE_MACHINES.md). The bridge has not yet been validated on the assembled robot; follow the first-drive checklist in [docs/hardware.md](RaspberryPi_ROS2/docs/hardware.md).
 
 ## Requirements at a glance
 

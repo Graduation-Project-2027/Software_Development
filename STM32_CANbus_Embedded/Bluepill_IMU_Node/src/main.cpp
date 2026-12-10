@@ -7,6 +7,10 @@
  * (0x2A8) for calibration requests from the Pi. Nothing on this node is safety related: if it stops,
  * the Pi's EKF carries on with wheel odometry.
  *
+ * It can also drive the robot's NeoPixel bars (LIGHTS_ENABLED, ../Libraries/amr_lights): it then also
+ * listens to the e-stop, Pi, lift and hoverboard status frames. The lights only show the robot's state;
+ * the e-stop works without them.
+ *
  * Wiring: include/config.h and Electrical_Development docs/wiring.md, section 8.
  */
 #include <Arduino.h>
@@ -18,6 +22,7 @@
 #include "console.h"
 #include "imu_hw.h"
 #include "imu_protocol.h"
+#include "lights.h"
 
 namespace app {
 node::WheelGate wheels(MOTION_TIMEOUT_MS);
@@ -28,7 +33,15 @@ const char *resetCause = "?";
 namespace {
 
 constexpr uint16_t ID_HB_MOTION = 0x280 + HOVERBOARD_NODE_ID;
-const uint16_t ACCEPT_IDS[] = {ID_HB_MOTION, proto::ID_IMU_CMD};
+const uint16_t ACCEPT_IDS[] = {
+    ID_HB_MOTION, proto::ID_IMU_CMD,
+#if LIGHTS_ENABLED
+    // what the lights show (at most 8 IDs in the hardware filter)
+    lights::bus::ID_SAFETY_STATUS, lights::bus::ID_BODY_CMD, lights::bus::ID_LIFT_STATUS,
+    (uint16_t)(lights::bus::ID_HB_STATUS_BASE + HOVERBOARD_NODE_ID),
+#endif
+};
+static_assert(sizeof ACCEPT_IDS / sizeof ACCEPT_IDS[0] <= 8, "the bxCAN filter takes up to 8 IDs");
 
 uint32_t lastCanTry_ = 0, lastHealth_ = 0;
 bxcan::Status lastStatus_;
@@ -68,6 +81,7 @@ void pollCan(uint32_t now) {
     bxcan::Frame f;
     for (int i = 0; i < 3 && bxcan::receive(f); i++) {
         console::onFrame(f, false);
+        lights::onFrame(f.id, f.data, f.len, now, true);
         if (f.id == ID_HB_MOTION) app::wheels.onMotion(f.data, f.len, now);
         else if (f.id == proto::ID_IMU_CMD) imuHw::command(f.data, f.len, now);
     }
@@ -102,6 +116,7 @@ void sendImu(uint32_t now) {
         memcpy(f.data, imu.data, sizeof f.data);
         if (!bxcan::send(f, now)) break;
         console::onFrame(f, true);
+        lights::onFrame(f.id, f.data, f.len, now, false);   // our own IMU status, for the system bar
         imuHw::popFrame();
     }
 }
@@ -111,6 +126,16 @@ void updateLed(uint32_t now) {
     const bool canHealthy = bxcan::started() && !s.busOff && !s.passive;
     const imuHw::Info &i = imuHw::info();
     writeLed(node::ledOn(node::ledPattern(i.present, canHealthy, i.gyroCalibrated), now));
+}
+
+void updateLights(uint32_t now) {
+    const bxcan::Status s = bxcan::status();
+    lights::CanHealth h;
+    h.ready = bxcan::started();
+    h.passive = s.passive || s.warning;
+    h.busOff = s.busOff;
+    lights::setCan(h);
+    lights::update(now);
 }
 
 }  // namespace
@@ -126,6 +151,7 @@ void setup() {
     log.event = console::event;
     log.print = console::printf;
     imuHw::begin(log);
+    lights::begin(millis());
     startCan();
 
     IWatchdog.begin(IWDG_TIMEOUT_US);
@@ -144,6 +170,7 @@ void loop() {
 
     imuHw::update(now, app::wheels.still(now));
     sendImu(now);
+    updateLights(now);
     updateLed(now);
     console::poll(now);
 }

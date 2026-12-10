@@ -35,9 +35,22 @@ def test_estop_payload():
 
 
 def test_body_cmd_payload_rejects_unknown_values():
-    assert hb.encode_body_cmd(hb.LIGHT_MOVING, hb.BUZZER_SLOW) == b"\x01\x01"
-    assert hb.encode_body_cmd(hb.LIGHT_FAULT) == b"\x03\x00"
-    assert hb.encode_body_cmd(99, 99) == b"\x00\x00"
+    # Bytes 0-1 stay what older BODY firmware reads (it ignores the rest of the frame).
+    assert hb.encode_body_cmd(hb.LIGHT_MOVING, hb.BUZZER_SLOW)[:2] == b"\x01\x01"
+    assert hb.encode_body_cmd(hb.LIGHT_FAULT) == b"\x03\x00\x00\x00\x00"
+    assert hb.encode_body_cmd(99, 99, 99) == b"\x00\x00\x00\x00\x00"
+    assert hb.encode_body_cmd(hb.LIGHT_MOVING, hb.BUZZER_FAST, hb.PHASE_LIFTING, hb.FLAG_CARRYING,
+                              hb.HEALTH_VALID | hb.HEALTH_MISSION) == bytes([1, 2, 4, 1, 0x81])
+
+
+def test_body_health():
+    everything = hb.HEALTH_LIDARS | hb.HEALTH_LOCALISED | hb.HEALTH_ODOM
+    assert hb.body_health(everything, True) == hb.HEALTH_VALID | hb.HEALTH_MISSION | everything
+    # Mission manager gone: its last report means nothing any more.
+    assert hb.body_health(everything, False) == hb.HEALTH_VALID
+    # The mission manager cannot claim the bridge's bit or the valid bit for itself.
+    assert hb.body_health(0xFF, True) == hb.HEALTH_VALID | hb.HEALTH_MISSION | everything
+    assert hb.body_health(hb.HEALTH_ODOM, True) == hb.HEALTH_VALID | hb.HEALTH_MISSION | hb.HEALTH_ODOM
 
 
 def test_decode_motion_and_odom():
@@ -168,8 +181,13 @@ def test_protocol_matches_the_dbc():
     cmd = db.decode_message(hb.cmd_id(1), hb.encode_cmd(120, -45))
     assert (cmd["cmd_left"], cmd["cmd_right"]) == (120, -45)
 
-    body = db.decode_message(hb.BODY_CMD_ID, hb.encode_body_cmd(hb.LIGHT_PAUSED, hb.BUZZER_FAST))
+    body = db.decode_message(hb.BODY_CMD_ID, hb.encode_body_cmd(
+        hb.LIGHT_PAUSED, hb.BUZZER_FAST, hb.PHASE_DOCKING, hb.FLAG_FLEET_HOLD,
+        hb.HEALTH_VALID | hb.HEALTH_LIDARS))
     assert (str(body["light_mode"]), str(body["buzzer"])) == ("paused", "fast")
+    assert str(body["phase"]) == "docking"
+    assert (body["fleet_hold"], body["carrying"]) == (1, 0)
+    assert (body["health_valid"], body["health_lidars"], body["health_mission"]) == (1, 1, 0)
 
     raw = db.encode_message("HB_STATUS", {
         "battery_voltage": 38.5, "battery_percent": 64, "board_temp": 31, "err_left": 0,

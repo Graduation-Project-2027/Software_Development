@@ -140,6 +140,19 @@
 #define IMU_MAG_SCALE_Y      1.0f
 #define IMU_MAG_SCALE_Z      1.0f
 
+// ---------------------------------------------------------------- NeoPixel lights (../Libraries/amr_lights)
+// Four 8-pixel bars on the body and one system bar, chained on one data line, if they end up on this
+// node. The stack light above keeps working next to them. With nothing connected the output does no harm.
+#define LIGHTS_ENABLED       1            // data on PA10 (SPI5 MOSI, DMA2 stream 4), through a 5 V level shifter
+#define LIGHTS_PIXELS_PER_BAR 8
+// Chain order from the MCU outwards, and which bars have their input at the outer end ("lights id").
+#define LIGHTS_CHAIN         {lights::SYSTEM, lights::FRONT_LEFT, lights::FRONT_RIGHT, lights::REAR_RIGHT, lights::REAR_LEFT}
+#define LIGHTS_OUTER_FIRST   ((1 << lights::FRONT_LEFT) | (1 << lights::REAR_RIGHT))
+#define LIGHTS_COLOR_ORDER   lights::ORDER_GRB  // WS2812B
+#define LIGHTS_BRIGHTNESS    160          // body bars, 0-255
+#define LIGHTS_SYSTEM_BRIGHTNESS 60       // system bar (looked at from close by)
+#define LIGHTS_MAX_MA        1500         // estimated strip current cap [mA]; size the 5 V supply for it
+
 // ---------------------------------------------------------------- MCU watchdog
 #define IWDG_TIMEOUT_US      250000     // a hung firmware resets the MCU; the relay output then floats (pull-down: open)
 

@@ -3,8 +3,10 @@
  *
  * E-stop authority on the robot CAN bus: switches the relay that powers the hoverboard board, reads
  * the e-stop button, watches the Pi (HB_CMD) and reports SAFETY_STATUS (0x011). It also drives the
- * stack light and the buzzer (BODY_CMD 0x020), and for now reads the IMU (frames 0x2A0-0x2A3). Behaviour and protocol: RaspberryPi_ROS2/docs/hardware.md
- * and Hoverboard_Firmware/docs/hoverboard_can.dbc. Wiring: docs/wiring.md in Electrical_Development.
+ * stack light and the buzzer (BODY_CMD 0x020), and for now reads the IMU (frames 0x2A0-0x2A3). It can
+ * drive the NeoPixel bars too (LIGHTS_ENABLED, ../Libraries/amr_lights). Behaviour and protocol:
+ * RaspberryPi_ROS2/docs/hardware.md and Hoverboard_Firmware/docs/hoverboard_can.dbc. Wiring: docs/wiring.md
+ * in Electrical_Development.
  */
 #include <Arduino.h>
 #include <IWatchdog.h>
@@ -15,6 +17,7 @@
 #include "console.h"
 #include "imu_hw.h"
 #include "lift_hw.h"
+#include "lights.h"
 #include "protocol.h"
 
 static_assert(MCP2515_CRYSTAL_HZ / (2 * CAN_BITRATE) >= 8,
@@ -98,6 +101,7 @@ void dispatch(const CanFrame &f, uint32_t now) {
     app::stats.rx++;
     console::onFrame(f, false);
     if (f.ext || f.rtr) return;
+    lights::onFrame((uint16_t)f.id, f.data, f.len, now, true);
     const uint32_t id = f.id;
     if (id == proto::ID_ESTOP) {
         if (f.len >= 1) app::safety.onEstopFrame(f.data[0] & 0x01, now);
@@ -203,6 +207,19 @@ void sendPending(uint32_t now) {
     }
 }
 
+// The lights read the e-stop state straight from the safety logic, so they show it even while the
+// MCP2515 is missing; everything else comes from the frames.
+void updateLights(uint32_t now) {
+    const uint8_t safety[2] = {app::safety.statusByte0(), 0};
+    lights::onFrame(proto::ID_SAFETY_STATUS, safety, sizeof safety, now, false);
+    lights::CanHealth h;
+    h.ready = canReady_;
+    h.passive = lastEflg_ & (MCP2515::EFLG_TXEP | MCP2515::EFLG_RXEP | MCP2515::EFLG_EWARN);
+    h.busOff = lastEflg_ & MCP2515::EFLG_TXBO;
+    lights::setCan(h);
+    lights::update(now);
+}
+
 void updateLed(uint32_t now) {
     bool on;
     if (!canReady_) on = (now / 50) % 2;                    // fast flicker: CAN controller missing
@@ -225,6 +242,7 @@ bool sendFrame(const CanFrame &f) {
     }
     stats.tx++;
     console::onFrame(f, true);
+    if (!f.ext) lights::onFrame((uint16_t)f.id, f.data, f.len, millis(), false);
     return true;
 }
 
@@ -296,6 +314,7 @@ void setup() {
     writeRelay(app::safety.relayClosed());
     wasActive_ = app::safety.active();   // no trip beeps for a state that was latched at start-up
 
+    lights::begin(millis());
     SPI.begin();
     initCan();
 
@@ -320,6 +339,7 @@ void loop() {
     imuHw::update(now, app::safety.motionFresh(now) && app::safety.rpmLeft() == 0 && app::safety.rpmRight() == 0);
     sendPending(now);
     updateIndicator(now);
+    updateLights(now);
     updateLed(now);
     console::poll(now);
 }

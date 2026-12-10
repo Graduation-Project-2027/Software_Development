@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMR light scenes</title>
+<meta name="claude:search" content="An animated preview of a mobile robot's LED light bars, seen from above. Pick a scene from the list (idle, driving, turning, lifting, e-stop, fault and more) and watch four corner light bars and a status bar play it. Dark stage with glowing pixels, like a vehicle lighting simulator.">
+<style>
+  :root {
+    --bg: #0d0f12;
+    --panel: #15181d;
+    --line: #262b33;
+    --text: #e6e8eb;
+    --muted: #8a919c;
+    --accent: #f0f2f5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 32px 24px 48px;
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    gap: 32px;
+  }
+  header { grid-column: 1 / -1; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+  header p { margin: 0; color: var(--muted); max-width: 70ch; }
+  nav { display: flex; flex-direction: column; gap: 2px; }
+  nav button {
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: 6px;
+    color: var(--muted);
+    font: inherit;
+    padding: 7px 10px;
+    cursor: pointer;
+  }
+  nav button:hover { background: var(--panel); color: var(--text); }
+  nav button[aria-current="true"] { background: var(--panel); color: var(--accent); }
+  .stage {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 28px;
+  }
+  .robot {
+    position: relative;
+    margin: 0 auto;
+    width: min(100%, 520px);
+    aspect-ratio: 520 / 600;
+  }
+  .body {
+    position: absolute;
+    inset: 9% 0;
+    border: 2px solid #343a44;
+    border-radius: 18px;
+    background: #111418;
+  }
+  .label {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 12px;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+  }
+  .label.front { top: 0; }
+  .label.rear { bottom: 0; }
+  .bar {
+    position: absolute;
+    display: flex;
+    gap: 4%;
+    width: 42%;
+    height: 4.4%;
+  }
+  .bar.fl { top: 11%; right: 52%; }
+  .bar.fr { top: 11%; left: 52%; }
+  .bar.rl { bottom: 11%; right: 52%; }
+  .bar.rr { bottom: 11%; left: 52%; }
+  .px {
+    flex: 1;
+    border-radius: 4px;
+    background: #000;
+    transition: none;
+  }
+  .sys {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 62%;
+    text-align: center;
+  }
+  .sys .bar { position: static; width: 100%; height: auto; aspect-ratio: 8 / 1.1; }
+  .sys .names {
+    display: flex;
+    gap: 4%;
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .sys .names span { flex: 1; }
+  .sys .title { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .caption { margin-top: 24px; }
+  .caption h2 { font-size: 18px; font-weight: 600; margin: 0 0 6px; }
+  .caption p { margin: 0; color: #c3c8cf; max-width: 62ch; }
+  .note { margin-top: 18px; font-size: 13px; color: var(--muted); }
+  @media (max-width: 760px) {
+    main { grid-template-columns: 1fr; }
+    nav { flex-direction: row; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>AMR light scenes</h1>
+    <p>Rendered by the firmware's own effect code (STM32_CANbus_Embedded/Libraries/amr_lights), seen from above.
+       Four 8-pixel bars at the corners, the system bar inside.</p>
+  </header>
+  <nav id="list" aria-label="Scenes"></nav>
+  <section>
+    <div class="stage">
+      <div class="robot">
+        <span class="label front">front</span>
+        <div class="body"></div>
+        <div class="bar fl" data-bar="0" data-reverse="1"></div>
+        <div class="bar fr" data-bar="1"></div>
+        <div class="bar rl" data-bar="2" data-reverse="1"></div>
+        <div class="bar rr" data-bar="3"></div>
+        <div class="sys">
+          <div class="title">system bar</div>
+          <div class="bar" data-bar="4"></div>
+          <div class="names" id="names"></div>
+        </div>
+        <span class="label rear">rear</span>
+      </div>
+    </div>
+    <div class="caption">
+      <h2 id="title"></h2>
+      <p id="text"></p>
+      <p class="note">Colours here are before gamma and brightness, the way the eye sees the strip.
+        On the robot the body bars run at LIGHTS_BRIGHTNESS and the system bar dimmer.</p>
+    </div>
+  </section>
+</main>
+<script>
+const DATA = /*DATA*/;
+const n = DATA.n;
+const bars = [...document.querySelectorAll(".bar[data-bar]")];
+const cells = [];
+for (const el of bars) {
+  const list = [];
+  for (let i = 0; i < n; i++) {
+    const d = document.createElement("div");
+    d.className = "px";
+    el.appendChild(d);
+    list.push(d);
+  }
+  // Body bars: pixel 0 is the inner end, so the left bars run right to left.
+  if (el.dataset.reverse) list.reverse();
+  cells[+el.dataset.bar] = list;
+}
+const names = document.getElementById("names");
+for (const s of DATA.slots) {
+  const span = document.createElement("span");
+  span.textContent = s;
+  names.appendChild(span);
+}
+const list = document.getElementById("list");
+let current = 0, frame = 0, timer = null;
+DATA.scenes.forEach((s, i) => {
+  const b = document.createElement("button");
+  b.textContent = s.title;
+  b.addEventListener("click", () => select(i));
+  list.appendChild(b);
+});
+function paint() {
+  const f = DATA.scenes[current].frames[frame];
+  for (let bar = 0; bar < 5; bar++) {
+    for (let i = 0; i < n; i++) {
+      const k = (bar * n + i) * 6;
+      const hex = f.slice(k, k + 6);
+      const el = cells[bar][i];
+      el.style.background = "#" + hex;
+      el.style.boxShadow = hex === "000000" ? "none" : "0 0 14px 2px #" + hex + "aa";
+    }
+  }
+  frame = (frame + 1) % DATA.scenes[current].frames.length;
+}
+function select(i) {
+  current = i;
+  frame = 0;
+  [...list.children].forEach((b, k) => b.setAttribute("aria-current", k === i ? "true" : "false"));
+  document.getElementById("title").textContent = DATA.scenes[i].title;
+  document.getElementById("text").textContent = DATA.scenes[i].text;
+  location.hash = DATA.scenes[i].name;
+}
+function fromHash() {
+  const i = DATA.scenes.findIndex(s => "#" + s.name === location.hash);
+  if (i >= 0 && i !== current) select(i);
+}
+window.addEventListener("hashchange", fromHash);
+const first = DATA.scenes.findIndex(s => "#" + s.name === location.hash);
+select(first >= 0 ? first : 0);
+timer = setInterval(paint, DATA.frameMs);
+paint();
+</script>
+</body>
+</html>

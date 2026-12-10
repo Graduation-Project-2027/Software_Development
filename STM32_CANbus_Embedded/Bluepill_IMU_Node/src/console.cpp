@@ -10,6 +10,7 @@
 #include "config.h"
 #include "imu_console.h"
 #include "imu_hw.h"
+#include "lights_console.h"
 
 namespace {
 
@@ -87,6 +88,7 @@ void help() {
     reply("  help                this list\r\n");
     reply("  status              CAN state and counters, hoverboard wheels, IMU summary\r\n");
     imuConsole::help(reply);
+    lightsConsole::help(reply);
     reply("  log off|rx|all      trace received (rx) or all CAN frames (lines are dropped if the port can't keep up)\r\n");
     reply("  version             firmware and build information\r\n");
     reply("  reboot              restart the node\r\n");
@@ -101,6 +103,7 @@ void run(char *cmd, uint32_t now) {
     if (!strcmp(c, "help") || !strcmp(c, "?")) help();
     else if (!strcmp(c, "status")) printStatus(now);
     else if (!strcmp(c, "imu")) imuConsole::command(argv, argc, now, reply);
+    else if (!strcmp(c, "lights")) lightsConsole::command(argv, argc, now, reply);
     else if (!strcmp(c, "log")) {
         const char *a = argc > 1 ? argv[1] : "";
         if (!strcmp(a, "rx")) trace_ = Trace::RX;

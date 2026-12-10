@@ -24,9 +24,17 @@ BO_ 17 SAFETY_STATUS: 2 BODY
  SG_ estop_cause : 4|3@1+ (1,0) [0|7] "" PI
  SG_ heartbeat : 8|8@1+ (1,0) [0|255] "" PI
 
-BO_ 32 BODY_CMD: 2 PI
- SG_ light_mode : 0|8@1+ (1,0) [0|3] "" BODY
+BO_ 32 BODY_CMD: 5 PI
+ SG_ light_mode : 0|8@1+ (1,0) [0|3] "" BODY,IMU
  SG_ buzzer : 8|8@1+ (1,0) [0|2] "" BODY
+ SG_ phase : 16|8@1+ (1,0) [0|9] "" BODY,IMU
+ SG_ carrying : 24|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ fleet_hold : 25|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ health_mission : 32|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ health_lidars : 33|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ health_localised : 34|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ health_odom : 35|1@1+ (1,0) [0|1] "" BODY,IMU
+ SG_ health_valid : 39|1@1+ (1,0) [0|1] "" BODY,IMU
 
 BO_ 33 LIFT_CMD: 3 PI
  SG_ command : 0|8@1+ (1,0) [0|2] "" BODY
@@ -119,6 +127,11 @@ CM_ SG_ 17 estop_cause "Cause of the active or last e-stop.";
 CM_ BO_ 32 "Stack light and buzzer request, 5 Hz. Ignored while the e-stop is latched (red blinks, 3 beeps on the trip). No frame for 1 s: green blinks (BODY alive, waiting for the Pi).";
 CM_ SG_ 32 light_mode "idle: green. moving: green + blinking amber. paused: amber. fault: red.";
 CM_ SG_ 32 buzzer "slow: one short beep per second (travel alarm). fast: 5 Hz beeping (lifting, warning).";
+CM_ SG_ 32 phase "What the mission is doing, for the NeoPixel lights (STM32_CANbus_Embedded/Libraries/amr_lights, on BODY or the IMU node). unknown: the lights go by light_mode (older Pi software sent only bytes 0-1, and BODY firmware reads only those).";
+CM_ SG_ 32 carrying "A rack is on the lift: blue inner pixels on the light bars.";
+CM_ SG_ 32 fleet_hold "Waiting for another robot (fleet traffic control).";
+CM_ SG_ 32 health_mission "Set by the CAN bridge while the mission manager publishes /indicator.";
+CM_ SG_ 32 health_valid "1: the health bits are filled in. Shown on the Pi pixel of the system light bar.";
 CM_ BO_ 33 "Lift command. goto: height above the home switches; the first goto after power-up homes first. home: run down to the limit switches and zero there (clears a fault). Send on change; goto may be repeated.";
 CM_ BO_ 34 "Lift state, 10 Hz and immediately on a state change. Two motors with encoders; outputs are off while the e-stop is latched.";
 CM_ SG_ 34 position "Mean of the left and right sides, 0 before homing.";
@@ -147,4 +160,5 @@ VAL_ 34 state 0 "unhomed" 1 "homing" 2 "idle" 3 "moving" 4 "fault" ;
 VAL_ 34 fault 0 "none" 1 "homing_timeout" 2 "stall" 3 "skew" ;
 VAL_ 32 light_mode 0 "idle" 1 "moving" 2 "paused" 3 "fault" ;
 VAL_ 32 buzzer 0 "off" 1 "slow" 2 "fast" ;
+VAL_ 32 phase 0 "unknown" 1 "idle" 2 "driving" 3 "docking" 4 "lifting" 5 "lowering" 6 "paused" 7 "error" 8 "done" 9 "manual" ;
 VAL_ 680 command 1 "gyro_cal" 2 "mag_cal" ;

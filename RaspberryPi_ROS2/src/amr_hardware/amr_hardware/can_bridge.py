@@ -9,7 +9,7 @@ Owns the robot's CAN bus (one process for every CAN device):
     controller sends them for now; a separate IMU node will send the same frames later.
 
 Subscribes:  cmd_vel            geometry_msgs/Twist (linear.x, angular.z; linear.y is ignored)
-             indicator          amr_interfaces/Indicator (stack light + buzzer request)
+             indicator          amr_interfaces/Indicator (stack light, buzzer and NeoPixel lights request)
              lift_joint/cmd_pos std_msgs/Float64 (lift height above home [m])
 Publishes:   odom               nav_msgs/Odometry (wheel odometry, no TF)
              joint_states       sensor_msgs/JointState (left/right wheel, lift_joint once the lift reports)
@@ -126,7 +126,7 @@ class CanBridge(Node):
         self._estop_requested = False
         self._safety = None
         self._safety_time = None
-        self._indicator = (hb.LIGHT_IDLE, hb.BUZZER_OFF)
+        self._indicator = (hb.LIGHT_IDLE, hb.BUZZER_OFF, hb.PHASE_UNKNOWN, 0, 0)
         self._indicator_time = -math.inf
         self._moving = False
         self._board_online = False
@@ -303,7 +303,7 @@ class CanBridge(Node):
 
     def _on_indicator(self, msg):
         with self._lock:
-            self._indicator = (msg.light, msg.buzzer)
+            self._indicator = (msg.light, msg.buzzer, msg.phase, msg.flags, msg.health)
             self._indicator_time = time.monotonic()
 
     def _on_lift_cmd(self, msg):
@@ -417,19 +417,22 @@ class CanBridge(Node):
         self.joint_pub.publish(joints)
 
     def _send_indication(self):
-        """BODY_CMD at 5 Hz: stack light and buzzer."""
+        """BODY_CMD at 5 Hz: stack light, buzzer and what the NeoPixel lights need."""
         now = time.monotonic()
         b = self.board
         with self._lock:
-            light, buzzer = (self._indicator if now - self._indicator_time < self.indicator_timeout
-                             else (hb.LIGHT_IDLE, hb.BUZZER_OFF))
+            mission_running = now - self._indicator_time < self.indicator_timeout
+            light, buzzer, phase, flags, reported = (
+                self._indicator if mission_running
+                else (hb.LIGHT_IDLE, hb.BUZZER_OFF, hb.PHASE_UNKNOWN, 0, 0))
             status = b.status if self._fresh(b.status_time, now, self.status_timeout) else None
             fault = status is not None and bool(status.error_left or status.error_right)
             lift = self._lift if self._fresh(self._lift_time, now, self.status_timeout) else None
             lift_target = self._lift_target
         fault = fault or (lift is not None and lift.state == hb.LIFT_FAULT)
         light, buzzer = hb.choose_indication(light, buzzer, self._moving, fault, self.travel_buzzer)
-        self._send(hb.BODY_CMD_ID, hb.encode_body_cmd(light, buzzer))
+        self._send(hb.BODY_CMD_ID, hb.encode_body_cmd(
+            light, buzzer, phase, flags, hb.body_health(reported, mission_running)))
         # Repeat the lift target so a lost frame or a restarted controller is caught up.
         # Not while it reports a fault (it must be homed first) or the e-stop is latched.
         if self._safety_was_active or self._estop_requested:

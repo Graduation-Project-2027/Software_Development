@@ -58,6 +58,8 @@ from std_srvs.srv import SetBool
 
 from tf2_ros import Buffer, TransformListener
 
+from amr_mission_control import indication
+
 
 def _quaternion_to_yaw(x, y, z, w):
     """Extract yaw from a quaternion (inline, no tf_transformations dependency)."""
@@ -102,6 +104,12 @@ class MissionManagerNode(Node):
         # rack we're driving *under* as a lethal wall.
         self._docking_target_id = None
         self._latest_scans = {}  # {topic: LaserScan}
+        # For the lights (indication.py): when things last arrived or happened [time.monotonic()].
+        self._scan_times = {}
+        self._odom_time = None
+        self._pose_time = None
+        self._done_time = -math.inf
+        self._teleop_time = -math.inf
         # Latest measured body velocity (from EKF) for dock diagnostics.
         self._odom_vel = (0.0, 0.0, 0.0)
         # Carried-rack leg positions in base_footprint (captured at dock),
@@ -494,6 +502,7 @@ class MissionManagerNode(Node):
             q = t.transform.rotation
             yaw = _quaternion_to_yaw(q.x, q.y, q.z, q.w)
             self._robot_pose = {"x": p.x, "y": p.y, "yaw": yaw}
+            self._pose_time = time.monotonic()
         except Exception:
             pass  # keep last known pose
 
@@ -885,6 +894,8 @@ class MissionManagerNode(Node):
         twist.linear.x = lx * scale
         twist.angular.z = az * scale
         self._cmd_vel_pub.publish(twist)
+        if lx or az:
+            self._teleop_time = time.monotonic()
 
     def _handle_fleet_heartbeat(self, cmd):
         f = self._fleet
@@ -1062,6 +1073,7 @@ class MissionManagerNode(Node):
                 return      # stopped / e-stopped on the way: that handler owns the state
 
         self._state = MissionState.IDLE
+        self._done_time = time.monotonic()
         self._log("Mission queue complete. Robot is idle.")
 
     # ─────────────────────────────────────────────────────────────────
@@ -1368,11 +1380,13 @@ class MissionManagerNode(Node):
     def _scan_cb(self, name, msg):
         """Store latest laser scan for rack-leg detection."""
         self._latest_scans[name] = msg
+        self._scan_times[name] = time.monotonic()
 
     def _odom_cb(self, msg: Odometry):
         """Cache measured body velocity for docking diagnostics."""
         t = msg.twist.twist
         self._odom_vel = (t.linear.x, t.linear.y, t.angular.z)
+        self._odom_time = time.monotonic()
 
     # ─────────────────────────────────────────────────────────────────
     # Lane graph + waypoint following
@@ -2716,21 +2730,21 @@ class MissionManagerNode(Node):
     # State broadcasting
     # ─────────────────────────────────────────────────────────────────
     def _publish_indicator(self):
-        """Stack light + buzzer request. The bridge adds "moving" whenever the
-        wheels are commanded and the controller shows a latched e-stop itself."""
+        """Stack light, buzzer and NeoPixel request (indication.py). The bridge adds
+        "moving" whenever the wheels are commanded, and the controllers show a latched
+        e-stop themselves."""
+        now = time.monotonic()
         msg = Indicator()
-        s = self._state
-        if s == MissionState.ERROR:
-            msg.light = Indicator.LIGHT_FAULT
-        elif s == MissionState.PAUSED or self._fleet_held():
-            msg.light = Indicator.LIGHT_PAUSED
-        elif s in (MissionState.LIFTING, MissionState.DROPPING):
-            msg.light = Indicator.LIGHT_MOVING
-            msg.buzzer = Indicator.BUZZER_FAST
-        elif s in (MissionState.RUNNING, MissionState.NAVIGATING, MissionState.RETURNING):
-            msg.light = Indicator.LIGHT_MOVING
-        else:
-            msg.light = Indicator.LIGHT_IDLE
+        msg.light, msg.buzzer, msg.phase, msg.flags = indication.indication(
+            self._state.value, self._current_task_step, self._fleet_held(), self._carrying,
+            since_done=now - self._done_time, since_teleop=now - self._teleop_time)
+
+        def age(stamp):
+            return None if stamp is None else now - stamp
+
+        msg.health = indication.health(
+            [age(self._scan_times.get(f"scan_{i}")) for i in range(len(self.p_scan_topics))],
+            age(self._odom_time), age(self._pose_time))
         self._indicator_pub.publish(msg)
 
     def _hardware_state(self):

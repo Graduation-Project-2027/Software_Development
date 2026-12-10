@@ -42,6 +42,7 @@ sends them to Gazebo on `/lift_sim/<joint>/cmd_pos`, so the linkage moves there 
 | `/estop/status` | `amr_interfaces/SafetyStatus` | `can_bridge` (real only) | monitoring |
 | `/cmd_vel` | `geometry_msgs/Twist` (`linear.x`, `angular.z`) | Nav2 collision monitor, mission manager, TUI | `can_bridge` / Gazebo |
 | `/lift_joint/cmd_pos` | `std_msgs/Float64` | mission manager, TUI | Gazebo lift controller; CAN bridge on the real robot |
+| `/indicator` | `amr_interfaces/Indicator` (light, buzzer, phase, flags, health) | mission manager, 5 Hz | `can_bridge` → BODY_CMD (0x020): stack light, buzzer and the NeoPixel bars |
 | `/clock` | `rosgraph_msgs/Clock` | Gazebo (sim only) | all nodes when `sim:=true` |
 
 ### State estimation and scan pipeline

@@ -1,0 +1,11 @@
+{
+  "name": "amr_lights",
+  "version": "1.0.0",
+  "description": "NeoPixel (WS2812) lights of the AMR: robot state from the CAN bus, scene state machine, effects, and SPI + DMA output for the STM32F103 and STM32F411. Needs the project's include/config.h.",
+  "frameworks": "arduino",
+  "platforms": "ststm32",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src"
+  }
+}

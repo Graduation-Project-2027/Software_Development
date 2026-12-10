@@ -9,6 +9,11 @@ board sends them. The IMU code itself is shared with the Blackpill:
 Nothing on this node is safety related. If it stops, the Pi's EKF carries on with wheel odometry
 and the lidar.
 
+It can also drive the robot's NeoPixel light bars
+([`../Libraries/amr_lights`](../Libraries/amr_lights/README.md)), data on PA7. With `LIGHTS_ENABLED 1`
+it also receives SAFETY_STATUS, BODY_CMD, LIFT_STATUS and the hoverboard status frame (six IDs in the
+hardware filter). The lights only show what the other nodes report: the e-stop works without them.
+
 - [Wiring](#wiring)
 - [Building and flashing](#building-and-flashing)
 - [Console](#console)
@@ -36,6 +41,7 @@ The node sits on the HB PCB ([wiring.md, section 8](https://github.com/Graduatio
 | PA9 | USART1 TX | USB-serial adapter RX (console) |
 | PA10 | USART1 RX | USB-serial adapter TX |
 | SWDIO, SWCLK, GND, 3.3 | SWD | ST-Link, for flashing |
+| PA7 | SPI1 MOSI (DMA) | NeoPixel data, through a 5 V level shifter. Only if the light bars are on this node |
 
 The MPU9250's AD0 goes to GND (address 0x68). The TJA1050 runs from 5 V; leave its terminator off
 unless this node ends up at one end of the bus.
@@ -170,12 +176,13 @@ Bluepill_IMU_Node/
 ├── src/app.h                   state shared with the console
 └── test_host/                  host test of node_logic
                                 the IMU code: ../Libraries/amr_imu (shared with the Blackpill)
+                                the NeoPixel lights: ../Libraries/amr_lights (either board)
 ```
 
 ## Status
 
 | Verified | Not yet verified |
 |---|---|
-| Builds without warnings, about 48 KB of 64 KB | Everything on a real Bluepill: CAN, I2C, INT pin, LED, console |
+| Builds without warnings, about 61 KB of 64 KB with the lights (48 KB without) | Everything on a real Bluepill: CAN, I2C, INT pin, LED, console, NeoPixel output |
 | Host tests: bit timing (Bluepill and hoverboard clocks), wheel gate, LED | A clone chip (CS32F103 / CKS32F103) on the bus |
 | The IMU code itself runs on the Blackpill with the real sensor | |

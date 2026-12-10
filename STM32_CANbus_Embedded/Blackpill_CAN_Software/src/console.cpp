@@ -13,6 +13,7 @@
 #include "imu_console.h"
 #include "imu_hw.h"
 #include "lift_hw.h"
+#include "lights_console.h"
 #include "protocol.h"
 
 namespace console {
@@ -159,6 +160,7 @@ void printHelp() {
     reply("  lift home|stop|up|down|MM   home, stop, or go to a height in mm\r\n");
     reply("  lift jog DUTY       open-loop nudge for 300 ms, + = up (bring-up: no limits checked)\r\n");
     imuConsole::help(reply);
+    lightsConsole::help(reply);
     reply("  stream on|off       machine-readable @S status lines (used by the Blackpill Tool)\r\n");
     reply("  version             firmware and build information\r\n");
     reply("  dfu                 reboot into the USB DFU bootloader\r\n");
@@ -550,6 +552,8 @@ void run(char *cmdline, uint32_t now) {
         cmdLift(argv, argc, now);
     } else if (!strcmp(c, "imu")) {
         imuConsole::command(argv, argc, now, reply);
+    } else if (!strcmp(c, "lights")) {
+        lightsConsole::command(argv, argc, now, reply);
     } else if (!strcmp(c, "lamptest")) {
         app::indicator.lampTest(now, 3000);
         reply("red, amber and green on for 3 s, one beep\r\n");

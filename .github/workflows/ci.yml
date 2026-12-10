@@ -26,6 +26,11 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -Isrc test/imu_host_test.cpp src/imu_math.cpp -o imu_test
           ./imu_test
+      - name: Shared lights library host tests (scenes, effects, WS2812 encoding)
+        working-directory: STM32_CANbus_Embedded/Libraries/amr_lights
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Isrc test/lights_host_test.cpp src/lights_model.cpp src/lights_render.cpp src/lights_output.cpp -o lights_test
+          ./lights_test
       - name: IMU node host tests (CAN bit timing, wheel gate, LED)
         working-directory: STM32_CANbus_Embedded/Bluepill_IMU_Node
         run: |
@@ -52,6 +57,9 @@ jobs:
       - run: pip install pytest cantools pyflakes
       - name: CAN protocol, kinematics and odometry tests (checked against the DBC)
         working-directory: RaspberryPi_ROS2/src/amr_hardware
+        run: python -m pytest test -q
+      - name: Mission state -> lights request
+        working-directory: RaspberryPi_ROS2/src/amr_mission_control
         run: python -m pytest test -q
       - name: Scissor lift URDF + linkage kinematics (loop closure over the stroke)
         working-directory: RaspberryPi_ROS2/src/amr_description

@@ -173,6 +173,14 @@ The IMU code is not in this project's `src/`: it lives in
 and sends the same frames. When the IMU moves to that node, set `IMU_ENABLED 0` in this
 `config.h` and rebuild: only one node may send the IMU frames. Nothing on the Pi changes.
 
+**NeoPixel lights.** The light bars (four 8-pixel bars on the body, one system bar) can hang off this
+board or the Bluepill; both build [`../Libraries/amr_lights`](../Libraries/amr_lights/README.md). Here
+the data line is PA10 (SPI5, sent by DMA, so CAN and USB keep running). The lights read the e-stop
+state straight from the safety logic every loop, so the e-stop shows even without CAN. Everything
+else comes from the bus. The stack light and buzzer above keep working next to them. Console:
+`lights`, `lights test`, `lights id`, `lights show <scene>`. If the strip goes on the other node, it
+does no harm to leave `LIGHTS_ENABLED 1` here with PA10 unconnected.
+
 **Robustness.**
 - A 250 ms MCU watchdog: a hung firmware resets, and the relay output floats, so the pull-down
   opens the relay.
@@ -285,6 +293,7 @@ Blackpill_CAN_Software/
 ├── src/bootloader.{h,cpp}      reboot into the DFU bootloader
 ├── test_host/                  host tests: e-stop, lift, lights
                                 the IMU code: ../Libraries/amr_imu (shared with the Bluepill IMU node)
+                                the NeoPixel lights: ../Libraries/amr_lights (either board)
 └── tools/blackpill_gui.py      Blackpill Tool
 ```
 
@@ -298,7 +307,7 @@ Blackpill_CAN_Software/
 | On the bus with the hoverboard and the Pi: `hbtest`, `canscan`, `hbdrive`, and driving from ROS | The USB `dfu` reboot (uses an RTC backup register; if it doesn't work, use BOOT0 + NRST) |
 | Host watchdog trip when the Pi stops sending, and release from the GUI | |
 | MPU9250 on the bench: found again after resets, bias in about 2 s, frames at 100 Hz on the Pi, no heading creep with the wheels still | |
-| Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path | |
+| Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path | NeoPixel output on PA10 (SPI5 + DMA2 stream 4): nothing tested on a strip yet |
 
 **Power on the bench.** Don't power this board from one of the Pi's USB ports while the Pi runs the
 CAN bus. Twice, about five seconds after the Blackpill appeared on the Pi's USB, the Pi's SPI link to

@@ -275,6 +275,14 @@ An e-stop drops the lift move, and it does not resume on release.
 commanded and "fault" on a drive or lift fault. `travel_buzzer: true` in `hardware.yaml` adds a
 beep every second while moving. A latched e-stop is shown by the controller without the Pi.
 
+**NeoPixel light bars.** The same message carries what the light bars need: the mission phase
+(driving, docking, lifting, lowering, paused, error, done, manual), whether a rack is on board or
+the robot is held by fleet traffic, and the Pi's health (lidars publishing, localised, fused
+odometry). `amr_mission_control/indication.py` works these out; the bridge adds whether the
+mission manager is running and sends them as bytes 2-4 of BODY_CMD. Older BODY firmware reads only
+bytes 0-1. The firmware and the scenes are in
+`STM32_CANbus_Embedded/Libraries/amr_lights` (README there).
+
 ## 6. First-drive checklist
 
 1. Wheels off the ground, e-stop within reach.

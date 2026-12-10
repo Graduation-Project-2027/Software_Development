@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 ESTOP_ID = 0x010
 SAFETY_STATUS_ID = 0x011             # sent by the STM32F411 e-stop controller
-BODY_CMD_ID = 0x020                  # stack light + buzzer request for the STM32F411
+BODY_CMD_ID = 0x020                  # stack light, buzzer and lights request (BODY and the NeoPixel node)
 LIFT_CMD_ID = 0x021                  # lift command for the STM32F411
 LIFT_STATUS_ID = 0x022               # lift state from the STM32F411
 CMD_BASE = 0x200
@@ -71,6 +71,27 @@ LIGHT_FAULT = 3                      # red
 BUZZER_OFF = 0
 BUZZER_SLOW = 1                      # one short beep per second (travel alarm)
 BUZZER_FAST = 2                      # 5 Hz beeping (lifting, warning)
+
+# BODY_CMD byte 2: mission phase for the NeoPixel lights (STM32_CANbus_Embedded/Libraries/amr_lights)
+PHASE_UNKNOWN = 0                    # not known: the lights use byte 0
+PHASE_IDLE = 1
+PHASE_DRIVING = 2
+PHASE_DOCKING = 3                    # centring under a rack, pushing one into its slot
+PHASE_LIFTING = 4
+PHASE_LOWERING = 5
+PHASE_PAUSED = 6
+PHASE_ERROR = 7
+PHASE_DONE = 8                       # mission finished (a few seconds)
+PHASE_MANUAL = 9                     # GUI joystick
+# BODY_CMD byte 3
+FLAG_CARRYING = 0x01
+FLAG_FLEET_HOLD = 0x02
+# BODY_CMD byte 4: Pi software health, one pixel of the system light bar
+HEALTH_MISSION = 0x01                # mission manager publishing /indicator (set by the bridge)
+HEALTH_LIDARS = 0x02
+HEALTH_LOCALISED = 0x04
+HEALTH_ODOM = 0x08
+HEALTH_VALID = 0x80
 
 INT16_MIN = -32768
 INT16_MAX = 32767
@@ -169,13 +190,24 @@ def encode_imu_cmd(command, seconds=0):
     return bytes([command & 0xFF, max(0, min(255, int(seconds)))])
 
 
-def encode_body_cmd(light_mode, buzzer=BUZZER_OFF):
-    """BODY_CMD payload: what the stack light and the buzzer show while not e-stopped."""
+def encode_body_cmd(light_mode, buzzer=BUZZER_OFF, phase=PHASE_UNKNOWN, flags=0, health=0):
+    """BODY_CMD payload: stack light and buzzer (bytes 0-1, read by every BODY firmware), then the
+    mission phase, flags and Pi health for the NeoPixel lights (bytes 2-4)."""
     if not LIGHT_IDLE <= light_mode <= LIGHT_FAULT:
         light_mode = LIGHT_IDLE
     if not BUZZER_OFF <= buzzer <= BUZZER_FAST:
         buzzer = BUZZER_OFF
-    return bytes([light_mode, buzzer])
+    if not PHASE_UNKNOWN <= phase <= PHASE_MANUAL:
+        phase = PHASE_UNKNOWN
+    return bytes([light_mode, buzzer, phase, flags & 0xFF, health & 0xFF])
+
+
+def body_health(reported, mission_running):
+    """BODY_CMD byte 4: what the mission manager reported, plus whether it is running at all."""
+    health = HEALTH_VALID
+    if mission_running:
+        health |= HEALTH_MISSION | (reported & (HEALTH_LIDARS | HEALTH_LOCALISED | HEALTH_ODOM))
+    return health
 
 
 def decode_odom(data):
