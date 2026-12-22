@@ -1,0 +1,51 @@
+% Blackpill tasks and the queues between them (RTOS_GUIDE, "Blackpill")
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  task/.style={draw=ink,rounded corners=4pt,fill=white,minimum width=2.5cm,minimum height=1.0cm,align=center,font=\small},
+  safe/.style={task,draw=accent,fill=accent!8,very thick},
+  hw/.style={draw=soft,fill=codebg,minimum width=2.5cm,minimum height=1.0cm,align=center,font=\small\color{soft}},
+  ar/.style={-{Stealth[length=2mm]},draw=soft,thick},
+  snap/.style={ar,dashed},
+  lb/.style={font=\scriptsize\color{ink},fill=white,inner sep=1.5pt,align=center}]
+
+  \node[safe] (saf) at (0,4) {\textbf{safety}\\2 ms, prio 6};
+  \node[task] (can) at (0,0) {\textbf{can}\\1 ms, prio 5};
+  \node[task] (con) at (0,-4) {\textbf{console}\\2 ms, prio 1};
+  \node[task] (lift) at (6.5,1.6) {\textbf{lift}\\1 ms, prio 4};
+  \node[task] (imu) at (6.5,0) {\textbf{imu}\\1 ms, prio 3};
+  \node[task] (ind) at (6.5,-1.6) {\textbf{indicate}\\20 ms, prio 2};
+  \node[task] (sup) at (-6,4) {\textbf{supervisor}\\50 ms, prio 7};
+
+  \node[hw] (relay) at (6.5,4) {relay and\\e-stop button};
+  \node[hw] (mcp) at (-6,0) {MCP2515\\on SPI1};
+  \node[hw] (usb) at (-6,-4) {USB serial};
+  \node[hw] (iwdg) at (-6,2) {IWDG\\250 ms};
+
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (saf) -- (relay);
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (mcp) -- (can);
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (usb) -- (con);
+  \draw[ar] (sup) -- node[lb,right]{reload only if\\every task is on time} (iwdg);
+
+  % can <-> safety
+  \draw[ar] ([xshift=-6mm]can.north) -- node[lb,left]{safetyQ (16)\\ESTOP, HB\_CMD,\\motion, status} ([xshift=-6mm]saf.south);
+  \draw[ar] ([xshift=6mm]saf.south) -- node[lb,right]{estopQ (4)\\sent first} ([xshift=6mm]can.north);
+
+  % can -> worker tasks and back
+  \draw[ar] ([yshift=2mm]can.east) -- ++(1.4,0) |- node[lb,pos=0.75,above]{liftQ (4)} ([yshift=2mm]lift.west);
+  \draw[ar] ([yshift=2mm]can.east) -- node[lb,above,pos=0.72]{imuQ (4)} ([yshift=2mm]imu.west);
+  \draw[ar] ([yshift=2mm]can.east) -- ++(1.4,0) |- node[lb,pos=0.75,above]{lightsQ (32): every frame} ([yshift=2mm]ind.west);
+  \draw[ar] ([yshift=-2mm]lift.west) -- ++(-2.2,0) |- node[lb,pos=0.2,left]{txQ (16)} ([yshift=-2mm]can.east);
+  \draw[ar] ([yshift=-2mm]imu.west) -- ([yshift=-2mm]can.east);
+
+  % console <-> can, console -> safety
+  \draw[ar] ([xshift=-6mm]can.south) -- node[lb,left]{frame queue (32)\\trace lines} ([xshift=-6mm]con.north);
+  \draw[ar] ([xshift=6mm]con.north) -- node[lb,right]{txQ: test frames,\\console jobs} ([xshift=6mm]can.south);
+  \draw[ar] (con.west) -- ++(-1.6,0) |- node[lb,pos=0.3,left]{safetyQ:\\estop, release} ([yshift=-3mm]saf.west);
+
+  % snapshot
+  \begin{scope}[on background layer]
+    \node[draw=rule,dashed,rounded corners=6pt,fit=(lift)(imu)(ind),inner sep=7pt] (workers) {};
+  \end{scope}
+  \draw[snap] (saf.east) -- ++(1.2,0) |- node[lb,pos=0.25,right]{SafetyView snapshot\\(interrupts off\\a few dozen cycles)} (workers.north);
+\end{tikzpicture}}
+\caption{Blackpill tasks (white boxes, the safety task in blue) and the hardware each one owns (grey). Solid arrows are queues, the dashed arrow is the safety snapshot every other task reads, the can task included. No task waits for a lower-priority one.}

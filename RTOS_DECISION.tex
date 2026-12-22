@@ -1,0 +1,138 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{libertine}
+\usepackage[scaled=0.9]{inconsolata}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{xcolor}
+\usepackage{booktabs,longtable,array}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{ink}{HTML}{1A2744}
+\definecolor{accent}{HTML}{1B4F9C}
+\definecolor{soft}{HTML}{4A6285}
+\definecolor{codebg}{HTML}{F2F5F9}
+\definecolor{rule}{HTML}{B7C3D4}
+
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent}
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.8em}{}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\LTpre}{6pt}\setlength{\LTpost}{6pt}
+\renewcommand{\arraystretch}{1.25}
+
+\lstset{basicstyle=\ttfamily\small,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{rule},
+  framesep=6pt,xleftmargin=6pt,xrightmargin=6pt,breaklines=true,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,keywordstyle=\color{accent}\bfseries,commentstyle=\color{soft}\itshape,
+  stringstyle=\color{ink},aboveskip=8pt,belowskip=8pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{soft}FreeRTOS or Zephyr for the STM32 boards}
+\fancyhead[R]{\small\color{soft}LEVERAGE AMR}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+\begin{titlepage}\centering\vspace*{5cm}
+{\Huge\bfseries\color{ink} FreeRTOS or Zephyr for the STM32 boards\par}\vspace{1em}
+{\Large\color{soft} Written 2026-12-16, updated 2026-12-22\par}\vfill
+{\large LEVERAGE AMR, E-JUST graduation project 2027\par}\vspace{0.5em}
+{\small Generated from \texttt{RTOS\_DECISION.md}\par}
+\end{titlepage}
+\tableofcontents\newpage
+
+Written 2026-12-16, after both boards were moved to FreeRTOS (see \texttt{STM32\_\allowbreak{}CANbus\_\allowbreak{}Embedded/\allowbreak{}RTOS\_\allowbreak{}GUIDE.\allowbreak{}md}). The question: should the Bluepill IMU node and the Blackpill BODY controller run Zephyr instead?
+
+\section{Update, 2026-12-22: the port was done anyway}\label{sec:update-2026-12-22-the-port-was-done-anyway}
+
+After reading this note, the team asked for the Zephyr port so all three versions can be compared. The result:
+
+\begin{itemize}
+\item The body controller runs on Zephyr 4.5 in \texttt{STM32\_\allowbreak{}CANbus\_\allowbreak{}Embedded/\allowbreak{}Blackpill\_\allowbreak{}Zephyr}. It builds (149.8 KB flash, 50.1 KB RAM, against 104.2 KB and 39.0 KB on FreeRTOS) and uses Zephyr's own CAN (MCP2515), I2C, USB and watchdog drivers. It has not run on a board yet.
+\item The IMU node was not ported. A bare Zephyr image with its drivers takes 38 KB of the 64 KB flash before any of our code, which would leave 2 to 4 KB free. Point 3 below turned out to apply to the whole firmware, not only to OTA updates.
+\item The plain Arduino versions (before the RTOS ports) are back as \texttt{Blackpill\_\allowbreak{}Arduino} and \texttt{Bluepill\_\allowbreak{}Arduino}. All builds compile the same logic files, so there is one copy of the e-stop code.
+\end{itemize}
+
+The advice for the robot is unchanged: run the FreeRTOS build until the others have been on the bench. The comparison is in \texttt{STM32\_\allowbreak{}CANbus\_\allowbreak{}Embedded/\allowbreak{}README.\allowbreak{}md}, ``Three builds of each board'', and in \texttt{STM32\_\allowbreak{}CANbus\_\allowbreak{}Embedded/\allowbreak{}BUILDS\_\allowbreak{}GUIDE.\allowbreak{}pdf}.
+
+The rest of this note is the original decision, kept as it was written.
+
+\section{Verdict}\label{sec:verdict}
+
+Stay on FreeRTOS for now. Zephyr is a good RTOS and has real advantages, but for this robot, on this timeline, it would cost a rewrite of every piece of hardware code for no gain the robot can feel. The one feature that could justify it, firmware updates over CAN through MCUboot, does not fit on the 64 KB Bluepill and is not being worked on yet. If OTA becomes a goal, try Zephyr on the Blackpill first (it has the flash), once the current firmware has run on the real hardware.
+
+Because of this verdict, no Zephyr port was started at the time (see the update above).
+
+\section{What was compared}\label{sec:what-was-compared}
+
+\begin{small}
+\begin{longtable}{>{\raggedright\arraybackslash}p{\dimexpr 0.167\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.417\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.417\linewidth-2\tabcolsep\relax}}
+\toprule
+\textbf{} & \textbf{FreeRTOS (now)} & \textbf{Zephyr} \\
+\midrule
+\endhead
+Scheduler & preemptive, fixed priorities, 1 kHz tick & the same model: preemptive, fixed priorities, configurable tick \\
+Timing on these boards & deterministic; our safety task is 2 ms & as deterministic; no difference the robot would notice \\
+Code we keep & everything: Arduino core, Wire, our CAN and NeoPixel drivers, the tested logic & only the pure logic (Safety, Lift, Indicator, IMU maths, lights scenes); all hardware glue is rewritten \\
+bxCAN (Bluepill) & our own register driver, tested logic, filter for 2 to 6 IDs & built-in STM32 bxCAN driver \\
+MCP2515 (Blackpill) & our own driver, already working on the real module & built-in \texttt{microchip,mcp2515} driver \\
+MPU9250 & our \texttt{amr\_\allowbreak{}imu} library: bias tracking, filter, calibration, frames & built-in \texttt{invensense,mpu9250} sensor driver (raw readings); our filter and calibration still have to be ported on top \\
+Watchdog & IWDG through the Arduino library, fed by our supervisor task & built-in watchdog API; the supervisor pattern still has to be written \\
+Board support & \texttt{bluepill\_\allowbreak{}f103c8}, \texttt{blackpill\_\allowbreak{}f411ce} in PlatformIO & \texttt{stm32\_\allowbreak{}min\_\allowbreak{}dev} (Blue Pill variant) and \texttt{blackpill\_\allowbreak{}f411ce} boards exist \\
+Flash on the Bluepill & 56.4 KB of 64 KB without the lights & unknown until built; Zephyr can be small, but CAN, I2C, UART, sensor subsystem and a shell add up. Likely similar, not clearly smaller \\
+Firmware updates (OTA) & none yet; the Blackpill can reboot into USB DFU & MCUboot is built in, but it needs a bootloader partition plus two image slots. On 64 KB that leaves about 15 to 20 KB per image: our firmware does not fit. Fine on the Blackpill's 512 KB \\
+Tooling & PlatformIO, already set up, CI builds both boards & \texttt{west}, the Zephyr SDK (several GB), devicetree and Kconfig; or PlatformIO's Zephyr framework, which lags behind upstream \\
+Learning curve & the RTOS guide is written for it & new concepts on top of RTOS basics: devicetree overlays, Kconfig, the device model \\
+Risk now & low: built, reviewed, host-tested & high: a full rewrite of drivers and glue, none of it testable without the boards \\
+\bottomrule
+\end{longtable}
+\end{small}
+
+\section{Why not now}\label{sec:why-not-now}
+
+\begin{enumerate}
+\item \textbf{The robot gains nothing it can feel.} Both kernels give the same priorities, preemption and timing. The e-stop path would be no faster and no safer.
+\item \textbf{Most of the work is hardware glue, and that is exactly what a port throws away.} The parts that took bench time (the MCP2515 driver at 1 Mbit/s with a 16 MHz crystal, the bxCAN bit timing that matches the hoverboard, the IMU bias tracking, the NeoPixel DMA output) would be redone against new APIs, and every one of them would need the bench again.
+\item \textbf{OTA, the main reason to choose Zephyr, doesn't fit the Bluepill.} MCUboot needs its own space plus two copies of the application. On 64 KB the copies would be smaller than our current firmware. (Many F103C8 chips have 128 KB in practice, but that is not guaranteed, see the Bluepill README ``Flash size''.)
+\item \textbf{Tooling and time.} A Zephyr setup means a multi-gigabyte SDK, a new build system, and new configuration languages, on a graduation timeline where the hardware has not yet run the current firmware.
+\end{enumerate}
+
+\section{When Zephyr would make sense}\label{sec:when-zephyr-would-make-sense}
+
+\begin{itemize}
+\item You want firmware updates over CAN without opening the robot. Then: Zephyr plus MCUboot on the Blackpill (512 KB), keeping the Bluepill on FreeRTOS or moving the IMU to a bigger chip.
+\item The project grows into more sensors and boards, where Zephyr's ready drivers and devicetree start saving more time than the port costs.
+\item A future team wants an ``industry standard'' stack to present. Zephyr is a strong story there; the task design in this repository (one owner per peripheral, queues between tasks, a supervisor feeding the watchdog) carries over to Zephyr one to one, so the RTOS guide stays useful.
+\end{itemize}
+
+\section{If you still want to switch}\label{sec:if-you-still-want-to-switch}
+
+A sensible order:
+
+\begin{enumerate}
+\item Bring the FreeRTOS firmware up on the real boards first, so there is a known-good reference.
+\item Port the Blackpill to Zephyr on its own branch (\texttt{zephyr-port}). Keep \texttt{Safety}, \texttt{Lift}, \texttt{Indicator} and the lights library as they are (they have no hardware calls and their host tests carry over). Replace \texttt{MCP2515}, \texttt{lift\_\allowbreak{}hw}, the console and the task setup with Zephyr drivers and threads.
+\item Compare on the bench: e-stop timing, CAN error counters, IMU rate, flash and RAM.
+\item Only then decide about the Bluepill.
+\end{enumerate}
+
+Expect about two to three weeks of part-time work for step 2, most of it on the bench.
+
+\section{Sources}\label{sec:sources}
+
+\begin{itemize}
+\item \href{https://docs.zephyrproject.org/latest/boards/others/stm32_min_dev/doc/index.html}{Zephyr board: STM32 Minimum Development Board (Blue Pill)}
+\item \href{https://docs.zephyrproject.org/latest/build/dts/api/bindings/sensor/invensense,mpu9250.html}{Zephyr binding: invensense,mpu9250}
+\item \href{https://docs.mcuboot.com/readme-zephyr}{Building and using MCUboot with Zephyr}
+\item \href{https://nrfconnectdocs.nordicsemi.com/ncs/latest/nrf/samples/dfu/smp_svr_mini_boot/README.html}{MCUboot minimal configuration (Nordic)}
+\end{itemize}
+\end{document}

@@ -16,6 +16,7 @@ status panel.
 - [Blackpill Tool](#blackpill-tool)
 - [Building and uploading without the tool](#building-and-uploading-without-the-tool)
 - [What the firmware does](#what-the-firmware-does)
+- [Tasks](#tasks)
 - [Debug console](#debug-console)
 - [CAN bitrate and the MCP2515 crystal](#can-bitrate-and-the-mcp2515-crystal)
 - [Configuration](#configuration)
@@ -90,6 +91,11 @@ pio device monitor               # debug console (any baud rate)
 
 The same environments appear in the VS Code PlatformIO sidebar.
 
+The platform is pinned to `ststm32@12.1.1` (Arduino core 1.9.0, GCC 9), the version installed
+locally, so a CI build uses the same compiler and core. An unpinned CI build once pulled a newer
+platform and broke. FreeRTOS comes from the `stm32duino/STM32duino FreeRTOS` library, pinned to
+10.3.3 in `lib_deps` (FreeRTOS kernel 10.3.1). PlatformIO downloads it on the first build.
+
 ## What the firmware does
 
 The behaviour follows the e-stop controller specification in
@@ -144,8 +150,8 @@ all of it with a blinking red and three beeps.
 robot stands still (about a second; it starts over if the robot moves), then a Mahony filter turns
 gyro and accelerometer into an orientation: roll and pitch are held to gravity, yaw is integrated
 gyro and drifts slowly. Samples taken while the total acceleration is more than 15 % away from 1 g
-(bumps, hard braking) do not correct the tilt. Four frames go out, one per loop pass and after the
-safety frames, so they never delay an e-stop:
+(bumps, hard braking) do not correct the tilt. Four frames go out through the CAN task's
+transmit queue, which is only served after the safety frames, so they never delay an e-stop:
 
 | ID | Content | Rate |
 |---|---|---|
@@ -176,20 +182,65 @@ and sends the same frames. When the IMU moves to that node, set `IMU_ENABLED 0` 
 **NeoPixel lights.** The light bars (four 8-pixel bars on the body, one system bar) can hang off this
 board or the Bluepill; both build [`../Libraries/amr_lights`](../Libraries/amr_lights/README.md). Here
 the data line is PA10 (SPI5, sent by DMA, so CAN and USB keep running). The lights read the e-stop
-state straight from the safety logic every loop, so the e-stop shows even without CAN. Everything
+state straight from the safety task every 20 ms, so the e-stop shows even without CAN. Everything
 else comes from the bus. The stack light and buzzer above keep working next to them. Console:
 `lights`, `lights test`, `lights id`, `lights show <scene>`. If the strip goes on the other node, it
 does no harm to leave `LIGHTS_ENABLED 1` here with PA10 unconnected.
 
 **Robustness.**
-- A 250 ms MCU watchdog: a hung firmware resets, and the relay output floats, so the pull-down
-  opens the relay.
+- A 250 ms MCU watchdog, fed only while every task checks in on time (see [Tasks](#tasks)). A hung
+  task resets the MCU, the relay output floats, and the pull-down opens the relay.
 - The MCP2515 is checked every 100 ms and re-initialised if it stops answering, for example when
   unplugged.
 - Bus-off and error-passive states are logged; bus-off recovery is automatic.
 - Receive order is preserved across the MCP2515's two receive buffers, so an e-stop and its
   release are never swapped.
-- Console output never blocks the safety loop. If nobody reads the USB port, output is dropped.
+- Console output never blocks the safety task. If nobody reads the USB port, output is dropped.
+
+## Tasks
+
+The firmware runs on FreeRTOS. `setup()` brings up the hardware in the same order as before the
+RTOS (the relay stays open until the e-stop logic has started), then starts these tasks. Each piece
+of hardware belongs to one task.
+
+| Task | Priority | Period | Stack (words) | Owns |
+|---|---|---|---|---|
+| supervisor | 7 | 50 ms | 384 | the MCU watchdog (IWDG) |
+| safety | 6 | 2 ms | 512 | the e-stop logic, button, relay |
+| can | 5 | 1 ms | 512 | the MCP2515 and SPI1: receive, dispatch, transmit, health check |
+| lift | 4 | 1 ms | 512 | lift motors, encoders, limit switches, LIFT_STATUS |
+| imu | 3 | 1 ms | 768 | the IMU on I2C3, IMU frames |
+| indicate | 2 | 20 ms | 768 | stack light, buzzer, on-board LED, NeoPixel lights |
+| console | 1 | 2 ms | 768 | USB serial |
+
+How they talk:
+
+- The can task sends each received frame to the task that needs it through a queue: e-stop, HB_CMD,
+  motion and hoverboard status to safety, LIFT_CMD to lift, IMU_CMD to imu, and every frame to
+  indicate (for the lights and BODY_CMD).
+- The safety task publishes a snapshot (e-stop active, relay, status byte, wheel speeds). The other
+  tasks copy it with interrupts off for a moment. No mutex is used anywhere, so the safety task never
+  waits for a lower task.
+- The can task sends ESTOP broadcasts first, then SAFETY_STATUS, then a queue that holds everything
+  else (LIFT_STATUS, IMU frames, frames from the console tests). The MCP2515 driver gives each
+  loaded transmit buffer a lower priority than those still pending, so the frames leave in that
+  order (with equal priorities the chip would send its highest-numbered buffer first).
+- Console commands that need someone else's hardware (`can`, `send`, `selftest`, `canscan`, `lift`,
+  `imu`, `lights`, `lamptest`) run inside the owning task. The console waits for them. `estop` and
+  `release` are requests to the safety task.
+- Other tasks print into a 2 KB buffer that the console task writes to USB. A full buffer drops the
+  text and counts it in `stats`.
+
+The supervisor reloads the watchdog only if every task has checked in within its limit: safety
+20 ms, can 100 ms, lift 50 ms, indicate 200 ms, imu 500 ms (looking for a missing sensor waits
+100 ms), console 1 s. If a task misses, the supervisor opens the relay, stops the lift motors and
+resets the MCU at once; the IWDG covers a hung supervisor. A FreeRTOS assert, a stack overflow or a
+CPU fault (hard fault) does the same. The next start prints the reason. Type `tasks` to see each task's state, free stack
+and check-in times.
+
+Stack sizes come from `-fstack-usage`: the deepest chain in each task is under 1 KB including
+printing a line, plus room for newlib's `vsnprintf` and a context switch with the FPU state. Check
+the free stack with `tasks` on the robot before trimming them.
 
 ## Debug console
 
@@ -199,13 +250,14 @@ Open any serial terminal on the Blackpill's USB port; the baud rate does not mat
 |---|---|
 | `status` | E-stop and cause, relay, button, Pi link, hoverboard, CAN, uptime |
 | `can` | Bitrate, bit timing and CNF registers, controller mode, TEC/REC, error flags |
-| `stats` | Frames received/sent, transmit failures, overflows, bus-off events, console drops |
+| `stats` | Frames received/sent, transmit failures, overflows, bus-off events, console drops, queue drops |
+| `tasks` | RTOS tasks: state, priority, stack size and free stack, time since each task checked in, watchdog misses, why the firmware last reset itself |
 | `estop` / `release` | Latch, or release (also broadcasts `ESTOP = 0`; refused while the button is pressed) |
 | `log rx` / `log all` / `log off` | Trace received, or all, CAN frames |
 | `send ID B0 … B7` | Send a standard frame, in hex, for example `send 010 01` |
 | `selftest` | MCP2515 loopback test (bus traffic paused for a few ms) |
 | `hbtest` | Hoverboard link check, about 5 s: frames received, then e-stop on/off and a 0 rpm command to prove it hears us. Motors never move |
-| `canscan` | Listens at every bitrate without sending and counts the hoverboard frames at each: finds a bitrate mismatch |
+| `canscan` | Listens at every bitrate without sending and counts the hoverboard frames at each: finds a bitrate mismatch. Takes about 8 s with no other CAN traffic, so it only runs with the e-stop latched; the button and relay keep working |
 | `hbdrive L R [ms]` | Wheels at L / R rpm (+ = robot forward, at most 80) for ms (default 2000), then 0 and a report of steps, speed and current per wheel. Wheels off the ground |
 | `lamptest` | All three lights on for 3 s and one beep |
 | `lift` | Lift state, raw encoder counts, limit switches, duty |
@@ -282,14 +334,16 @@ Blackpill_CAN_Software/
 ├── Blackpill Tool.bat          desktop tool launcher
 ├── platformio.ini              envs: blackpill (SWD), blackpill_dfu (USB DFU)
 ├── include/config.h            pins, timings, CAN and lift settings
+├── include/STM32FreeRTOSConfig.h   FreeRTOS settings (1 kHz tick, static allocation, checks)
 ├── include/protocol.h          CAN IDs and encodings (matches the DBC)
 ├── lib/MCP2515/                MCP2515 driver (bit timing, RX/TX, loopback)
-├── src/main.cpp                CAN dispatch, relay, lights, LED, watchdog, status frames
+├── src/main.cpp                setup and the safety, can, lift, imu and indicate tasks
+├── src/rtos.{h,cpp}            task table, supervisor (MCU watchdog), fail-safe hooks, "tasks"
 ├── src/safety.{h,cpp}          e-stop state machine (hardware independent)
 ├── src/lift.{h,cpp}            lift controller (hardware independent)
 ├── src/lift_hw.{h,cpp}         encoder timers, PWM, limit switches
 ├── src/indicator.{h,cpp}       stack light and buzzer patterns (hardware independent)
-├── src/console.{h,cpp}         USB debug console
+├── src/console.{h,cpp}         USB debug console (console task, output buffer, console jobs)
 ├── src/bootloader.{h,cpp}      reboot into the DFU bootloader
 ├── test_host/                  host tests: e-stop, lift, lights
                                 the IMU code: ../Libraries/amr_imu (shared with the Bluepill IMU node)
@@ -308,6 +362,7 @@ Blackpill_CAN_Software/
 | Host watchdog trip when the Pi stops sending, and release from the GUI | |
 | MPU9250 on the bench: found again after resets, bias in about 2 s, frames at 100 Hz on the Pi, no heading creep with the wheels still | |
 | Tool: Build, Find DFU device, Check ST-Link and the DFU wait / error path | NeoPixel output on PA10 (SPI5 + DMA2 stream 4): nothing tested on a strip yet |
+| FreeRTOS version: builds without warnings, host tests pass | FreeRTOS version on the board: nothing run on hardware yet. Check timing, `tasks` free stack, every console command, the watchdog miss path and the IMU sample rate |
 
 **Power on the bench.** Don't power this board from one of the Pi's USB ports while the Pi runs the
 CAN bus. Twice, about five seconds after the Blackpill appeared on the Pi's USB, the Pi's SPI link to

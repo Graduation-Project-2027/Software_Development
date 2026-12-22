@@ -177,6 +177,55 @@ int main() {
         CHECK(s.hostArmed());
     }
     {
+        std::puts("a release drops an ESTOP=1 broadcast that never went out (CAN down)");
+        Safety s(CFG);
+        s.setEventHandler(quiet);
+        s.begin(0, false);
+        run(s, 0, 100, true, false, 0);          // button: trip, broadcast pending, never acknowledged
+        CHECK(s.pendingBroadcast() == 1);
+        run(s, 100, 200, false, false, 0);       // button let go
+        CHECK(s.release(200));
+        CHECK(s.pendingBroadcast() == -1);
+    }
+    {
+        std::puts("relay fault: opened, but the hoverboard keeps sending motion frames");
+        Safety s(CFG);
+        s.setEventHandler(quiet);
+        s.begin(0, false);
+        s.trip(proto::CAUSE_HOST_REQUEST, true, 0);
+        s.ackBroadcast();
+        uint32_t t = 0;
+        auto go = [&](uint32_t until, bool board, bool latched) {
+            for (; t < until; t++) {
+                if (board && t % 20 == 0) { s.onMotion(0, 0, t); s.onHoverboardStatus(latched, t); }
+                s.update(t, false);
+            }
+        };
+        go(1000, true, true);
+        CHECK(!s.relayClosed());
+        CHECK(!s.relayFault());                  // capacitors: not a fault yet
+        go(4000, true, true);
+        CHECK(s.relayFault());
+        CHECK(s.statusByte0() & 0x08);
+        CHECK(s.pendingBroadcast() == -1);
+        go(4300, true, false);                   // it lost the latch: brake it again although the relay is open
+        CHECK(s.pendingBroadcast() == 1);
+        s.release(t);
+        CHECK(s.relayFault());                   // a release does not hide the fault
+        s.trip(proto::CAUSE_HOST_REQUEST, true, t);
+        go(9000, false, true);
+        CHECK(!s.relayClosed());
+        CHECK(!s.relayFault());                  // seen switching off: cleared
+    }
+    {
+        std::puts("no relay fault when the hoverboard switches off normally or was never there");
+        Safety s(CFG);
+        s.setEventHandler(quiet);
+        s.begin(0, true);
+        run(s, 0, 10000, true, false, 0, false);
+        CHECK(!s.relayFault());
+    }
+    {
         std::puts("BOOT_LATCHED: starts latched with the relay open");
         Safety::Config c = CFG;
         c.bootLatched = true;

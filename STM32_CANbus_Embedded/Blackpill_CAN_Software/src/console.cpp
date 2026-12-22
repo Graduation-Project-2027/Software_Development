@@ -1,7 +1,7 @@
 #include "console.h"
 
 #include <Arduino.h>
-#include <IWatchdog.h>
+#include <STM32FreeRTOS.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -12,9 +12,11 @@
 #include "config.h"
 #include "imu_console.h"
 #include "imu_hw.h"
+#include "irq_lock.h"
 #include "lift_hw.h"
 #include "lights_console.h"
 #include "protocol.h"
+#include "rtos.h"
 
 namespace console {
 namespace {
@@ -23,18 +25,40 @@ enum class Trace : uint8_t { OFF, RX, ALL };
 
 char line_[96];
 uint8_t lineLen_ = 0;
-Trace trace_ = Trace::OFF;
+volatile Trace trace_ = Trace::OFF;
 bool stream_ = false;
 uint32_t lastStream_ = 0;
 bool stalled_ = false;
 
 constexpr int TX_QUEUE = 127;   // USB CDC transmit queue of the core (2 packets - 1)
 
-// Writes in chunks as the USB queue drains, for at most waitMs. Gives up (and stays quiet until the
-// queue is empty again) when the host does not read, so the safety loop is never held up.
+// ---------------------------------------------------------------- output
+// Text from other tasks goes into this buffer; only the console task writes to Serial. A message
+// goes in whole or not at all.
+constexpr uint32_t RING_SIZE = 2048;
+char ring_[RING_SIZE];
+uint32_t ringHead_ = 0, ringTail_ = 0;   // free-running; used = head - tail
+
+void countDrop() {
+    IrqLock lock;
+    app::stats.consoleDrops++;
+}
+
+bool ringPut(const char *s, uint32_t n) {
+    IrqLock lock;
+    if (RING_SIZE - (ringHead_ - ringTail_) < n) return false;
+    for (uint32_t i = 0; i < n; i++) ring_[(ringHead_ + i) % RING_SIZE] = s[i];
+    ringHead_ += n;
+    return true;
+}
+
+bool inConsoleTask() { return rtos::isTask(rtos::CONSOLE); }
+
+// Console task only. Writes in chunks as the USB queue drains, for at most waitMs. Gives up (and stays
+// quiet until the queue is empty again) when the host does not read.
 void out(const char *s, size_t n, uint32_t waitMs) {
     if (stalled_) {
-        if (Serial.availableForWrite() < TX_QUEUE) { app::stats.consoleDrops++; return; }
+        if (Serial.availableForWrite() < TX_QUEUE) { countDrop(); return; }
         stalled_ = false;
     }
     const uint32_t t0 = millis();
@@ -50,18 +74,59 @@ void out(const char *s, size_t n, uint32_t waitMs) {
         }
         if (millis() - t0 >= waitMs) {
             stalled_ = true;
-            app::stats.consoleDrops++;
+            countDrop();
             return;
         }
-        IWatchdog.reload();
+        rtos::checkIn(rtos::CONSOLE);   // a slow host must not add up to a watchdog miss over a long reply
+        vTaskDelay(1);
     }
 }
 
-void vout(uint32_t waitMs, const char *fmt, va_list ap) {
+// Console task only: moves the buffered text of the other tasks to USB.
+void flushRing(uint32_t waitMs) {
+    for (;;) {
+        uint32_t start, len;
+        {
+            IrqLock lock;
+            const uint32_t used = ringHead_ - ringTail_;
+            if (used == 0) return;
+            start = ringTail_ % RING_SIZE;
+            len = used < RING_SIZE - start ? used : RING_SIZE - start;
+        }
+        out(&ring_[start], len, waitMs);
+        IrqLock lock;
+        ringTail_ += len;
+    }
+}
+
+// From the console task: straight out, after what the other tasks buffered (as before the RTOS: wait up
+// to waitMs for the host). From another task: into the buffer; a console job (canWait) may wait up to
+// waitMs for room while the console task drains it, everything else never waits.
+void emit(const char *s, size_t n, uint32_t waitMs, bool canWait) {
+    if (n == 0) return;
+    if (inConsoleTask()) {
+        flushRing(waitMs);
+        out(s, n, waitMs);
+        return;
+    }
+    if (ringPut(s, n)) return;
+    if (canWait && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && !rtos::isTask(rtos::SAFETY)) {
+        // A job runs inside another task (lift has a 50 ms deadline): never wait anywhere near it.
+        const uint32_t limit = waitMs < 20 ? waitMs : 20;
+        const uint32_t t0 = millis();
+        while (millis() - t0 < limit) {
+            vTaskDelay(1);
+            if (ringPut(s, n)) return;
+        }
+    }
+    countDrop();
+}
+
+void vout(uint32_t waitMs, bool canWait, const char *fmt, va_list ap) {
     char buf[200];
     int n = vsnprintf(buf, sizeof buf, fmt, ap);
     if (n < 0) return;
-    out(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1, waitMs);
+    emit(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1, waitMs, canWait);
 }
 
 // Command replies wait longer than unsolicited output.
@@ -69,52 +134,93 @@ void reply(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void reply(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vout(60, fmt, ap);
+    vout(60, true, fmt, ap);
     va_end(ap);
 }
 
-void stamp(char *buf, size_t n) {
-    uint32_t ms = millis();
+void stamp(char *buf, size_t n, uint32_t ms) {
     snprintf(buf, n, "[%6lu.%03lu] ", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
+}
+
+// ---------------------------------------------------------------- frames from the can task
+// For the CAN trace and the hbtest / hbdrive tests, handled here in the console task.
+struct TraceFrame {
+    CanFrame f;
+    uint32_t t;
+    bool tx;
+};
+StaticQueue_t frameQControl_;
+uint8_t frameQStorage_[32 * sizeof(TraceFrame)];
+QueueHandle_t frameQ_ = nullptr;
+volatile bool testFrames_ = false;   // hbtest or hbdrive running: they want the received frames
+
+// ---------------------------------------------------------------- jobs (app.h)
+struct Job {
+    app::JobFn fn = nullptr;
+    char **argv = nullptr;
+    int argc = 0;
+    volatile app::Owner owner = app::Owner::NONE;
+} job_;
+
+// Console task: waits for a job or a safety request to finish, writing out what it prints meanwhile.
+uint32_t waitDone() {
+    uint32_t v = 0;
+    for (;;) {
+        rtos::checkIn(rtos::CONSOLE);
+        flushRing(10);
+        if (xTaskNotifyWait(0, 0xFFFFFFFFu, &v, pdMS_TO_TICKS(2)) == pdTRUE && (v & app::RESULT_DONE)) return v;
+    }
+}
+
+void clearNotification() {
+    uint32_t v;
+    xTaskNotifyWait(0, 0xFFFFFFFFu, &v, 0);
+}
+
+// A console request to the safety task (estop, release). 0 if the request did not fit in its queue.
+uint32_t askSafety(app::SafetyIn type) {
+    clearNotification();
+    if (!app::postSafety({type, false, 0, 0}, 20)) return 0;
+    return waitDone();
 }
 
 const char *onOff(bool v) { return v ? "on" : "off"; }
 
 void printStatus(uint32_t now) {
-    auto &s = app::safety;
-    if (s.active())
-        reply("E-stop     : ACTIVE, cause %s\r\n", proto::causeName(s.cause()));
+    const app::SafetyView s = app::safetyView();
+    const app::CanView c = app::canView();
+    const app::IndicatorView ind = app::indicatorView();
+    if (s.active)
+        reply("E-stop     : ACTIVE, cause %s\r\n", proto::causeName(s.cause));
     else
-        reply("E-stop     : released (last cause: %s)\r\n", proto::causeName(s.cause()));
-    reply("Relay      : %s\r\n", s.relayClosed() ? "closed, hoverboard powered" : "OPEN, hoverboard unpowered");
-    reply("Button     : %s\r\n", s.buttonPressed() ? "PRESSED" : "released");
-    uint32_t age = s.hostAge(now);
-    if (age == UINT32_MAX)
-        reply("Host       : no HB_CMD seen yet, watchdog %s\r\n", s.hostArmed() ? "armed" : "not armed");
+        reply("E-stop     : released (last cause: %s)\r\n", proto::causeName(s.cause));
+    reply("Relay      : %s\r\n", s.relayClosed ? "closed, hoverboard powered" : "OPEN, hoverboard unpowered");
+    reply("Button     : %s\r\n", s.buttonPressed ? "PRESSED" : "released");
+    if (s.hostAge == UINT32_MAX)
+        reply("Host       : no HB_CMD seen yet, watchdog %s\r\n", s.hostArmed ? "armed" : "not armed");
     else
-        reply("Host       : last HB_CMD %lu ms ago, watchdog %s\r\n", (unsigned long)age,
-              s.hostArmed() ? "armed" : "not armed");
-    if (s.motionFresh(now))
-        reply("Hoverboard : wheels %d / %d rpm", s.rpmLeft(), s.rpmRight());
+        reply("Host       : last HB_CMD %lu ms ago, watchdog %s\r\n", (unsigned long)s.hostAge,
+              s.hostArmed ? "armed" : "not armed");
+    if (s.motionFresh)
+        reply("Hoverboard : wheels %d / %d rpm", s.rpmLeft, s.rpmRight);
     else
         reply("Hoverboard : no motion frames");
-    if (s.hbStatusFresh(now))
-        reply(", reports e-stop %s\r\n", s.hbEstop() ? "latched" : "not latched");
+    if (s.hbStatusFresh)
+        reply(", reports e-stop %s\r\n", s.hbEstop ? "latched" : "not latched");
     else
         reply(", no status frames\r\n");
-    if (app::canReady())
-        reply("CAN        : ok, %lu kbit/s, TEC %u, REC %u\r\n", (unsigned long)(CAN_BITRATE / 1000),
-              app::can.tec(), app::can.rec());
+    if (c.ready)
+        reply("CAN        : ok, %lu kbit/s, TEC %u, REC %u\r\n", (unsigned long)(CAN_BITRATE / 1000), c.tec, c.rec);
     else
         reply("CAN        : MCP2515 NOT READY (retrying every %u ms)\r\n", CAN_RETRY_MS);
-    if (app::indicator.hostFresh(now))
-        reply("Indication : %s, buzzer %u (from the Pi)\r\n", proto::indicationName(app::indicator.mode()),
-              app::indicator.buzzer());
+    if (ind.hostFresh)
+        reply("Indication : %s, buzzer %u (from the Pi)\r\n", proto::indicationName(ind.mode), ind.buzzer);
     else
         reply("Indication : no BODY_CMD from the Pi (green blinks)\r\n");
     reply("Uptime     : %lu s\r\n", (unsigned long)(now / 1000));
 }
 
+// can task (console job)
 void printCan() {
     const CanTiming &t = app::can.timing();
     reply("Bitrate    : %lu bit/s, MCP2515 crystal %lu MHz\r\n", (unsigned long)CAN_BITRATE,
@@ -137,9 +243,11 @@ void printCan() {
 
 void printStats() {
     const Stats &s = app::stats;
-    reply("rx %lu, tx %lu, tx failed %lu, rx overflow %lu, bus-off %lu, CAN init failures %lu, console drops %lu\r\n",
+    reply("rx %lu, tx %lu, tx failed %lu, rx overflow %lu, bus-off %lu, CAN init failures %lu, console drops %lu, "
+          "queue drops %lu\r\n",
           (unsigned long)s.rx, (unsigned long)s.tx, (unsigned long)s.txFail, (unsigned long)s.rxOverflow,
-          (unsigned long)s.busOff, (unsigned long)s.canInitFail, (unsigned long)s.consoleDrops);
+          (unsigned long)s.busOff, (unsigned long)s.canInitFail, (unsigned long)s.consoleDrops,
+          (unsigned long)s.queueDrops);
 }
 
 void printHelp() {
@@ -147,6 +255,7 @@ void printHelp() {
     reply("  status              e-stop, relay, button, host link, hoverboard, CAN\r\n");
     reply("  can                 bitrate, bit timing, controller state\r\n");
     reply("  stats               frame and error counters\r\n");
+    reply("  tasks               RTOS tasks: state, priority, free stack, watchdog check-ins\r\n");
     reply("  estop               latch the e-stop (broadcasts ESTOP=1)\r\n");
     reply("  release             release the e-stop (broadcasts ESTOP=0; refused while the button is pressed)\r\n");
     reply("  log off|rx|all      trace received (rx) or all CAN frames\r\n");
@@ -172,6 +281,7 @@ void printVersion() {
           (unsigned long)CAN_BITRATE, (unsigned long)(MCP2515_CRYSTAL_HZ / 1000000));
 }
 
+// lift task (console job)
 void printLift() {
     static const char *const STATES[] = {"not homed", "homing", "holding", "moving", "FAULT"};
     Lift &l = liftHw::controller();
@@ -193,14 +303,14 @@ void cmdLift(char **argv, int argc, uint32_t now) {
     else if (!strcmp(a, "up")) { liftHw::goToTenthMm(LIFT_TRAVEL_MM * 10); reply("going up\r\n"); }
     else if (!strcmp(a, "down")) { liftHw::goToTenthMm(0); reply("going down\r\n"); }
     else if (!strcmp(a, "jog")) {
-        const int duty = argc > 2 ? atoi(argv[2]) : 0;
-        if (app::safety.active()) reply("refused: e-stop is latched\r\n");
-        else if (duty == 0) reply("usage: lift jog DUTY   (-1000..1000, + = up, runs 300 ms, no limits checked)\r\n");
-        else { liftHw::jog((int16_t)duty, 300, now); reply("jog %d for 300 ms\r\n", duty); }
+        const long duty = argc > 2 ? strtol(argv[2], nullptr, 10) : 0;   // not atoi: 40000 must not wrap to -25536 (down)
+        if (app::safetyView().active) reply("refused: e-stop is latched\r\n");
+        else if (duty == 0 || duty < -1000 || duty > 1000) reply("usage: lift jog DUTY   (-1000..1000, + = up, runs 300 ms, no limits checked)\r\n");
+        else { liftHw::jog((int16_t)duty, 300, now); reply("jog %ld for 300 ms\r\n", duty); }
     } else {
         char *end;
         const double mm = strtod(a, &end);
-        if (*end || mm < 0 || mm > LIFT_TRAVEL_MM) reply("usage: lift [raw|home|stop|up|down|jog DUTY|MM]   (0..%d mm)\r\n", LIFT_TRAVEL_MM);
+        if (*end || !(mm >= 0 && mm <= LIFT_TRAVEL_MM)) reply("usage: lift [raw|home|stop|up|down|jog DUTY|MM]   (0..%d mm)\r\n", LIFT_TRAVEL_MM);
         else { liftHw::goToTenthMm((uint16_t)(mm * 10 + 0.5)); reply("going to %s mm\r\n", a); }
     }
 }
@@ -208,10 +318,11 @@ void cmdLift(char **argv, int argc, uint32_t now) {
 // ---------------------------------------------------------------- bitrate scan ("canscan")
 // Listens at each bitrate in listen-only mode: nothing is sent, no ACKs, no error frames, so a node at
 // another bitrate is not disturbed and our error counters cannot hide anything. Counts clean frames and
-// which IDs they carry. Blocks ~1.2 s per bitrate (the MCU watchdog is fed; the safety loop pauses).
-void cmdCanScan() {
+// which IDs they carry. Takes ~1.2 s per bitrate in the can task (console job): no other CAN traffic
+// meanwhile, but the safety task keeps reading the button and switching the relay.
+void cmdCanScan(char **, int, uint32_t) {
     static const uint32_t RATES[] = {1000000, 800000, 500000, 250000, 125000, 100000};
-    reply("listen-only scan, %lu MHz crystal. The safety loop pauses for about 8 s.\r\n",
+    reply("listen-only scan, %lu MHz crystal. CAN traffic pauses for about 8 s (button and relay keep working).\r\n",
           (unsigned long)(MCP2515_CRYSTAL_HZ / 1000000));
     for (uint32_t br : RATES) {
         CanTiming t;
@@ -227,7 +338,8 @@ void cmdCanScan() {
         const uint32_t t0 = millis();
         CanFrame f;
         while (millis() - t0 < 1200) {
-            IWatchdog.reload();
+            rtos::checkIn(rtos::CAN);
+            vTaskDelay(1);
             while (app::can.receive(f)) {
                 total++;
                 const uint32_t base = f.id - HOVERBOARD_NODE_ID;
@@ -254,7 +366,7 @@ void cmdCanScan() {
 //   1 listen     the board's 0x181 / 0x281 / 0x381 arrive            (hoverboard -> us)
 //   2 e-stop     ESTOP=1 shows up in its status flags, ESTOP=0 clears (us -> hoverboard)
 //   3 command    HB_CMD 0 rpm clears its "command timeout" flag
-// Runs from poll(), so the safety loop and the watchdog keep going.
+// Runs in the console task; frames go out through the can task's queue.
 enum class Hb : uint8_t { IDLE, LISTEN, ESTOP, RELEASE, COMMAND };
 
 struct HbTest {
@@ -286,6 +398,12 @@ void hbStart(uint32_t now) {
         reply("FAIL: the MCP2515 on this board is not answering (SPI wiring or power)\r\n");
         return;
     }
+    // Latched, the relay is open (no hoverboard to test), and our ESTOP=0 step would fight this node's
+    // own ESTOP=1 re-sends while it brakes.
+    if (app::safetyView().active) {
+        reply("refused: the e-stop is latched, so the hoverboard is unpowered (type release first)\r\n");
+        return;
+    }
     hb_ = HbTest();
     hb_.phase = Hb::LISTEN;
     hb_.since = now;
@@ -295,7 +413,8 @@ void hbStart(uint32_t now) {
 void hbFinish(bool listened) {
     hb_.phase = Hb::IDLE;
     if (!listened) {
-        const uint8_t tec = app::can.tec(), rec = app::can.rec();
+        const app::CanView c = app::canView();
+        const uint8_t tec = c.tec, rec = c.rec;
         reply("FAIL: nothing received from the hoverboard. TEC %u, REC %u\r\n", tec, rec);
         if (rec > 0)
             reply("  something is on the bus but unreadable: bitrate or crystal setting differs, or CANH/CANL swapped\r\n");
@@ -364,7 +483,7 @@ void sendWheels(int16_t l, int16_t r) {
     f.data[1] = (uint8_t)((uint16_t)l >> 8);
     f.data[2] = (uint8_t)r;
     f.data[3] = (uint8_t)((uint16_t)r >> 8);
-    app::sendFrame(f);
+    app::queueFrame(f);
 }
 
 // Hundredths of an ampere as "1.23".
@@ -403,7 +522,7 @@ void cmdHbDrive(char **argv, int argc, uint32_t now) {
         return;
     }
     if (!app::canReady()) { reply("refused: the MCP2515 is not ready\r\n"); return; }
-    if (app::safety.active()) { reply("refused: the e-stop is latched (type release)\r\n"); return; }
+    if (app::safetyView().active) { reply("refused: the e-stop is latched (type release)\r\n"); return; }
     long l = strtol(argv[1], nullptr, 10), r = strtol(argv[2], nullptr, 10);
     long ms = argc > 3 ? strtol(argv[3], nullptr, 10) : 2000;
     if (l > DRIVE_MAX_RPM) l = DRIVE_MAX_RPM;
@@ -423,7 +542,7 @@ void cmdHbDrive(char **argv, int argc, uint32_t now) {
 
 void drivePoll(uint32_t now) {
     if (!drv_.on) return;
-    if (app::safety.active()) {
+    if (app::safetyView().active) {
         sendWheels(0, 0);
         drv_.on = false;
         reply("stopped: e-stop latched\r\n");
@@ -469,9 +588,13 @@ void hbPoll(uint32_t now) {
             CanFrame f;
             f.id = proto::ID_HB_CMD_BASE + HOVERBOARD_NODE_ID;
             f.len = 4;                       // left 0 rpm, right 0 rpm
-            app::sendFrame(f);
+            app::queueFrame(f);
         } else {
-            app::sendEstop(hb_.phase == Hb::ESTOP);
+            CanFrame f;
+            f.id = proto::ID_ESTOP;
+            f.len = 1;
+            f.data[0] = hb_.phase == Hb::ESTOP ? 1 : 0;
+            app::queueFrame(f);
         }
     }
     if (t < HB_STEP_MS) return;
@@ -488,7 +611,8 @@ bool parseHex(const char *s, uint32_t &v) {
     return *end == 0;
 }
 
-void cmdSend(char **argv, int argc) {
+// can task (console job)
+void cmdSend(char **argv, int argc, uint32_t) {
     uint32_t id;
     if (argc < 2 || !parseHex(argv[1], id) || id > 0x7FF || argc > 10) {
         reply("usage: send ID [B0..B7]   (hex, standard ID up to 7FF)\r\n");
@@ -508,6 +632,20 @@ void cmdSend(char **argv, int argc) {
     reply(app::sendFrame(f) ? "sent\r\n" : "not sent (CAN not ready or transmit buffers full)\r\n");
 }
 
+// Console jobs: these run in the task that owns the hardware (app::runJob).
+void jobCan(char **, int, uint32_t) { printCan(); }
+void jobSelfTest(char **, int, uint32_t) {
+    char msg[96];
+    bool ok = app::canSelfTest(msg, sizeof msg);
+    reply("selftest %s: %s\r\n", ok ? "PASSED" : "FAILED", msg);
+}
+void jobImu(char **argv, int argc, uint32_t now) { imuConsole::command(argv, argc, now, reply); }
+void jobLights(char **argv, int argc, uint32_t now) { lightsConsole::command(argv, argc, now, reply); }
+void jobLampTest(char **, int, uint32_t now) {
+    app::lampTest(now);
+    reply("red, amber and green on for 3 s, one beep\r\n");
+}
+
 void run(char *cmdline, uint32_t now) {
     char *argv[12];
     int argc = 0;
@@ -516,17 +654,21 @@ void run(char *cmdline, uint32_t now) {
     for (char *p = argv[0]; *p; p++) *p = (char)tolower(*p);
     const char *c = argv[0];
     const char *arg = argc > 1 ? argv[1] : "";
+    using app::Owner;
 
     if (!strcmp(c, "help") || !strcmp(c, "?")) printHelp();
     else if (!strcmp(c, "status")) printStatus(now);
-    else if (!strcmp(c, "can")) printCan();
+    else if (!strcmp(c, "can")) app::runJob(Owner::CAN, jobCan, argv, argc);
     else if (!strcmp(c, "stats")) printStats();
+    else if (!strcmp(c, "tasks")) rtos::printTasks(reply);
     else if (!strcmp(c, "version")) printVersion();
     else if (!strcmp(c, "estop")) {
-        app::safety.trip(proto::CAUSE_HOST_REQUEST, true, now);
-        reply("e-stop latched\r\n");
+        if (askSafety(app::SafetyIn::CONSOLE_TRIP)) reply("e-stop latched\r\n");
+        else reply("not done: the safety task's queue is full, try again\r\n");
     } else if (!strcmp(c, "release")) {
-        if (app::safety.release(now)) reply(app::sendEstop(false) ? "released, ESTOP=0 sent\r\n" : "released, ESTOP=0 NOT sent\r\n");
+        const uint32_t r = askSafety(app::SafetyIn::CONSOLE_RELEASE);
+        if (!r) reply("not done: the safety task's queue is full, try again\r\n");
+        else if (r & app::RESULT_OK) reply(r & app::RESULT_SENT ? "released, ESTOP=0 sent\r\n" : "released, ESTOP=0 NOT sent\r\n");
         else reply("refused: e-stop button is pressed\r\n");
     } else if (!strcmp(c, "log")) {
         if (!strcmp(arg, "off")) trace_ = Trace::OFF;
@@ -537,83 +679,74 @@ void run(char *cmdline, uint32_t now) {
     } else if (!strcmp(c, "stream")) {
         stream_ = !strcmp(arg, "on") || (strcmp(arg, "off") && !stream_);
         reply("stream %s\r\n", onOff(stream_));
-    } else if (!strcmp(c, "send")) cmdSend(argv, argc);
+    } else if (!strcmp(c, "send")) app::runJob(Owner::CAN, cmdSend, argv, argc);
     else if (!strcmp(c, "selftest")) {
-        char msg[96];
-        bool ok = app::canSelfTest(msg, sizeof msg);
-        reply("selftest %s: %s\r\n", ok ? "PASSED" : "FAILED", msg);
+        app::runJob(Owner::CAN, jobSelfTest, argv, argc);
     } else if (!strcmp(c, "hbdrive")) {
         cmdHbDrive(argv, argc, now);
     } else if (!strcmp(c, "canscan")) {
-        cmdCanScan();
+        // The scan stops all CAN traffic for ~8 s, ESTOP frames from the Pi included: only with the
+        // e-stop already latched (relay open), so nothing can need stopping meanwhile.
+        if (!app::safetyView().active) reply("canscan pauses CAN for about 8 s, so ESTOP frames from the Pi would be missed. Latch the e-stop first ('estop'), then scan\r\n");
+        else app::runJob(Owner::CAN, cmdCanScan, argv, argc);
     } else if (!strcmp(c, "hbtest")) {
         hbStart(now);
     } else if (!strcmp(c, "lift")) {
-        cmdLift(argv, argc, now);
+        app::runJob(Owner::LIFT, cmdLift, argv, argc);
     } else if (!strcmp(c, "imu")) {
-        imuConsole::command(argv, argc, now, reply);
+        app::runJob(Owner::IMU, jobImu, argv, argc);
     } else if (!strcmp(c, "lights")) {
-        lightsConsole::command(argv, argc, now, reply);
+        app::runJob(Owner::INDICATE, jobLights, argv, argc);
     } else if (!strcmp(c, "lamptest")) {
-        app::indicator.lampTest(now, 3000);
-        reply("red, amber and green on for 3 s, one beep\r\n");
+        app::runJob(Owner::INDICATE, jobLampTest, argv, argc);
     } else if (!strcmp(c, "dfu")) {
         reply("Rebooting into the DFU bootloader...\r\n");
         rebootToDfu();
     } else if (!strcmp(c, "reboot")) {
         reply("Rebooting...\r\n");
-        delay(20);
+        vTaskDelay(pdMS_TO_TICKS(20));   // let USB send the line
         NVIC_SystemReset();
     } else reply("unknown command '%s', type help\r\n", c);
 }
 
 void streamLine(uint32_t now) {
-    auto &s = app::safety;
-    uint32_t age = s.hostAge(now);
+    const app::SafetyView s = app::safetyView();
+    const app::CanView c = app::canView();
+    const app::IndicatorView ind = app::indicatorView();
     char buf[240];
     int n = snprintf(buf, sizeof buf,
                      "@S up=%lu active=%u power=%u button=%u cause=%u armed=%u host_ms=%ld motion=%u rpm_l=%d "
                      "rpm_r=%d hb=%u hb_estop=%u can=%u tec=%u rec=%u rx=%lu tx=%lu ind=%d\r\n",
-                     (unsigned long)now, s.active(), s.relayClosed(), s.buttonPressed(), s.cause(), s.hostArmed(),
-                     age == UINT32_MAX ? -1L : (long)age, s.motionFresh(now), s.rpmLeft(), s.rpmRight(),
-                     s.hbStatusFresh(now), s.hbEstop(), app::canReady(), app::canReady() ? app::can.tec() : 0,
-                     app::canReady() ? app::can.rec() : 0, (unsigned long)app::stats.rx, (unsigned long)app::stats.tx,
-                     app::indicator.hostFresh(now) ? (int)app::indicator.mode() : -1);
+                     (unsigned long)now, s.active, s.relayClosed, s.buttonPressed, s.cause, s.hostArmed,
+                     s.hostAge == UINT32_MAX ? -1L : (long)s.hostAge, s.motionFresh, s.rpmLeft, s.rpmRight,
+                     s.hbStatusFresh, s.hbEstop, c.ready, c.ready ? c.tec : 0, c.ready ? c.rec : 0,
+                     (unsigned long)app::stats.rx, (unsigned long)app::stats.tx,
+                     ind.hostFresh ? (int)ind.mode : -1);
     if (n > 0) out(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1, 10);
 }
 
-}  // namespace
-
-void begin() {
-    Serial.begin(115200);
-}
-
-void printf(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    vout(10, fmt, ap);
-    va_end(ap);
-}
-
-void event(const char *msg) {
-    char buf[200];
-    stamp(buf, sizeof buf);
-    size_t n = strlen(buf);
-    snprintf(buf + n, sizeof buf - n, "%s\r\n", msg);
-    out(buf, strlen(buf), 10);
-}
-
-void onFrame(const CanFrame &f, bool tx) {
-    if (!tx) hbFrame(f);
-    if (!tx) driveFrame(f);
-    if (trace_ == Trace::OFF || (tx && trace_ != Trace::ALL)) return;
+void traceLine(const TraceFrame &t) {
     char buf[80];
-    stamp(buf, sizeof buf);
+    stamp(buf, sizeof buf, t.t);
     size_t n = strlen(buf);
-    n += snprintf(buf + n, sizeof buf - n, "%s %03lX [%u]", tx ? "TX" : "RX", (unsigned long)f.id, f.len);
-    for (uint8_t i = 0; i < f.len && n < sizeof buf - 4; i++) n += snprintf(buf + n, sizeof buf - n, " %02X", f.data[i]);
+    n += snprintf(buf + n, sizeof buf - n, "%s %03lX [%u]", t.tx ? "TX" : "RX", (unsigned long)t.f.id, t.f.len);
+    for (uint8_t i = 0; i < t.f.len && n < sizeof buf - 4; i++) n += snprintf(buf + n, sizeof buf - n, " %02X", t.f.data[i]);
     snprintf(buf + n, sizeof buf - n, "\r\n");
     out(buf, strlen(buf), 5);
+}
+
+void handleFrames() {
+    TraceFrame t;
+    while (frameQ_ && xQueueReceive(frameQ_, &t, 0) == pdTRUE) {
+        if (!t.tx) {
+            hbFrame(t.f);
+            driveFrame(t.f);
+        }
+        if (trace_ == Trace::ALL || (trace_ == Trace::RX && !t.tx)) {
+            flushRing(5);   // keep the order of events and trace lines
+            traceLine(t);
+        }
+    }
 }
 
 void poll(uint32_t now) {
@@ -633,10 +766,83 @@ void poll(uint32_t now) {
     }
     hbPoll(now);
     drivePoll(now);
+    testFrames_ = hb_.phase != Hb::IDLE || drv_.on;
     if (stream_ && now - lastStream_ >= STREAM_PERIOD_MS) {
         lastStream_ = now;
         streamLine(now);
     }
 }
 
+}  // namespace
+
+void begin() {
+    Serial.begin(115200);
+}
+
+void startTask() {
+    frameQ_ = xQueueCreateStatic(32, sizeof(TraceFrame), frameQStorage_, &frameQControl_);
+    rtos::create(rtos::CONSOLE, task);
+}
+
+void task(void *) {
+    for (;;) {
+        rtos::checkIn(rtos::CONSOLE);
+        handleFrames();
+        poll(millis());
+        flushRing(10);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+void printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vout(10, false, fmt, ap);
+    va_end(ap);
+}
+
+void event(const char *msg) {
+    char buf[200];
+    stamp(buf, sizeof buf, millis());
+    size_t n = strlen(buf);
+    snprintf(buf + n, sizeof buf - n, "%s\r\n", msg);
+    emit(buf, strlen(buf), 10, false);
+}
+
+void onFrame(const CanFrame &f, bool tx, uint32_t now) {
+    const Trace tr = trace_;
+    const bool want = tr == Trace::ALL || (tr == Trace::RX && !tx) || (!tx && testFrames_);
+    if (!want || !frameQ_) return;
+    TraceFrame t;
+    t.f = f;
+    t.t = now;
+    t.tx = tx;
+    if (xQueueSend(frameQ_, &t, 0) != pdTRUE) countDrop();
+}
+
 }  // namespace console
+
+// ---------------------------------------------------------------- console jobs (app.h)
+namespace app {
+
+void runJob(Owner owner, JobFn fn, char **argv, int argc) {
+    using console::job_;
+    console::clearNotification();
+    job_.fn = fn;
+    job_.argv = argv;
+    job_.argc = argc;
+    __DMB();
+    job_.owner = owner;   // published last: the owner may pick it up at once
+    console::waitDone();
+}
+
+void serviceJobs(Owner owner) {
+    using console::job_;
+    if (job_.owner != owner) return;
+    job_.fn(job_.argv, job_.argc, millis());
+    job_.owner = Owner::NONE;
+    TaskHandle_t c = rtos::handle(rtos::CONSOLE);
+    if (c) xTaskNotify(c, RESULT_DONE, eSetValueWithOverwrite);
+}
+
+}  // namespace app

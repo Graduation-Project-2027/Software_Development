@@ -1,0 +1,84 @@
+/*
+ * Body controller hardware on top of Zephyr's blackpill_f411ce board. Same pins as the FreeRTOS build
+ * (../Blackpill_CAN_Software/include/config.h, Electrical_Development docs/wiring.md section 6).
+ *
+ * The board file turns on peripherals whose pins this robot uses for something else; they are switched
+ * off here: USART1 (PA9 = jack LED, PA10 = NeoPixel data), TIM4 PWM (PB6/PB7 = left lift encoder),
+ * I2C1 (PB8/PB9 = lift DIR), and the RTC (its driver may reset the backup registers that carry the DFU
+ * flag and the reset reason). TIM2, TIM4, TIM9, SPI5 and DMA2 are driven through their registers by
+ * lift_hw.cpp and ws2812_hw.cpp, so they must stay disabled here.
+ */
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	chosen {
+		zephyr,canbus = &mcp2515;
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+	};
+
+	aliases {
+		imu-i2c = &i2c3;
+	};
+
+	/* Every "on" level below is logical 1 in the code: relay closed, button pressed, light lit... */
+	zephyr,user {
+		relay-gpios = <&gpiob 12 GPIO_ACTIVE_HIGH>;                  /* driver needs a pull-down: open in reset */
+		estop-gpios = <&gpiob 13 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>; /* NC to GND: pressed or broken wire = high */
+		led-gpios = <&gpioc 13 GPIO_ACTIVE_LOW>;                     /* on-board blue LED */
+		can-led-gpios = <&gpioa 9 GPIO_ACTIVE_HIGH>;                 /* RJ45 yellow LED through 330 ohm */
+		light-red-gpios = <&gpiob 14 GPIO_ACTIVE_HIGH>;
+		light-amber-gpios = <&gpiob 15 GPIO_ACTIVE_HIGH>;
+		light-green-gpios = <&gpioa 1 GPIO_ACTIVE_HIGH>;
+		buzzer-gpios = <&gpiob 5 GPIO_ACTIVE_HIGH>;
+		lift-dir-gpios = <&gpiob 8 GPIO_ACTIVE_HIGH>, <&gpiob 9 GPIO_ACTIVE_HIGH>;   /* Cytron DIR1, DIR2 */
+		lift-limit-gpios = <&gpiob 10 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>,         /* A, NC to GND */
+				   <&gpiob 1 (GPIO_ACTIVE_HIGH | GPIO_PULL_UP)>;          /* B */
+	};
+};
+
+&usart1 { status = "disabled"; };
+&timers4 { status = "disabled"; };
+&pwm4 { status = "disabled"; };   /* the board enables it: its driver would take PB6/PB7 from the encoder */
+&i2c1 { status = "disabled"; };
+&rtc { status = "disabled"; };
+&adc1 { status = "disabled"; };   /* the board puts ADC1 on PA1, the green stack light output */
+
+&iwdg { status = "okay"; };
+
+/* MCP2515 on SPI1: SCK PA5, MISO PA6, MOSI PA7, CS PA4 (software), INT PB0. */
+&spi1 {
+	pinctrl-0 = <&spi1_sck_pa5 &spi1_miso_pa6 &spi1_mosi_pa7>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpioa 4 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	mcp2515: can@0 {
+		compatible = "microchip,mcp2515";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		/* INT must be wired: the driver is interrupt driven. Pull-up: quiet while the module is unplugged */
+		int-gpios = <&gpiob 0 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		osc-freq = <16000000>;                    /* crystal on the module: 8, 16 or 20 MHz */
+		bitrate = <1000000>;                      /* main() sets CAN_BITRATE again at start */
+		sample-point = <875>;
+		status = "okay";
+	};
+};
+
+/* MPU9250 on I2C3: SCL PA8, SDA PB4. The GPIOs let the driver free a bus the sensor holds low. */
+&i2c3 {
+	pinctrl-0 = <&i2c3_scl_pa8 &i2c3_sda_pb4>;
+	pinctrl-names = "default";
+	scl-gpios = <&gpioa 8 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpiob 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	clock-frequency = <I2C_BITRATE_FAST>;     /* 400 kHz */
+	status = "okay";
+};
+
+/* USB virtual serial port for the debug console and the Blackpill Tool. */
+&zephyr_udc0 {
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};

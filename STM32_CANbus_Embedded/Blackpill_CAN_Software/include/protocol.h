@@ -77,9 +77,9 @@ inline const char *causeName(uint8_t c) {
 }
 
 // SAFETY_STATUS byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed,
-// bits 4-6 cause. Byte 1: heartbeat counter.
-inline uint8_t statusByte0(bool active, bool power, bool button, uint8_t cause) {
-    return (active ? 0x01 : 0) | (power ? 0x02 : 0) | (button ? 0x04 : 0) | ((cause & 0x07) << 4);
+// bit3 relay fault (opened, but the hoverboard keeps running), bits 4-6 cause. Byte 1: heartbeat counter.
+inline uint8_t statusByte0(bool active, bool power, bool button, uint8_t cause, bool relayFault) {
+    return (active ? 0x01 : 0) | (power ? 0x02 : 0) | (button ? 0x04 : 0) | (relayFault ? 0x08 : 0) | ((cause & 0x07) << 4);
 }
 
 inline int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }

@@ -3,7 +3,10 @@
 #include "config.h"
 #include "ws2812_hw.h"
 
-#if defined(STM32F1xx) || defined(STM32F4xx)
+#if defined(__ZEPHYR__)
+#include "zephyr_time.h"
+#define LIGHTS_MICROS() micros()
+#elif defined(STM32F1xx) || defined(STM32F4xx)
 #include <Arduino.h>
 #define LIGHTS_MICROS() micros()
 #else

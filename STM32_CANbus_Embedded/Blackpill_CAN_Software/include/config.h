@@ -35,6 +35,7 @@
 #define BUTTON_PRESSED_LEVEL HIGH       // NC contact: pressed (or a broken wire) reads HIGH
 #define PIN_LED            PC13         // on-board blue LED
 #define LED_ACTIVE_LOW     1
+#define PIN_CAN_LED        PA9          // yellow LED of the RJ45 jack, through 330 ohm: blinks while CAN frames arrive
 
 // Stack light and buzzer: 3.3 V logic outputs, each drives a low-side N-MOSFET (Electrical_Development: docs/wiring.md).
 // Give every gate a pull-down so the outputs stay off while the MCU is in reset.

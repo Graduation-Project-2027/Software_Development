@@ -1,0 +1,7 @@
+{
+  "name": "amr_zephyr",
+  "version": "1.0.0",
+  "description": "Time helpers (millis, micros, delay) for the Zephyr builds of the AMR nodes. Zephyr only: the Arduino and FreeRTOS builds skip it.",
+  "frameworks": "zephyr",
+  "platforms": "ststm32"
+}

@@ -3,7 +3,7 @@
  *
  * - Bit timing computed from the crystal and bitrate (8, 10 or 16 time quanta per bit).
  * - Both receive buffers accept every frame (rollover from RXB0 into RXB1); filter in software.
- * - Three transmit buffers, automatic retransmission, automatic bus-off recovery (MCP2515 hardware).
+ * - Three transmit buffers sent in the order loaded, automatic retransmission, automatic bus-off recovery.
  */
 #pragma once
 
@@ -82,4 +82,5 @@ private:
     CanTiming timing_{};
     bool ready_ = false;
     bool rx1First_ = false;
+    uint8_t txp_[3] = {0, 0, 0};   // TXP last written to each transmit buffer (send() keeps them in order)
 };

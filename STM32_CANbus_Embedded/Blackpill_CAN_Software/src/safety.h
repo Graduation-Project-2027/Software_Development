@@ -5,6 +5,9 @@
  *         A local trip (button, host timeout, console) is broadcast as ESTOP=1.
  * Brake : the relay stays closed while the hoverboard brakes; it opens once the wheels are stopped,
  *         when the board stops reporting motion, or after BRAKE_TIMEOUT_MS.
+ * Fault : motion frames RELAY_FAULT_MS after the relay opened mean it did not cut the power (welded contact,
+ *         +12 V on the relay line). Reported until the hoverboard is seen to switch off; ESTOP=1 is
+ *         repeated meanwhile, because braking is then the only stop left.
  * Release: only on ESTOP=0 and never while the button is pressed; the relay closes again.
  */
 #pragma once
@@ -18,6 +21,8 @@ public:
                  hbStatusTimeoutMs, resendMs;
         bool armOnBoot, bootLatched;
     };
+    // The hoverboard runs on for a moment from its own capacitors after the relay opens.
+    static constexpr uint32_t RELAY_FAULT_MS = 3000, HB_OFF_MS = 1000;
     using EventFn = void (*)(const char *msg);
 
     explicit Safety(const Config &cfg) : cfg_(cfg) {}
@@ -40,6 +45,7 @@ public:
     bool relayClosed() const { return power_; }
     bool active() const { return active_; }
     bool buttonPressed() const { return button_; }
+    bool relayFault() const { return relayFault_; }
     uint8_t cause() const { return cause_; }
     bool hostArmed() const { return hostArmed_; }
     uint32_t hostAge(uint32_t now) const { return hostSeen_ ? now - lastHost_ : UINT32_MAX; }
@@ -56,7 +62,7 @@ public:
     void ackBroadcast() { broadcast_ = -1; }
 
 private:
-    void setPower(bool on, const char *why);
+    void setPower(bool on, const char *why, uint32_t now);
     void emit(const char *fmt, ...);
 
     Config cfg_;
@@ -65,6 +71,8 @@ private:
     bool active_ = false, power_ = false, button_ = false, buttonRaw_ = false;
     uint8_t cause_ = 0;
     uint32_t rawSince_ = 0;
+    bool relayFault_ = false;
+    uint32_t openedAt_ = 0;
 
     bool hostArmed_ = false, hostSeen_ = false;
     uint32_t lastHost_ = 0;

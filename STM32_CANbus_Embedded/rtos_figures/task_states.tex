@@ -1,0 +1,17 @@
+% FreeRTOS task states (RTOS_GUIDE, "Task states")
+\begin{tikzpicture}[
+  st/.style={draw=ink,rounded corners=4pt,fill=white,minimum width=2.6cm,minimum height=0.9cm,font=\bfseries\color{ink}},
+  ar/.style={-{Stealth[length=2.2mm]},draw=soft,thick},
+  lb/.style={font=\footnotesize\color{soft},fill=white,inner sep=2pt,align=center}]
+  \node[st] (ready) at (0,0) {Ready};
+  \node[st,draw=accent,fill=accent!8] (run) at (6,0) {Running};
+  \node[st] (blk) at (3,-3) {Blocked};
+  \node[st] (sus) at (9.5,-3) {Suspended};
+  \draw[ar] ([yshift=4pt]ready.east) -- node[lb,above=1pt]{highest-priority ready task} ([yshift=4pt]run.west);
+  \draw[ar] ([yshift=-4pt]run.west) -- node[lb,below=1pt]{a more important task\\became ready} ([yshift=-4pt]ready.east);
+  \draw[ar] (run.south) |- node[lb,pos=0.25,right]{vTaskDelay, queue empty,\\waiting for a mutex} (blk.east);
+  \draw[ar] (blk.west) -| node[lb,pos=0.75,left]{time up, data\\arrived, timeout} (ready.south);
+  \draw[ar] (run.east) -| node[lb,pos=0.3,above]{vTaskSuspend} (sus.north);
+  \draw[ar] (sus.south) -- ++(0,-0.8) -| node[lb,pos=0.25,below]{vTaskResume} ($(ready.south west)+(0.4,0)$);
+\end{tikzpicture}
+\caption{The four states a FreeRTOS task can be in, and what moves a task between them.}

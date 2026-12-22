@@ -1,11 +1,26 @@
 #include "imu_hw.h"
 
-#include <Arduino.h>
-#include <Wire.h>
 #include <math.h>
 #include <stdio.h>
 
+#ifdef __ZEPHYR__
+// Zephyr build (Blackpill_Zephyr): the I2C controller comes from the devicetree alias "imu-i2c", its
+// speed from that node's clock-frequency. Time helpers: zephyr_time.h (Libraries/amr_zephyr).
+#include <zephyr/device.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/irq.h>
+
+#include "zephyr_time.h"
+#else
+#include <Arduino.h>
+#include <Wire.h>
+#endif
+
 #include "config.h"
+
+#if defined(__ZEPHYR__) && defined(IMU_PIN_INT)
+#error "IMU_PIN_INT is not supported in the Zephyr build yet: leave it undefined, the driver reads on a timer"
+#endif
 
 static_assert(1000 % IMU_RATE_HZ == 0 && IMU_RATE_HZ >= 50 && IMU_RATE_HZ <= 500,
               "IMU_RATE_HZ must divide the sensor's 1 kHz rate (50, 100, 125, 200, 250, 500)");
@@ -33,7 +48,11 @@ constexpr uint32_t INT_SILENT_US = 100000;                     // no data-ready 
 constexpr uint8_t FAILS_BEFORE_LOST = 5;
 constexpr uint8_t QUEUE_LEN = 8;
 
+#ifdef __ZEPHYR__
+const struct device *const i2c_ = DEVICE_DT_GET(DT_ALIAS(imu_i2c));
+#else
 TwoWire bus(PIN_IMU_SDA, PIN_IMU_SCL);
+#endif
 imu::Mahony filter(IMU_FILTER_KP, IMU_FILTER_KI);
 imu::BiasEstimator biasEstimator(IMU_GYRO_CAL_SAMPLES, IMU_GYRO_MAX_STD, IMU_GYRO_MAX_BIAS);
 imu::BiasEstimator biasTracker(IMU_GYRO_CAL_SAMPLES, IMU_GYRO_MAX_STD, IMU_BIAS_TRACK_MAX);   // leftover, wheels still
@@ -46,7 +65,7 @@ const imu::Vec3 MAG_SCALE_CAL = {IMU_MAG_SCALE_X, IMU_MAG_SCALE_Y, IMU_MAG_SCALE
 
 float asa_[3] = {1, 1, 1};
 bool started_ = false, useInt_ = false;
-uint32_t lastUs_ = 0, lastRetry_ = 0, magCalEnd_ = 0;
+uint32_t lastUs_ = 0, dueUs_ = 0, lastRetry_ = 0, magCalEnd_ = 0;
 uint16_t counter_ = 0;
 uint8_t fails_ = 0, magTick_ = 0;
 
@@ -66,6 +85,22 @@ void event(const char *msg) {
     if (log_.event) log_.event(msg);
 }
 
+int16_t be16(const uint8_t *p) { return (int16_t)((p[0] << 8) | p[1]); }
+int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }
+
+#ifdef __ZEPHYR__
+bool writeReg(uint8_t addr, uint8_t reg, uint8_t value) { return i2c_reg_write_byte(i2c_, addr, reg, value) == 0; }
+
+bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) { return i2c_burst_read(i2c_, addr, reg, buf, n) == 0; }
+
+// The same recovery as the Arduino build below (clock pulses, then a STOP), done by the I2C driver:
+// CONFIG_I2C_STM32_BUS_RECOVERY and the scl-gpios / sda-gpios of the I2C node. The driver does not
+// report which line stayed low, so sdaStuck / sclStuck stay false.
+void releaseBus(bool) {
+    if (!device_is_ready(i2c_)) return;
+    (void)i2c_recover_bus(i2c_);
+}
+#else
 bool writeReg(uint8_t addr, uint8_t reg, uint8_t value) {
     bus.beginTransmission(addr);
     bus.write(reg);
@@ -82,8 +117,6 @@ bool readRegs(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
     return true;
 }
 
-int16_t be16(const uint8_t *p) { return (int16_t)((p[0] << 8) | p[1]); }
-int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }
 
 // The board can reset in the middle of a read (flashing, watchdog, the reset button) while the sensor
 // keeps its power. The sensor is then still half way through a byte: it may hold SDA low, or answer
@@ -119,6 +152,7 @@ void releaseBus(bool started) {
     bus.begin();
     bus.setClock(IMU_I2C_HZ);
 }
+#endif
 
 void push(const imuHw::Frame &f) {
     if (count_ == QUEUE_LEN) {   // CAN busy for a while: drop the oldest frame
@@ -246,11 +280,11 @@ void queueFrames(bool mag) {
     }
 }
 
-void lost() {
+void lost(const char *why) {
     info_.present = false;
     info_.gyroCalibrated = false;
     count_ = 0;
-    event("IMU stopped answering on " IMU_BUS_NAME ". Looking for it again every 2 s");
+    event(why);
     releaseBus(true);
 }
 
@@ -288,6 +322,7 @@ void update(uint32_t nowMs, bool wheelsStill) {
         info_.gyroCalibrated = false;
         filter.reset();
         lastUs_ = micros();
+        dueUs_ = lastUs_ + PERIOD_US;
 #ifdef IMU_PIN_INT
         useInt_ = true;
         drdy_ = false;
@@ -307,6 +342,7 @@ void update(uint32_t nowMs, bool wheelsStill) {
             if (micros() - lastUs_ > INT_SILENT_US) {
                 useInt_ = false;
                 info_.dataReady = false;
+                dueUs_ = micros();
                 event("IMU: no pulses on the INT pin; reading on a timer instead (check the INT wire)");
             }
             return;
@@ -318,8 +354,12 @@ void update(uint32_t nowMs, bool wheelsStill) {
     } else
 #endif
     {
+        // Paced by a schedule, not by the last read: the caller polls every millisecond or so, and
+        // restarting the period at each read would lose that slack every sample (rate below IMU_RATE_HZ).
         us = micros();
-        if (us - lastUs_ < PERIOD_US) return;
+        if ((int32_t)(us - dueUs_) < 0) return;
+        dueUs_ += PERIOD_US;
+        if ((int32_t)(us - dueUs_) > (int32_t)(2 * PERIOD_US)) dueUs_ = us + PERIOD_US;   // stalled: start afresh
     }
     float dt = (us - lastUs_) * 1e-6f;
     if (dt > 0.05f || dt <= 0) dt = 1.0f / IMU_RATE_HZ;   // after a stall, do not integrate the gap
@@ -328,11 +368,20 @@ void update(uint32_t nowMs, bool wheelsStill) {
     uint8_t b[14];   // accel x, y, z, temperature, gyro x, y, z (big-endian)
     if (!readRegs(MPU_ADDR, ACCEL_XOUT_H, b, sizeof b)) {
         info_.errors++;
-        if (++fails_ >= FAILS_BEFORE_LOST) lost();
+        if (++fails_ >= FAILS_BEFORE_LOST) lost("IMU stopped answering on " IMU_BUS_NAME ". Looking for it again every 2 s");
         return;
     }
     fails_ = 0;
     info_.samples++;
+    // A dip on the sensor's own supply resets it between two reads. It keeps answering, but with its
+    // default ranges (+-250 deg/s, +-2 g), and every rate and acceleration would be twice the real one.
+    if (info_.samples % IMU_RATE_HZ == 0) {
+        uint8_t cfg[3];   // GYRO_CONFIG, ACCEL_CONFIG, ACCEL_CONFIG2; bits 3-4 are the range
+        if (readRegs(MPU_ADDR, GYRO_CONFIG, cfg, sizeof cfg) && ((cfg[0] & 0x18) != 0x08 || (cfg[1] & 0x18) != 0x08)) {
+            lost("IMU lost its settings (a dip on its 3.3 V supply?). Setting it up again");
+            return;
+        }
+    }
     // Chip axes to robot axes, as mounted (IMU_MOUNT_* in config.h).
     const bool flip = IMU_MOUNT_UPSIDE_DOWN != 0;
     info_.accel = imu::mountToRobot({be16(&b[0]) * ACCEL_SCALE, be16(&b[2]) * ACCEL_SCALE, be16(&b[4]) * ACCEL_SCALE},

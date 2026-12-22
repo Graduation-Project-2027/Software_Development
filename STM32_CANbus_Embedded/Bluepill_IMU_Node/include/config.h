@@ -28,7 +28,7 @@
 #define PIN_LED            PC13
 #define LED_ACTIVE_LOW     1
 #define CONSOLE_BAUD       115200
-#define IWDG_TIMEOUT_US    1000000      // MCU watchdog: a hung loop resets the node after 1 s
+#define IWDG_TIMEOUT_US    1000000      // MCU watchdog: a hung task resets the node after 1 s (src/tasks.cpp)
 
 // ---------------------------------------------------------------- IMU (../Libraries/amr_imu/src/imu_hw.h)
 // The same settings as the Blackpill's, so the two give the same results.
@@ -66,7 +66,12 @@
 // ---------------------------------------------------------------- NeoPixel lights (../Libraries/amr_lights)
 // Four 8-pixel bars on the body and one system bar, chained on one data line. Only one node drives
 // them (or each node its own strip). With nothing connected the output does no harm.
-#define LIGHTS_ENABLED       1            // data on PA7 (SPI1 MOSI, DMA1 channel 3), through a 5 V level shifter
+// Off by default: FreeRTOS and the lights together need more than the 64 KB a STM32F103C8 promises.
+// The env bluepill_128k turns them on for chips that really have 128 KB (README, "Flash size").
+// The Blackpill can drive the lights instead.
+#ifndef LIGHTS_ENABLED
+#define LIGHTS_ENABLED       0            // data on PA7 (SPI1 MOSI, DMA1 channel 3), through a 5 V level shifter
+#endif
 #define LIGHTS_PIXELS_PER_BAR 8
 // Chain order from the MCU outwards, and which bars have their input at the outer end ("lights id").
 #define LIGHTS_CHAIN         {lights::SYSTEM, lights::FRONT_LEFT, lights::FRONT_RIGHT, lights::REAR_RIGHT, lights::REAR_LEFT}

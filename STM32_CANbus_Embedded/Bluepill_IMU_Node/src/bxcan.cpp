@@ -1,6 +1,7 @@
 #include "bxcan.h"
 
 #include <Arduino.h>
+#include <STM32FreeRTOS.h>
 
 #include "config.h"
 
@@ -31,10 +32,12 @@ void initPins() {
     HAL_GPIO_Init(GPIOB, &pin);
 }
 
+// Once the scheduler runs, wait a tick at a time so the tasks below the can task keep running.
 bool waitInak(bool set) {
     const uint32_t t0 = millis();
     while (((CAN1->MSR & CAN_MSR_INAK) != 0) != set) {
         if (millis() - t0 > MODE_TIMEOUT_MS) return false;
+        if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) vTaskDelay(1);
     }
     return true;
 }

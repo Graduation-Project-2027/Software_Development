@@ -86,6 +86,7 @@ uint8_t MCP2515::readStatus() {
 MCP2515::Result MCP2515::begin(uint32_t crystalHz, uint32_t bitrate, Mode mode) {
     ready_ = false;
     rx1First_ = false;
+    txp_[0] = txp_[1] = txp_[2] = 0;
     pinMode(cs_, OUTPUT);
     digitalWrite(cs_, HIGH);
     if (!computeTiming(crystalHz, bitrate, timing_)) return BAD_BITRATE;
@@ -134,6 +135,16 @@ bool MCP2515::send(const CanFrame &f) {
     // READ STATUS bits 2/4/6: TXREQ of TXB0/1/2
     int buf = !(st & 0x04) ? 0 : !(st & 0x10) ? 1 : !(st & 0x40) ? 2 : -1;
     if (buf < 0) return false;
+    // Frames must leave in the order they were queued (ESTOP before SAFETY_STATUS before the rest, and
+    // two ESTOP frames never swapped). With equal TXP the chip sends the highest-numbered buffer first,
+    // so each new frame gets a lower TXP than every frame still pending. When the lowest level is taken,
+    // wait until the pending frames have gone.
+    uint8_t prio = 3;
+    for (int i = 0; i < 3; i++) {
+        if (!(st & (0x04 << (2 * i)))) continue;
+        if (txp_[i] == 0) return false;
+        if (txp_[i] <= prio) prio = (uint8_t)(txp_[i] - 1);
+    }
 
     uint8_t hdr[5];
     const uint8_t len = f.len > 8 ? 8 : f.len;
@@ -155,6 +166,9 @@ bool MCP2515::send(const CanFrame &f) {
     for (uint8_t b : hdr) spi_.transfer(b);
     if (!f.rtr) for (uint8_t i = 0; i < len; i++) spi_.transfer(f.data[i]);
     deselect();
+
+    writeReg((uint8_t)(REG_TXB0CTRL + 0x10 * buf), prio);   // TXREQ stays 0 until the RTS below
+    txp_[buf] = prio;
 
     select();
     spi_.transfer((uint8_t)(INSTR_RTS | (1 << buf)));

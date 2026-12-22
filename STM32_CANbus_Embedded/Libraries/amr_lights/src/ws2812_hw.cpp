@@ -1,6 +1,15 @@
 #include "ws2812_hw.h"
 
-#if defined(STM32F1xx) || defined(STM32F4xx)
+#if defined(__ZEPHYR__)
+// Zephyr build: the same register code, with the CMSIS headers from <soc.h>. SPI5 / SPI1 and the DMA
+// stream must stay disabled in the devicetree, so no Zephyr driver touches them.
+#include <soc.h>
+static uint32_t pclk2Hz() {
+    static const uint8_t SHIFT[8] = {0, 0, 0, 0, 1, 2, 3, 4};   // APB2 prescaler bits -> divide by 2^n
+    return SystemCoreClock >> SHIFT[(RCC->CFGR & RCC_CFGR_PPRE2) >> RCC_CFGR_PPRE2_Pos];
+}
+#define HAL_RCC_GetPCLK2Freq pclk2Hz   // the HAL's RCC module is not part of every Zephyr build
+#elif defined(STM32F1xx) || defined(STM32F4xx)
 #include <Arduino.h>
 #endif
 

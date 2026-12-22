@@ -16,9 +16,10 @@ void Safety::emit(const char *fmt, ...) {
     event_(buf);
 }
 
-void Safety::setPower(bool on, const char *why) {
+void Safety::setPower(bool on, const char *why, uint32_t now) {
     if (power_ == on) return;
     power_ = on;
+    if (!on) openedAt_ = now;
     changed_ = true;
     emit(on ? "Relay closed: hoverboard powered (%s)" : "Relay opened: hoverboard unpowered (%s)", why);
 }
@@ -28,6 +29,7 @@ void Safety::begin(uint32_t now, bool buttonRaw) {
     rawSince_ = now;
     hostArmed_ = cfg_.armOnBoot;
     lastHost_ = now;
+    openedAt_ = now;
     if (button_) {
         active_ = true;
         cause_ = proto::CAUSE_BUTTON;
@@ -38,7 +40,7 @@ void Safety::begin(uint32_t now, bool buttonRaw) {
         cause_ = proto::CAUSE_NONE;
         emit("Start-up latched (BOOT_LATCHED): waiting for a release from the Pi");
     } else {
-        setPower(true, "start-up");
+        setPower(true, "start-up", now);
     }
     changed_ = true;
 }
@@ -63,13 +65,16 @@ bool Safety::release(uint32_t now) {
     if (!active_) return true;
     active_ = false;
     still_ = false;
+    // An ESTOP=1 still waiting for the CAN controller (or for room in the queue) is stale now: sent after
+    // the release it would latch the hoverboard again while this node reports released.
+    broadcast_ = -1;
     // Re-arm the host watchdog on the next HB_CMD, so a release sent without the bridge running
     // (e.g. cansend) does not trip again immediately.
     hostArmed_ = false;
     lastHost_ = now;
     changed_ = true;
     emit("E-stop released");
-    setPower(true, "release");
+    setPower(true, "release", now);
     return true;
 }
 
@@ -129,19 +134,33 @@ void Safety::update(uint32_t now, bool buttonRaw) {
         still_ = still;
         const uint32_t braking = now - brakeStart_;
         if (still_ && now - stillSince_ >= cfg_.stopHoldMs) {
-            setPower(false, "wheels stopped");
+            setPower(false, "wheels stopped", now);
         } else if (!fresh && braking >= cfg_.motionTimeoutMs) {
-            setPower(false, "no motion feedback from the hoverboard");
+            setPower(false, "no motion feedback from the hoverboard", now);
         } else if (braking >= cfg_.brakeTimeoutMs) {
-            setPower(false, "brake timeout");
+            setPower(false, "brake timeout", now);
         }
 
-        // The hoverboard must be latched while the relay is still closed.
-        if (power_ && hbStatusFresh(now) && !hbEstop_ && now - lastResend_ >= cfg_.resendMs) {
-            lastResend_ = now;
-            broadcast_ = 1;
+    }
+
+    if (!power_ && motionSeen_) {
+        const bool running = motionFresh(now);
+        if (!relayFault_ && running && now - openedAt_ >= RELAY_FAULT_MS) {
+            relayFault_ = true;
+            changed_ = true;
+            emit("RELAY FAULT: the relay is open but the hoverboard still runs. Pull the battery plug");
+        } else if (relayFault_ && now - lastMotion_ >= HB_OFF_MS) {
+            relayFault_ = false;
+            changed_ = true;
+            emit("Relay fault cleared: the hoverboard switched off");
         }
+    }
+
+    // The hoverboard must be latched as long as it has power: relay still closed, or open without effect.
+    if (active_ && (power_ || relayFault_) && hbStatusFresh(now) && !hbEstop_ && now - lastResend_ >= cfg_.resendMs) {
+        lastResend_ = now;
+        broadcast_ = 1;
     }
 }
 
-uint8_t Safety::statusByte0() const { return proto::statusByte0(active_, power_, button_, cause_); }
+uint8_t Safety::statusByte0() const { return proto::statusByte0(active_, power_, button_, cause_, relayFault_); }

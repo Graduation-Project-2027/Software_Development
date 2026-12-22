@@ -1,0 +1,35 @@
+% Bluepill tasks and the queues between them (RTOS_GUIDE, "Bluepill")
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  task/.style={draw=ink,rounded corners=4pt,fill=white,minimum width=2.5cm,minimum height=1.0cm,align=center,font=\small},
+  hw/.style={draw=soft,fill=codebg,minimum width=2.5cm,minimum height=1.0cm,align=center,font=\small\color{soft}},
+  ar/.style={-{Stealth[length=2mm]},draw=soft,thick},
+  snap/.style={ar,dashed},
+  lb/.style={font=\scriptsize\color{ink},fill=white,inner sep=1.5pt,align=center}]
+
+  \node[task] (can) at (0,0) {\textbf{can}\\1 ms, prio 4};
+  \node[task,draw=accent,fill=accent!8,very thick] (imu) at (7,0) {\textbf{imu}\\1 ms, prio 3};
+  \node[task] (ind) at (7,-3.6) {\textbf{indicate}\\20 ms, prio 2};
+  \node[task] (con) at (0,-3.6) {\textbf{console}\\5 ms, prio 1};
+  \node[task] (sup) at (-5.5,2.6) {\textbf{supervisor}\\100 ms, prio 5};
+
+  \node[hw] (bx) at (-5.5,0) {bxCAN\\PB8 / PB9};
+  \node[hw] (mpu) at (11.5,0) {MPU9250\\on I2C1};
+  \node[hw] (uart) at (-5.5,-3.6) {USART1\\PA9 / PA10};
+  \node[hw] (iwdg) at (2.5,2.6) {IWDG\\1 s};
+
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (bx) -- (can);
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (imu) -- (mpu);
+  \draw[ar,{Stealth[length=2mm]}-{Stealth[length=2mm]}] (uart) -- (con);
+  \draw[ar] (sup) -- node[lb,above]{reload only if every task is on time} (iwdg);
+
+  \draw[ar] ([yshift=3mm]can.east) -- node[lb,above]{IMU\_CMD queue (2)} ([yshift=3mm]imu.west);
+  \draw[ar] (imu.west) -- node[lb,fill=white]{IMU frame queue (8)} (can.east);
+  \draw[snap] ([yshift=-3mm]can.east) -- node[lb,below]{WheelGate: wheel speeds (critical section)} ([yshift=-3mm]imu.west);
+
+  \draw[ar] (can.south) -- ++(0,-0.9) -| node[lb,pos=0.25,above]{lights queue (16), lights builds only} ([xshift=-5mm]ind.north);
+  \draw[ar] ([yshift=2mm]con.east) -- node[lb,above]{\texttt{lights} command, reply buffer} ([yshift=2mm]ind.west);
+  \draw[ar] ([xshift=5mm]con.north) -- ++(0,0.9) -| node[lb,pos=0.25,below]{\texttt{imu} command, reply buffer} ([xshift=5mm]imu.south);
+  \draw[snap] ([xshift=-5mm]can.south) -- node[lb,left]{console lines\\(output mutex)} ([xshift=-5mm]con.north);
+\end{tikzpicture}}
+\caption{Bluepill tasks and the hardware each one owns. Solid arrows are queues and command hand-offs, dashed ones are shared data under a critical section or a mutex. The imu task (blue) is this node's reason to exist.}
