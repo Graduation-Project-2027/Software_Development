@@ -36,15 +36,44 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -Isrc test_host/node_host_test.cpp src/node_logic.cpp -o node_test
           ./node_test
+      - name: Zephyr CAN link host test (missing chip, stuck transmit, bit timing)
+        working-directory: STM32_CANbus_Embedded/Blackpill_Zephyr
+        run: |
+          g++ -std=c++17 -Itest_host/fake -Isrc test_host/can_link_host_test.cpp src/can_link.cpp -o can_link_test
+          ./can_link_test
       - name: Build body controller
         working-directory: STM32_CANbus_Embedded/Blackpill_CAN_Software
         run: pio run -e blackpill
       - name: Build IMU node
         working-directory: STM32_CANbus_Embedded/Bluepill_IMU_Node
         run: pio run -e bluepill
+      - name: Build body controller, plain Arduino loop
+        working-directory: STM32_CANbus_Embedded/Blackpill_Arduino
+        run: pio run -e blackpill
+      - name: Build IMU node, plain Arduino loop
+        working-directory: STM32_CANbus_Embedded/Bluepill_Arduino
+        run: pio run -e bluepill
       - name: Build hoverboard firmware (VARIANT_CAN)
         working-directory: Hoverboard_Firmware
         run: pio run -e VARIANT_CAN
+
+  firmware-zephyr:
+    name: Firmware, Zephyr build of the body controller
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install platformio
+      # Zephyr and its modules are large: keep them between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio/packages
+          key: pio-zephyr-ststm32-20.1.0
+      - name: Build body controller (Zephyr 4.5)
+        working-directory: STM32_CANbus_Embedded/Blackpill_Zephyr
+        run: pio run -e blackpill
 
   robot:
     name: Robot software (protocol tests + lint)
@@ -66,6 +95,12 @@ jobs:
         run: |
           pip install numpy xacro pyyaml
           python -m pytest test -q
+      - name: Navigation launch files (start pose, RViz argument)
+        working-directory: RaspberryPi_ROS2/src/amr_navigation
+        run: python -m pytest test -q
+      - name: Pi scripts (CAN LED, lidar-id)
+        working-directory: RaspberryPi_ROS2
+        run: python -m pytest scripts/test -q
       - name: Lint
         run: python -m pyflakes RaspberryPi_ROS2/src/amr_hardware RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control RaspberryPi_ROS2/src/amr_mission_control/*.py RaspberryPi_ROS2/src/amr_mapping RaspberryPi_ROS2/src/amr_navigation RaspberryPi_ROS2/src/amr_bringup RaspberryPi_ROS2/src/amr_description RaspberryPi_ROS2/scripts/can-watchdog RaspberryPi_ROS2/scripts/lidar-id
       - name: Shell scripts
@@ -86,4 +121,5 @@ jobs:
           cache-dependency-path: RaspberryPi_ROS2/src/amr_mission_control/gui/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - run: npm test
       - run: npm run build

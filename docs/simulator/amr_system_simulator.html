@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEVERAGE AMR · CAN system simulator</title>
+<style>
+:root {
+  --bg: #f5f5f7; --card: #ffffff; --ink: #1d1d1f; --ink2: #6e6e73; --ink3: #a1a1a6;
+  --line: rgba(0,0,0,0.08); --accent: #0071e3;
+  --red: #ff3b30; --amber: #ff9f0a; --green: #30d158; --yellow: #ffd60a;
+  --pi: #0071e3; --hb: #8e5cf7; --imu: #00a3a3; --body: #e8590c;
+  --radius: 18px; --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #000; --card: #1c1c1e; --ink: #f5f5f7; --ink2: #98989d; --ink3: #636366; --line: rgba(255,255,255,0.1); --accent: #2997ff; }
+}
+* { box-sizing: border-box; }
+html { font: 100%/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+body { margin: 0; }
+header {
+  position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 16px;
+  padding: 12px 24px; background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--line);
+}
+header h1 { font-size: 1.05rem; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+header .sub { color: var(--ink2); font-size: 0.85rem; }
+header .spacer { flex: 1; }
+main { max-width: 1320px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 20px; }
+.card { background: var(--card); border-radius: var(--radius); padding: 18px 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.04), 0 8px 24px rgba(0,0,0,0.04); }
+.card h2 { font-size: 0.95rem; font-weight: 600; margin: 0 0 2px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.card .role { color: var(--ink2); font-size: 0.8rem; margin: 0 0 14px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+.nodes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; }
+@media (max-width: 1100px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .nodes { grid-template-columns: 1fr; } main { padding: 12px; } }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 0.85rem; }
+.row:first-of-type { border-top: 0; }
+.row .k { color: var(--ink2); }
+.row .v { font-variant-numeric: tabular-nums; font-weight: 500; text-align: right; }
+.group { margin-top: 14px; }
+.group > .label { font-size: 0.75rem; color: var(--ink2); margin-bottom: 6px; }
+label.slider { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 0.82rem; margin: 8px 0; }
+label.slider span.val { font-variant-numeric: tabular-nums; color: var(--ink2); }
+input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); margin: 2px 0; }
+button, .seg button {
+  font: inherit; font-size: 0.82rem; font-weight: 500; border: 0; border-radius: 10px; padding: 7px 12px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); cursor: pointer;
+  transition: transform 100ms ease-out, background-color 150ms ease;
+}
+button:active { transform: scale(0.96); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); color: #fff; }
+button.on { background: var(--accent); color: #fff; }
+.btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.seg { display: flex; background: color-mix(in srgb, var(--ink) 6%, transparent); border-radius: 10px; padding: 2px; gap: 2px; }
+.seg button { flex: 1; background: transparent; padding: 6px 4px; border-radius: 8px; }
+.seg button.on { background: var(--card); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+.switch { display: flex; align-items: center; justify-content: space-between; font-size: 0.85rem; padding: 6px 0; gap: 8px; }
+.switch input { appearance: none; width: 40px; height: 24px; border-radius: 12px; background: color-mix(in srgb, var(--ink) 15%, transparent); position: relative; cursor: pointer; transition: background-color 200ms; flex: none; }
+.switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.25); transition: transform 220ms cubic-bezier(.3,1.3,.5,1); }
+.switch input:checked { background: var(--green); }
+.switch input:checked::after { transform: translateX(16px); }
+
+/* bus */
+#busCard { padding: 14px 8px 8px; }
+#bus { width: 100%; height: auto; display: block; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 4px 14px 6px; font-size: 0.78rem; color: var(--ink2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* e-stop button */
+.estop {
+  width: 84px; height: 84px; border-radius: 50%; border: 6px solid #ffd60a; background: radial-gradient(circle at 40% 35%, #ff6b60, #d70015 70%);
+  color: #fff; font-weight: 700; font-size: 0.72rem; letter-spacing: 0.02em; box-shadow: 0 6px 14px rgba(215,0,21,0.35), inset 0 -4px 0 rgba(0,0,0,0.18);
+  display: grid; place-items: center; margin: 4px auto 8px; padding: 0; transition: transform 120ms ease-out, box-shadow 120ms;
+}
+.estop.pressed { transform: translateY(3px) scale(0.95); box-shadow: 0 2px 6px rgba(215,0,21,0.3), inset 0 3px 6px rgba(0,0,0,0.3); }
+
+/* stack light */
+.stack { display: flex; flex-direction: column; gap: 4px; width: 34px; margin: 0 auto; }
+.lamp { height: 22px; border-radius: 6px; opacity: 0.16; transition: opacity 80ms; }
+.lamp.on { opacity: 1; box-shadow: 0 0 14px currentColor; }
+.lamp.r { background: var(--red); color: var(--red); } .lamp.a { background: var(--amber); color: var(--amber); } .lamp.g { background: var(--green); color: var(--green); }
+.bodyvis { display: grid; grid-template-columns: auto 1fr; gap: 14px; align-items: center; }
+
+/* neopixels */
+.pixels { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; margin: 4px 0; }
+.px { aspect-ratio: 1; border-radius: 50%; background: #333; transition: background-color 60ms; }
+.barname { font-size: 0.7rem; color: var(--ink3); }
+
+/* lift */
+.lift { display: flex; gap: 10px; align-items: flex-end; height: 70px; padding: 0 6px; border-bottom: 2px solid var(--line); }
+.col { flex: 1; background: color-mix(in srgb, var(--ink) 6%, transparent); height: 100%; border-radius: 6px 6px 0 0; position: relative; overflow: hidden; }
+.col i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--body); opacity: 0.8; border-radius: 6px 6px 0 0; }
+
+/* wheels */
+.wheels { display: flex; justify-content: space-around; margin: 6px 0 2px; }
+.wheel { width: 54px; height: 54px; border-radius: 50%; border: 5px solid color-mix(in srgb, var(--ink) 75%, transparent); position: relative; }
+.wheel::after { content: ""; position: absolute; left: 50%; top: 3px; width: 3px; height: 18px; margin-left: -1.5px; background: var(--hb); border-radius: 2px; }
+
+.led { width: 9px; height: 9px; border-radius: 50%; background: color-mix(in srgb, var(--yellow) 18%, transparent); display: inline-block; }
+.led.on { background: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+.pill.ok { background: color-mix(in srgb, var(--green) 18%, transparent); color: color-mix(in srgb, var(--green) 60%, var(--ink)); }
+.pill.bad { background: color-mix(in srgb, var(--red) 16%, transparent); color: var(--red); }
+.pill.warn { background: color-mix(in srgb, var(--amber) 18%, transparent); color: color-mix(in srgb, var(--amber) 60%, var(--ink)); }
+.pill.off { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink2); }
+
+/* trace */
+.lower { display: grid; grid-template-columns: 1.4fr 1fr; gap: 20px; }
+@media (max-width: 1000px) { .lower { grid-template-columns: 1fr; } }
+table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+th { text-align: left; font-weight: 500; color: var(--ink2); padding: 4px 6px; border-bottom: 1px solid var(--line); }
+td { padding: 4px 6px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.hex { font-family: var(--mono); font-size: 0.76rem; color: var(--ink2); }
+td.id { font-family: var(--mono); font-weight: 600; }
+tr.flash td { animation: flash 400ms ease-out; }
+@keyframes flash { from { background: color-mix(in srgb, var(--accent) 12%, transparent); } to { background: transparent; } }
+#log { font-family: var(--mono); font-size: 0.76rem; max-height: 330px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+#log li { padding: 3px 0; border-bottom: 1px solid var(--line); color: var(--ink2); }
+#log li b { color: var(--ink); font-weight: 600; }
+#log li.bad b { color: var(--red); }
+.note { font-size: 0.78rem; color: var(--ink2); margin: 10px 0 0; }
+@media (prefers-reduced-motion: reduce) { .estop, button, .lamp, .switch input::after { transition: none; } tr.flash td { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>AMR CAN system simulator</h1>
+    <div class="sub">Pi 5, hoverboard board, IMU node and body controller on one 1 Mbit/s bus. The rules and frames are the firmware's.</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="seg" id="speed" role="group" aria-label="Animation speed">
+    <button data-s="0.25">¼×</button><button data-s="1" class="on">1×</button>
+  </div>
+  <button id="pause">Pause</button>
+  <button id="reset">Reset</button>
+</header>
+
+<main>
+  <section class="card" id="busCard" aria-label="CAN bus">
+    <svg id="bus" viewBox="0 0 1200 230" role="img" aria-label="CAN bus with four nodes; frames travel along it"></svg>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--pi)"></i>Pi 5 (can0, MCP2515)</span>
+      <span><i class="dot" style="background:var(--hb)"></i>Hoverboard board</span>
+      <span><i class="dot" style="background:var(--imu)"></i>IMU node (Bluepill)</span>
+      <span><i class="dot" style="background:var(--body)"></i>Body controller (Blackpill)</span>
+      <span id="thin" style="margin-left:auto"></span>
+    </div>
+  </section>
+
+  <section class="nodes">
+    <!-- Pi -->
+    <article class="card">
+      <h2><i class="dot" style="background:var(--pi)"></i>Raspberry Pi 5</h2>
+      <p class="role">ROS 2 can_bridge. Drives the wheels, tells the body what to show, runs the lift.</p>
+      <label class="switch">can_bridge running<input type="checkbox" id="piRun" checked></label>
+      <label class="slider">Forward <span class="val" id="vFwd">0 rpm</span><input type="range" id="fwd" min="-120" max="120" value="0"></label>
+      <label class="slider">Turn <span class="val" id="vTurn">0 rpm</span><input type="range" id="turn" min="-60" max="60" value="0"></label>
+      <div class="btns"><button id="stopDrive">Stop wheels</button></div>
+      <div class="group"><div class="label">Stack light (BODY_CMD)</div>
+        <div class="seg" id="ind"><button data-v="0" class="on">Idle</button><button data-v="1">Moving</button><button data-v="2">Paused</button><button data-v="3">Fault</button></div>
+      </div>
+      <div class="group"><div class="label">Buzzer</div>
+        <div class="seg" id="buzz"><button data-v="0" class="on">Off</button><button data-v="1">Slow</button><button data-v="2">Fast</button></div>
+      </div>
+      <div class="group"><div class="label">E-stop over CAN (0x010)</div>
+        <div class="btns"><button id="piLatch">Latch</button><button id="piRelease" class="primary">Release</button></div>
+      </div>
+      <div class="group"><div class="label">Lift (LIFT_CMD 0x021)</div>
+        <label class="slider">Target <span class="val" id="vLift">0.0 mm</span><input type="range" id="liftT" min="0" max="500" value="0"></label>
+        <div class="btns"><button id="liftHome">Home</button><button id="liftGo">Go</button><button id="liftStop">Stop</button></div>
+      </div>
+    </article>
+
+    <!-- Hoverboard -->
+    <article class="card">
+      <h2><i class="dot" style="background:var(--hb)"></i>Hoverboard board</h2>
+      <p class="role">Original mainboard with CAN firmware. Powered through the body's relay.</p>
+      <div class="row"><span class="k">Power (relay)</span><span class="v" id="hbPower"></span></div>
+      <div class="row"><span class="k">State</span><span class="v" id="hbState"></span></div>
+      <div class="wheels"><div class="wheel" id="wl"></div><div class="wheel" id="wr"></div></div>
+      <div class="row"><span class="k">Left / right</span><span class="v" id="hbRpm"></span></div>
+      <div class="row"><span class="k">Current</span><span class="v" id="hbCur"></span></div>
+      <div class="row"><span class="k">Odometry ticks</span><span class="v" id="hbTicks"></span></div>
+      <label class="slider">Battery <span class="val" id="vBat">38.4 V</span><input type="range" id="bat" min="300" max="420" value="384"></label>
+      <label class="slider">Board temperature <span class="val" id="vTemp">32 °C</span><input type="range" id="temp" min="10" max="80" value="32"></label>
+      <label class="switch">Left motor error (hall fault)<input type="checkbox" id="errL"></label>
+      <label class="switch">CAN cable connected<input type="checkbox" id="hbLink" checked></label>
+    </article>
+
+    <!-- IMU -->
+    <article class="card">
+      <h2><i class="dot" style="background:var(--imu)"></i>IMU node</h2>
+      <p class="role">Bluepill with an MPU9250. Mahony filter at 200 Hz, frames at 100 Hz.</p>
+      <div class="row"><span class="k">Sensor</span><span class="v" id="imuState"></span></div>
+      <div class="row"><span class="k">Gyro bias</span><span class="v" id="imuCal"></span></div>
+      <div class="row"><span class="k">Yaw / pitch / roll</span><span class="v" id="imuEuler"></span></div>
+      <div class="row"><span class="k">Yaw rate</span><span class="v" id="imuRate"></span></div>
+      <label class="slider">Pitch (ramp) <span class="val" id="vPitch">0°</span><input type="range" id="pitch" min="-15" max="15" value="0"></label>
+      <label class="slider">Roll <span class="val" id="vRoll">0°</span><input type="range" id="roll" min="-15" max="15" value="0"></label>
+      <label class="switch">MPU9250 wired<input type="checkbox" id="imuOk" checked></label>
+      <div class="btns"><button id="imuCalBtn">Recalibrate gyro</button></div>
+      <p class="note">Yaw follows the wheels: turning makes the heading change, as on the robot.</p>
+    </article>
+
+    <!-- Body -->
+    <article class="card">
+      <h2><i class="dot" style="background:var(--body)"></i>Body controller</h2>
+      <p class="role">Blackpill + MCP2515. E-stop authority: it alone switches the hoverboard's power.</p>
+      <button class="estop" id="estopBtn" aria-pressed="false">E-STOP</button>
+      <div class="row"><span class="k">E-stop</span><span class="v" id="bState"></span></div>
+      <div class="row"><span class="k">Cause</span><span class="v" id="bCause"></span></div>
+      <div class="row"><span class="k">Pi watchdog</span><span class="v" id="bHost"></span></div>
+      <div class="row"><span class="k">CAN activity <span class="led" id="canLed"></span></span><span class="v" id="bTec"></span></div>
+      <div class="group bodyvis">
+        <div class="stack"><div class="lamp r" id="lr"></div><div class="lamp a" id="la"></div><div class="lamp g" id="lg"></div></div>
+        <div>
+          <div class="row"><span class="k">Buzzer</span><span class="v" id="bBuzz"></span></div>
+          <div class="row"><span class="k">Lift</span><span class="v" id="bLift"></span></div>
+          <div class="lift"><div class="col"><i id="liftL"></i></div><div class="col"><i id="liftR"></i></div></div>
+        </div>
+      </div>
+      <div class="group"><div class="label">NeoPixel system bar</div><div class="pixels" id="sysbar"></div>
+        <div class="barname">front bars</div><div class="pixels" id="frontbar"></div></div>
+    </article>
+  </section>
+
+  <section class="lower">
+    <article class="card">
+      <h2>Frames on the bus</h2>
+      <p class="role">Every ID seen, its sender, measured rate and last payload (little-endian, as in the DBC).</p>
+      <table><thead><tr><th>ID</th><th>Name</th><th>From</th><th>Rate</th><th>Count</th><th>Last data</th></tr></thead><tbody id="trace"></tbody></table>
+    </article>
+    <article class="card">
+      <h2>Events</h2>
+      <p class="role">What the nodes would print on their consoles.</p>
+      <ul id="log"></ul>
+    </article>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- constants from the firmware
+const ID = { ESTOP: 0x010, SAFETY: 0x011, BODY_CMD: 0x020, LIFT_CMD: 0x021, LIFT_STATUS: 0x022,
+  HB_ODOM: 0x181, HB_CMD: 0x201, HB_MOTION: 0x281, HB_STATUS: 0x381,
+  IMU_QUAT: 0x2A0, IMU_GYRO: 0x2A1, IMU_ACCEL: 0x2A2, IMU_MAG: 0x2A3 };
+const NAMES = { 0x010: "ESTOP", 0x011: "SAFETY_STATUS", 0x020: "BODY_CMD", 0x021: "LIFT_CMD", 0x022: "LIFT_STATUS",
+  0x181: "HB_ODOM", 0x201: "HB_CMD", 0x281: "HB_MOTION", 0x381: "HB_STATUS",
+  0x2A0: "IMU_QUAT", 0x2A1: "IMU_GYRO", 0x2A2: "IMU_ACCEL", 0x2A3: "IMU_MAG" };
+const CFG = { HOST_TIMEOUT: 500, BRAKE_STOP_RPM: 5, BRAKE_HOLD: 150, BRAKE_TIMEOUT: 1500, STATUS_PERIOD: 100,
+  ESTOP_RESEND: 100, HB_BOOT: 600, HB_CMD_TIMEOUT: 250, LIFT_TRAVEL_MM: 50 };
+const CAUSE = ["none", "Pi request", "button", "Pi timeout"];
+const NODE = { pi: { name: "Pi", x: 90, color: "--pi" }, hb: { name: "Hoverboard", x: 450, color: "--hb" },
+  imu: { name: "IMU node", x: 760, color: "--imu" }, body: { name: "Body", x: 1110, color: "--body" } };
+// Who acts on each frame (the rest of the bus sees it too, CAN is a broadcast bus).
+const RX = { 0x010: ["hb", "body"], 0x011: ["pi"], 0x020: ["body", "imu"], 0x021: ["body"], 0x022: ["pi"],
+  0x181: ["pi"], 0x201: ["hb", "body"], 0x281: ["pi", "body"], 0x381: ["pi", "body"],
+  0x2A0: ["pi"], 0x2A1: ["pi"], 0x2A2: ["pi"], 0x2A3: ["pi"] };
+
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// ---------------------------------------------------------------- state
+let S;
+function initState() {
+  S = {
+    t: 0, paused: false, speed: 1,
+    pi: { run: true, fwd: 0, turn: 0, ind: 0, buzz: 0, liftTarget: 0, sent: {} },
+    hb: { powered: false, bootAt: 0, link: true, rpmL: 0, rpmR: 0, cmdL: 0, cmdR: 0, lastCmd: -1e9, latched: false,
+          ticksL: 0, ticksR: 0, bat: 38.4, temp: 32, errL: false, hbeat: 0, angL: 0, angR: 0 },
+    imu: { ok: true, present: true, cal: 0, yaw: 0, pitch: 0, roll: 0, rate: 0, counter: 0, foundAt: 0 },
+    body: { active: false, cause: 0, relay: false, button: false, hostArmed: false, lastHost: -1e9,
+            lastMotion: -1e9, rpmL: 0, rpmR: 0, hbEstop: false, stillSince: -1, tripAt: 0,
+            pendingEstop: -1, lastEstopSent: -1e9, statusHb: 0, lastStatus: -1e9, statusDue: true,
+            lastBodyCmd: -1e9, ind: 0, buzz: 0, rxCount: 0, lastRx: -1e9,
+            lift: { state: "not homed", homed: false, pos: 0, target: 0, hb: 0, lastSent: -1e9 } },
+    trace: new Map(), packets: [], log: []
+  };
+  // The body starts with the relay open and closes it on its first safety cycle.
+}
+initState();
+
+// ---------------------------------------------------------------- helpers
+const le16 = (v) => { v = Math.round(v) & 0xffff; return [v & 0xff, v >> 8]; };
+const le32 = (v) => { v = Math.round(v) | 0; return [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff]; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function log(who, msg, bad) {
+  const ms = Math.round(S.t);
+  S.log.unshift({ text: `[${(ms / 1000).toFixed(3).padStart(8, " ")}] `, who, msg, bad });
+  if (S.log.length > 80) S.log.pop();
+  logDirty = true;
+}
+let logDirty = true;
+
+// Frames: recorded in the trace at their real rate. Only some are animated (see visibleEvery).
+const visibleEvery = { 0x201: 25, 0x281: 25, 0x181: 50, 0x2A0: 50, 0x2A1: 100, 0x2A2: 100, 0x2A3: 20, 0x011: 2, 0x022: 4, 0x381: 2 };
+function send(from, id, data) {
+  if (from === "hb" && (!S.hb.powered || !S.hb.link)) return;   // board off or unplugged: nothing goes out
+  let e = S.trace.get(id);
+  if (!e) { e = { id, from, count: 0, times: [], data: [] }; S.trace.set(id, e); }
+  e.count++; e.data = data; e.times.push(S.t); while (e.times.length && S.t - e.times[0] > 1000) e.times.shift();
+  e.dirty = true;
+  deliver(from, id, data);
+  const every = visibleEvery[id] || 1;
+  if (e.count % every === 0 && S.packets.length < 14) S.packets.push({ id, from, born: S.t, hits: new Set() });
+}
+
+// ---------------------------------------------------------------- receivers
+function deliver(from, id, d) {
+  const b = S.body, hb = S.hb;
+  if (from !== "body") { b.rxCount++; b.lastRx = S.t; }
+  const hbOnBus = hb.powered && hb.link;
+  switch (id) {
+    case ID.ESTOP:
+      if (from === "pi") bodyEstopFrame(d[0] & 1);
+      if (hbOnBus) { hb.latched = !!(d[0] & 1); if (hb.latched) log("Hoverboard", "ESTOP=1 received: braking to 0 rpm", true); }
+      break;
+    case ID.HB_CMD:
+      if (hbOnBus) { hb.cmdL = (d[0] | d[1] << 8) << 16 >> 16; hb.cmdR = (d[2] | d[3] << 8) << 16 >> 16; hb.lastCmd = S.t; }
+      if (!b.hostArmed) log("Body", "First HB_CMD: Pi watchdog armed (500 ms)");
+      b.hostArmed = true; b.lastHost = S.t;
+      break;
+    case ID.HB_MOTION:
+      b.rpmL = (d[0] | d[1] << 8) << 16 >> 16; b.rpmR = (d[2] | d[3] << 8) << 16 >> 16; b.lastMotion = S.t; break;
+    case ID.HB_STATUS: b.hbEstop = !!(d[5] & 0x08); break;
+    case ID.BODY_CMD: b.ind = d[0]; b.buzz = d[1]; b.lastBodyCmd = S.t; break;
+    case ID.LIFT_CMD: liftCommand(d[0], d[1] | d[2] << 8); break;
+  }
+}
+
+// ---------------------------------------------------------------- body controller: Safety (safety.cpp)
+function trip(cause) {
+  const b = S.body;
+  if (b.active) return;
+  b.active = true; b.cause = cause; b.tripAt = S.t; b.stillSince = -1; b.pendingEstop = 1; b.statusDue = true;
+  log("Body", `E-stop tripped (${CAUSE[cause]}). ESTOP=1 sent; relay opens when the wheels stop`, true);
+}
+function bodyEstopFrame(latch) {
+  if (latch) trip(1);
+  else release("Pi");
+}
+function release(who) {
+  const b = S.body;
+  if (!b.active) return;
+  if (b.button) { log("Body", "Release refused: the e-stop button is still pressed", true); return; }
+  b.active = false; b.cause = 0; b.pendingEstop = 0; b.hostArmed = false; b.statusDue = true;
+  log("Body", `Released by ${who}. Relay closes; Pi watchdog re-arms on the next HB_CMD`);
+}
+function safetyCycle() {   // every 2 ms
+  const b = S.body, now = S.t;
+  if (b.button) trip(2);
+  if (b.hostArmed && !b.active && now - b.lastHost > CFG.HOST_TIMEOUT) trip(3);
+  let relay;
+  if (!b.active) relay = true;
+  else {
+    const fresh = now - b.lastMotion < 200;
+    const still = fresh && Math.abs(b.rpmL) <= CFG.BRAKE_STOP_RPM && Math.abs(b.rpmR) <= CFG.BRAKE_STOP_RPM;
+    if (still) { if (b.stillSince < 0) b.stillSince = now; } else b.stillSince = -1;
+    const braked = (b.stillSince >= 0 && now - b.stillSince >= CFG.BRAKE_HOLD) || !fresh || now - b.tripAt >= CFG.BRAKE_TIMEOUT;
+    relay = b.relay && !braked;
+  }
+  if (relay !== b.relay) {
+    b.relay = relay; b.statusDue = true;
+    if (!relay) log("Body", `Relay open: hoverboard power off (${now - b.tripAt < CFG.BRAKE_TIMEOUT ? "wheels stopped" : "brake timeout"})`, true);
+    else log("Body", "Relay closed: hoverboard powered");
+    setHbPower(relay);
+  }
+  // The ESTOP broadcast, re-sent while the hoverboard still reports it is not latched.
+  if (b.pendingEstop >= 0) { send("body", ID.ESTOP, [b.pendingEstop]); b.lastEstopSent = now; b.pendingEstop = -1; }
+  else if (b.active && b.relay && !b.hbEstop && now - b.lastEstopSent >= CFG.ESTOP_RESEND) { send("body", ID.ESTOP, [1]); b.lastEstopSent = now; }
+  if (b.statusDue || now - b.lastStatus >= CFG.STATUS_PERIOD) {
+    const byte0 = (b.active ? 1 : 0) | (b.relay ? 2 : 0) | (b.button ? 4 : 0) | (b.cause << 4);
+    send("body", ID.SAFETY, [byte0, b.statusHb++ & 0xff]); b.lastStatus = now; b.statusDue = false;
+  }
+}
+function setHbPower(on) {
+  const hb = S.hb;
+  if (on) { hb.bootAt = S.t + CFG.HB_BOOT; }
+  else { hb.powered = false; hb.bootAt = 0; hb.rpmL = hb.rpmR = 0; hb.latched = false; }   // power cut: a boot in progress stops too
+}
+
+// ---------------------------------------------------------------- body: lift (lift.cpp, simplified)
+function liftCommand(cmd, tenthMm) {
+  const L = S.body.lift;
+  if (cmd === 2) { L.state = "homing"; L.target = 0; log("Body", "Lift homing"); }
+  else if (cmd === 0) { if (L.state !== "not homed") L.state = "holding"; L.target = L.pos; }
+  else if (cmd === 1) { L.target = clamp(tenthMm / 10, 0, CFG.LIFT_TRAVEL_MM); if (!L.homed) L.state = "homing"; else L.state = "moving"; }
+}
+function liftStep(dt) {
+  const L = S.body.lift, b = S.body;
+  if (b.active) { if (L.state === "moving" || L.state === "homing") log("Body", "Lift stopped by the e-stop", true); if (L.state !== "not homed") L.state = L.homed ? "holding" : "not homed"; return; }
+  const v = 8 * dt / 1000;   // mm per step
+  if (L.state === "homing") { L.pos = Math.max(0, L.pos - v); if (L.pos === 0) { L.homed = true; L.state = L.target > 0 ? "moving" : "holding"; log("Body", "Lift homed at 0.0 mm"); } }
+  else if (L.state === "moving") {
+    const e = L.target - L.pos; L.pos += clamp(e, -v, v);
+    if (Math.abs(e) < 0.05) { L.state = "holding"; log("Body", `Lift holding at ${L.pos.toFixed(1)} mm`); }
+  }
+  if (S.t - L.lastSent >= 100) {
+    const st = { "not homed": 0, homing: 1, holding: 2, moving: 3 }[L.state] ?? 4;
+    const flags = (L.homed ? 1 : 0) | (L.state === "holding" && L.homed ? 2 : 0) | (L.pos === 0 && L.homed ? 12 : 0);
+    send("body", ID.LIFT_STATUS, [st, flags, ...le16(L.pos * 10), 0, 0, 0, L.hb++ & 0xff]); L.lastSent = S.t;
+  }
+}
+
+// ---------------------------------------------------------------- hoverboard board
+function hbStep(dt) {
+  const hb = S.hb, now = S.t;
+  if (!hb.powered && hb.bootAt && now >= hb.bootAt) { hb.powered = true; hb.bootAt = 0; hb.latched = false; log("Hoverboard", "Booted, motors enabled"); }
+  if (!hb.powered) return;
+  const timedOut = now - hb.lastCmd > CFG.HB_CMD_TIMEOUT;
+  const tl = hb.latched || timedOut ? 0 : hb.cmdL, tr = hb.latched || timedOut ? 0 : (hb.cmdR);
+  const ramp = (hb.latched ? 600 : 300) * dt / 1000;   // rpm per step; braking is harder
+  hb.rpmL += clamp((hb.errL ? 0 : tl) - hb.rpmL, -ramp, ramp);
+  hb.rpmR += clamp(tr - hb.rpmR, -ramp, ramp);
+  hb.ticksL += hb.rpmL / 60 * 90 * dt / 1000; hb.ticksR += hb.rpmR / 60 * 90 * dt / 1000;   // 90 hall ticks per turn
+  hb.angL += hb.rpmL * 6 * dt / 1000; hb.angR += hb.rpmR * 6 * dt / 1000;
+  if (Math.round(now) % 20 === 0) {   // 50 Hz
+    const cur = (r) => Math.abs(r) / 120 * 4 + 0.15;
+    send("hb", ID.HB_MOTION, [...le16(hb.rpmL), ...le16(hb.rpmR), ...le16(cur(hb.rpmL) * 100), ...le16(cur(hb.rpmR) * 100)]);
+    send("hb", ID.HB_ODOM, [...le32(hb.ticksL), ...le32(hb.ticksR)]);
+  }
+  if (Math.round(now) % 100 === 0) {   // 10 Hz
+    const pct = clamp(Math.round((hb.bat - 30) / 12 * 100), 0, 100);
+    const flags = 1 | (timedOut ? 2 : 0) | (hb.latched ? 8 : 0) | (hb.bat < 33 ? 32 : 0) | (hb.temp > 60 ? 64 : 0);
+    send("hb", ID.HB_STATUS, [...le16(hb.bat * 100), pct, hb.temp & 0xff, (hb.errL ? 1 : 0), flags, 0, hb.hbeat++ & 0xff]);
+  }
+}
+
+// ---------------------------------------------------------------- IMU node
+function imuStep(dt) {
+  const m = S.imu, hb = S.hb, now = S.t;
+  if (!m.ok) { if (m.present) { m.present = false; log("IMU node", "IMU lost (5 failed reads). Looking for it every 2 s", true); } return; }
+  if (!m.present) { if (Math.round(now) % 2000 === 0) { m.present = true; m.cal = 0; m.foundAt = now; log("IMU node", "IMU found (WHO_AM_I 0x71). Keep still ~1 s for the gyro bias"); } else return; }
+  if (m.cal < 1) { m.cal = Math.min(1, m.cal + dt / 1000); if (m.cal === 1) log("IMU node", "Gyro bias measured"); }
+  // differential drive: yaw rate from the wheel speeds (wheel 0.165 m, track 0.40 m)
+  const vL = hb.rpmL / 60 * Math.PI * 0.165, vR = hb.rpmR / 60 * Math.PI * 0.165;
+  m.rate = (vR - vL) / 0.40; m.yaw = ((m.yaw + m.rate * dt / 1000 * 180 / Math.PI) + 540) % 360 - 180;
+  if (Math.round(now) % 10 === 0) {   // 100 Hz
+    const r = (d) => d * Math.PI / 180, cy = Math.cos(r(m.yaw) / 2), sy = Math.sin(r(m.yaw) / 2),
+      cp = Math.cos(r(m.pitch) / 2), sp = Math.sin(r(m.pitch) / 2), cr = Math.cos(r(m.roll) / 2), sr = Math.sin(r(m.roll) / 2);
+    const q = [cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy];
+    const qs = 1 / 6.103515625e-05;
+    send("imu", ID.IMU_QUAT, q.flatMap((v) => le16(v * qs)));
+    send("imu", ID.IMU_GYRO, [...le16(0), ...le16(0), ...le16(m.rate * 1000), ...le16(m.counter)]);
+    const g = 9.81, ax = -g * Math.sin(r(m.pitch)), ay = g * Math.sin(r(m.roll)), az = g * Math.cos(r(m.pitch)) * Math.cos(r(m.roll));
+    const flags = 1 | (m.cal >= 1 ? 2 : 0) | 4;
+    send("imu", ID.IMU_ACCEL, [...le16(ax * 1000), ...le16(ay * 1000), ...le16(az * 1000), flags, m.counter & 0xff]);
+    m.counter = (m.counter + 1) & 0xffff;
+  }
+  if (Math.round(now) % 50 === 0) send("imu", ID.IMU_MAG, [...le16(220 * Math.cos(r2(m.yaw))), ...le16(-220 * Math.sin(r2(m.yaw))), ...le16(-400), m.counter & 0xff]);
+}
+const r2 = (d) => d * Math.PI / 180;
+
+// ---------------------------------------------------------------- Pi
+function piStep() {
+  const p = S.pi, now = S.t;
+  if (!p.run) return;
+  if (Math.round(now) % 20 === 0) {   // 50 Hz
+    const l = clamp(p.fwd - p.turn, -150, 150), r = clamp(p.fwd + p.turn, -150, 150);
+    send("pi", ID.HB_CMD, [...le16(l), ...le16(r)]);
+  }
+  if (Math.round(now) % 200 === 0) send("pi", ID.BODY_CMD, [p.ind, p.buzz, 0, 0, 0x8F]);   // 5 Hz, health all ok
+}
+
+// ---------------------------------------------------------------- body: indicator, LEDs, NeoPixels (outputs)
+function indicator(now) {
+  const b = S.body;
+  if (b.active) {   // e-stop: red blinks; three beeps at the trip
+    const since = now - b.tripAt;
+    return { r: Math.floor(now / 250) % 2 === 0, a: false, g: false, buzz: since < 900 && Math.floor(since / 150) % 2 === 0 };
+  }
+  if (now - b.lastBodyCmd > 1000) return { r: false, a: false, g: Math.floor(now / 500) % 2 === 0, buzz: false };   // waiting for the Pi
+  const blink = Math.floor(now / 500) % 2 === 0;
+  const o = [{ g: true }, { g: true, a: blink }, { a: true }, { r: true }][b.ind] || {};
+  const buzz = b.buzz === 1 ? now % 1000 < 80 : b.buzz === 2 ? Math.floor(now / 100) % 2 === 0 : false;
+  return { r: !!o.r, a: !!o.a, g: !!o.g, buzz };
+}
+
+// ---------------------------------------------------------------- simulation loop (1 ms steps)
+function stepMs() {
+  S.t += 1;
+  const t = Math.round(S.t);
+  const hb = S.hb;
+  if (t % 2 === 0) safetyCycle();
+  piStep(); hbStep(1); imuStep(1); liftStep(1);
+}
+
+// ---------------------------------------------------------------- bus drawing
+const svg = $("bus");
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs, parent = svg) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; };
+const BUS_Y = 150, BUS_X0 = 40, BUS_X1 = 1160;
+const nodeEls = {};
+function drawBus() {
+  svg.innerHTML = "";
+  el("line", { x1: BUS_X0, y1: BUS_Y - 4, x2: BUS_X1, y2: BUS_Y - 4, stroke: css("--ink"), "stroke-opacity": 0.55, "stroke-width": 2 });
+  el("line", { x1: BUS_X0, y1: BUS_Y + 4, x2: BUS_X1, y2: BUS_Y + 4, stroke: css("--ink"), "stroke-opacity": 0.3, "stroke-width": 2 });
+  const tlabel = (x, text, anchor) => { const t = el("text", { x, y: BUS_Y + 30, "text-anchor": anchor, "font-size": 12, fill: css("--ink2") }); t.textContent = text; };
+  tlabel(BUS_X0, "120 Ω, Pi box", "start"); tlabel(BUS_X1, "120 Ω, STM32 box", "end");
+  const mid = el("text", { x: 605, y: BUS_Y + 30, "text-anchor": "middle", "font-size": 12, fill: css("--ink3") }); mid.textContent = "CAN_H / CAN_L · 1 Mbit/s · RJ45 pins 1 and 2";
+  for (const key in NODE) {
+    const n = NODE[key], color = css(n.color);
+    el("line", { x1: n.x, y1: 88, x2: n.x, y2: BUS_Y - 4, stroke: color, "stroke-width": 2 });
+    const g = el("g", {});
+    const box = el("rect", { x: n.x - 74, y: 26, width: 148, height: 62, rx: 14, fill: css("--card"), stroke: color, "stroke-width": 2 }, g);
+    const t = el("text", { x: n.x, y: 52, "text-anchor": "middle", "font-size": 15, "font-weight": 600, fill: css("--ink") }, g); t.textContent = n.name;
+    const s = el("text", { x: n.x, y: 72, "text-anchor": "middle", "font-size": 11.5, fill: css("--ink2") }, g); s.textContent = "";
+    nodeEls[key] = { box, sub: s, glow: 0 };
+  }
+}
+drawBus();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawBus);
+
+const packetLayer = () => svg.querySelector("#packets") || el("g", { id: "packets" });
+const TRAVEL_MS = 900;   // a frame takes ~0.1 ms on the real bus; slowed down here to be visible
+function drawPackets() {
+  const layer = packetLayer(); layer.innerHTML = "";
+  const now = S.t;
+  S.packets = S.packets.filter((p) => now - p.born < TRAVEL_MS / S.speed);
+  for (const p of S.packets) {
+    const k = (now - p.born) / (TRAVEL_MS / S.speed), x0 = NODE[p.from].x;
+    const reach = k * (BUS_X1 - BUS_X0);
+    const color = css(NODE[p.from].color);
+    for (const dir of [-1, 1]) {
+      const x = x0 + dir * reach;
+      if (x < BUS_X0 || x > BUS_X1) continue;
+      if (!reduceMotion) {
+        const w = 76, g = el("g", { opacity: (1 - k * 0.6).toFixed(2) }, layer);
+        el("rect", { x: x - w / 2, y: BUS_Y - 13, width: w, height: 26, rx: 13, fill: color }, g);
+        const t = el("text", { x, y: BUS_Y + 4, "text-anchor": "middle", "font-size": 11, "font-weight": 600, fill: "#fff", "font-family": "ui-monospace, Consolas, monospace" }, g);
+        t.textContent = "0x" + p.id.toString(16).toUpperCase().padStart(3, "0");
+      }
+      for (const key of RX[p.id] || []) {
+        if (p.hits.has(key)) continue;
+        if ((dir > 0 && NODE[key].x >= x0 && NODE[key].x <= x) || (dir < 0 && NODE[key].x <= x0 && NODE[key].x >= x)) { p.hits.add(key); nodeEls[key].glow = 1; }
+      }
+    }
+  }
+  for (const key in nodeEls) {
+    const n = nodeEls[key]; n.glow = Math.max(0, n.glow - 0.06);
+    n.box.setAttribute("stroke-width", (2 + n.glow * 3).toFixed(1));
+  }
+}
+
+// ---------------------------------------------------------------- UI updates
+const fmt = (v, d = 0) => (v >= 0 ? "" : "−") + Math.abs(v).toFixed(d);
+function pill(text, kind) { return `<span class="pill ${kind}">${text}</span>`; }
+function buildPixels(id) { const p = $(id); for (let i = 0; i < 8; i++) { const d = document.createElement("div"); d.className = "px"; p.appendChild(d); } return [...p.children]; }
+const sysPx = buildPixels("sysbar"), frontPx = buildPixels("frontbar");
+
+function render() {
+  const b = S.body, hb = S.hb, m = S.imu, now = S.t;
+  // node subtitles in the diagram
+  nodeEls.pi.sub.textContent = S.pi.run ? "can_bridge running" : "bridge stopped";
+  nodeEls.hb.sub.textContent = hb.powered ? (hb.latched ? "latched, braking" : `${fmt(hb.rpmL)} / ${fmt(hb.rpmR)} rpm`) : hb.bootAt ? "booting" : "no power";
+  nodeEls.imu.sub.textContent = m.present ? `yaw ${fmt(m.yaw, 1)}°` : "sensor missing";
+  nodeEls.body.sub.textContent = b.active ? `E-STOP · ${CAUSE[b.cause]}` : "running";
+
+  $("hbPower").innerHTML = b.relay ? pill("on", "ok") : pill("off", "bad");
+  $("hbState").innerHTML = !hb.powered ? (hb.bootAt ? pill("booting", "warn") : pill("off", "off")) : !hb.link ? pill("unplugged", "bad") : hb.latched ? pill("e-stop latched", "bad") : now - hb.lastCmd > CFG.HB_CMD_TIMEOUT ? pill("no commands", "warn") : pill("driving", "ok");
+  $("hbRpm").textContent = `${fmt(hb.rpmL)} / ${fmt(hb.rpmR)} rpm`;
+  $("hbCur").textContent = hb.powered ? `${(Math.abs(hb.rpmL) / 120 * 4 + 0.15).toFixed(2)} / ${(Math.abs(hb.rpmR) / 120 * 4 + 0.15).toFixed(2)} A` : "–";
+  $("hbTicks").textContent = `${Math.round(hb.ticksL)} / ${Math.round(hb.ticksR)}`;
+  $("wl").style.transform = `rotate(${hb.angL % 360}deg)`; $("wr").style.transform = `rotate(${hb.angR % 360}deg)`;
+
+  $("imuState").innerHTML = m.present ? pill("MPU9250 found", "ok") : pill("not answering", "bad");
+  $("imuCal").innerHTML = !m.present ? "–" : m.cal >= 1 ? pill("calibrated", "ok") : pill(`measuring ${Math.round(m.cal * 100)} %`, "warn");
+  $("imuEuler").textContent = m.present ? `${fmt(m.yaw, 1)}° / ${fmt(m.pitch)}° / ${fmt(m.roll)}°` : "–";
+  $("imuRate").textContent = m.present ? `${fmt(m.rate * 180 / Math.PI, 1)} °/s` : "–";
+
+  $("bState").innerHTML = b.active ? pill(b.relay ? "braking" : "latched", "bad") : pill("released", "ok");
+  $("bCause").textContent = CAUSE[b.cause];
+  $("bHost").innerHTML = !b.hostArmed ? pill("not armed", "off") : now - b.lastHost > CFG.HOST_TIMEOUT ? pill("timed out", "bad") : pill(`${Math.round(now - b.lastHost)} ms ago`, "ok");
+  const heard = now - b.lastRx < 500;
+  $("canLed").classList.toggle("on", heard && Math.floor(now / 100) % 2 === 0);
+  $("bTec").textContent = "error-active, TEC 0";
+  const o = indicator(now);
+  $("lr").classList.toggle("on", o.r); $("la").classList.toggle("on", o.a); $("lg").classList.toggle("on", o.g);
+  $("bBuzz").textContent = o.buzz ? "beep" : "quiet";
+  const L = b.lift;
+  $("bLift").textContent = `${L.state}, ${L.pos.toFixed(1)} mm`;
+  $("liftL").style.height = $("liftR").style.height = `${(L.pos / CFG.LIFT_TRAVEL_MM) * 100}%`;
+  $("estopBtn").classList.toggle("pressed", b.button); $("estopBtn").setAttribute("aria-pressed", b.button);
+
+  // NeoPixels: system bar shows the health of each part, front bars the drive state
+  const off = "#2c2c2e";
+  const sys = [b.relay ? css("--green") : css("--red"), S.pi.run ? css("--green") : css("--red"), m.present ? (m.cal >= 1 ? css("--green") : css("--amber")) : css("--red"),
+    hb.powered && hb.link ? css("--green") : css("--red"), b.hostArmed ? css("--green") : css("--amber"), off, off, heard ? css("--accent") : off];
+  sysPx.forEach((p, i) => p.style.background = sys[i]);
+  const moving = Math.abs(hb.rpmL) + Math.abs(hb.rpmR) > 4;
+  frontPx.forEach((p, i) => {
+    let c = moving ? "#f2f2f7" : "#8e8e93";
+    if (b.active) c = Math.floor(now / 250) % 2 === 0 ? css("--red") : off;
+    else if (hb.rpmR - hb.rpmL > 15 && i < 3) c = Math.floor(now / 330) % 2 === 0 ? css("--amber") : off;
+    else if (hb.rpmL - hb.rpmR > 15 && i > 4) c = Math.floor(now / 330) % 2 === 0 ? css("--amber") : off;
+    p.style.background = c;
+  });
+
+  // trace table
+  const rows = [...S.trace.values()].sort((a, b) => a.id - b.id);
+  const tbody = $("trace");
+  if (tbody.children.length !== rows.length) tbody.innerHTML = rows.map((r) => `<tr data-id="${r.id}"></tr>`).join("");
+  rows.forEach((r, i) => {
+    const tr = tbody.children[i];
+    const rate = r.times.filter((t) => now - t <= 1000).length;
+    tr.innerHTML = `<td class="id">0x${r.id.toString(16).toUpperCase().padStart(3, "0")}</td><td>${NAMES[r.id]}</td><td><i class="dot" style="background:var(${NODE[r.from].color})"></i> ${NODE[r.from].name}</td><td>${rate} Hz</td><td>${r.count}</td><td class="hex">${r.data.map((v) => v.toString(16).toUpperCase().padStart(2, "0")).join(" ")}</td>`;
+  });
+  $("thin").textContent = "High-rate frames are animated 1 in 2 to 1 in 100 so the IDs stay readable; the table counts every frame.";
+
+  if (logDirty) {
+    $("log").innerHTML = S.log.map((e) => `<li class="${e.bad ? "bad" : ""}">${e.text}<b>${e.who}</b> ${e.msg}</li>`).join("");
+    logDirty = false;
+  }
+}
+
+// ---------------------------------------------------------------- main clock
+let last = performance.now(), acc = 0, uiAcc = 0;
+function frame(nowWall) {
+  const dt = Math.min(100, nowWall - last); last = nowWall;
+  if (!S.paused) {
+    acc += dt * S.speed;
+    while (acc >= 1) { stepMs(); acc -= 1; }
+  }
+  drawPackets();
+  uiAcc += dt; if (uiAcc > 33) { render(); uiAcc = 0; }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- controls
+function bindSlider(id, out, fn, fmtv) { const i = $(id); const f = () => { fn(+i.value); $(out).textContent = fmtv(+i.value); }; i.addEventListener("input", f); f(); }
+function bindSeg(id, fn) { $(id).addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; [...$(id).children].forEach((c) => c.classList.toggle("on", c === b)); fn(b.dataset.v ?? b.dataset.s); }); }
+function bindAll() {
+  bindSlider("fwd", "vFwd", (v) => S.pi.fwd = v, (v) => `${v} rpm`);
+  bindSlider("turn", "vTurn", (v) => S.pi.turn = v, (v) => `${v} rpm`);
+  bindSlider("liftT", "vLift", (v) => S.pi.liftTarget = v, (v) => `${(v / 10).toFixed(1)} mm`);
+  bindSlider("bat", "vBat", (v) => S.hb.bat = v / 10, (v) => `${(v / 10).toFixed(1)} V`);
+  bindSlider("temp", "vTemp", (v) => S.hb.temp = v, (v) => `${v} °C`);
+  bindSlider("pitch", "vPitch", (v) => S.imu.pitch = v, (v) => `${v}°`);
+  bindSlider("roll", "vRoll", (v) => S.imu.roll = v, (v) => `${v}°`);
+}
+bindAll();
+$("stopDrive").onclick = () => { $("fwd").value = 0; $("turn").value = 0; $("fwd").dispatchEvent(new Event("input")); $("turn").dispatchEvent(new Event("input")); };
+$("piRun").onchange = (e) => { S.pi.run = e.target.checked; log("Pi", S.pi.run ? "can_bridge started" : "can_bridge stopped: no more HB_CMD", !S.pi.run); };
+bindSeg("ind", (v) => S.pi.ind = +v);
+bindSeg("buzz", (v) => S.pi.buzz = +v);
+bindSeg("speed", (v) => S.speed = +v);
+$("piLatch").onclick = () => { log("Pi", "Sent ESTOP=1"); send("pi", ID.ESTOP, [1]); };
+$("piRelease").onclick = () => { log("Pi", "Sent ESTOP=0"); send("pi", ID.ESTOP, [0]); };
+$("liftHome").onclick = () => send("pi", ID.LIFT_CMD, [2, 0, 0]);
+$("liftGo").onclick = () => send("pi", ID.LIFT_CMD, [1, ...le16(S.pi.liftTarget)]);
+$("liftStop").onclick = () => send("pi", ID.LIFT_CMD, [0, 0, 0]);
+$("errL").onchange = (e) => { S.hb.errL = e.target.checked; log("Hoverboard", e.target.checked ? "Left motor error: left wheel stops" : "Left motor error cleared", e.target.checked); };
+$("hbLink").onchange = (e) => { S.hb.link = e.target.checked; log("Hoverboard", e.target.checked ? "CAN cable plugged in" : "CAN cable unplugged: its frames stop, and it stops hearing HB_CMD", !e.target.checked); };
+$("imuOk").onchange = (e) => { S.imu.ok = e.target.checked; };
+$("imuCalBtn").onclick = () => { if (S.imu.present) { S.imu.cal = 0; log("IMU node", "Measuring the gyro bias: keep still ~1 s"); } };
+// The e-stop button is a latching mushroom: press to latch it down, press again to twist it free.
+$("estopBtn").addEventListener("pointerdown", () => {
+  S.body.button = !S.body.button;
+  log("Body", S.body.button ? "E-stop button pressed" : "E-stop button twisted free (still latched until released)", S.body.button);
+});
+$("pause").onclick = () => { S.paused = !S.paused; $("pause").textContent = S.paused ? "Run" : "Pause"; $("pause").classList.toggle("on", S.paused); };
+$("reset").onclick = () => {
+  initState(); S.speed = +document.querySelector("#speed .on").dataset.s;
+  ["fwd", "turn", "liftT", "pitch", "roll"].forEach((id) => $(id).value = 0);
+  $("bat").value = 384; $("temp").value = 32; $("piRun").checked = true; $("errL").checked = false; $("hbLink").checked = true; $("imuOk").checked = true;
+  bindAll(); $("trace").innerHTML = ""; logDirty = true; boot();
+};
+function boot() { log("Body", "Body controller started; relay open until the first safety cycle"); }
+boot();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

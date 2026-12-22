@@ -134,7 +134,7 @@ def outline(P, rect, z):
 def prism(P, rect, z0, z1):
     """Top face, the two visible side bands, the silhouette, the top-front edge, and the label anchor."""
     lt, ft, rt = point(P, rect, 135, z1), point(P, rect, 45, z1), point(P, rect, -45, z1)
-    lb, fb, rb = point(P, rect, 135, z0), point(P, rect, 45, z0), point(P, rect, -45, z0)
+    fb, rb = point(P, rect, 45, z0), point(P, rect, -45, z0)
     edge = f"{M(lt)} {walk(P, rect, 135, -45, z1)}"
     if rect.r == 0:
         edge += f" {M(ft)} {L(fb)}"
