@@ -131,12 +131,15 @@ ros2 launch amr_mission_control mission_control.launch.py    # [sim:=true]
 | `mission_control.launch.py` argument | Default | Meaning |
 |---|---|---|
 | `sim` | `false` | Use the simulation clock |
-| `start_gui` | `true` | Run `npm run dev -- --host` for the GUI (port 5173) |
+| `start_gui` | `true` | Build the GUI and serve it on port 5173 (`npm run serve`) |
 | `open_browser` | value of `sim` | Open a local browser (the Pi is headless) |
 | `rosbridge_port` | `9090` | WebSocket port used by the GUI |
 | `locations_file` | `~/.ros/amr_locations.json` | Rack/dock/lane storage |
 
-The GUI is reachable from any machine on the network at `http://<robot-ip>:5173`.
+The GUI is reachable from any machine on the network at `http://<robot-ip>:5173`. The
+launch builds it first, so the page appears a little later than the rest of the stack.
+`npm run dev` is for working on the GUI on your own laptop. Do not add `--host` to it: that opens
+the development server to everyone on the network.
 
 ### One-click start from the GUI
 
@@ -145,7 +148,7 @@ computer, so nothing has to be typed on the robot after it is started once:
 
 ```bash
 python3 src/amr_mission_control/launcher_server.py      # on the robot, sourced shell
-cd src/amr_mission_control/gui && npm run dev -- --host
+cd src/amr_mission_control/gui && npm run serve
 ```
 
 The **System** button in the GUI's top bar opens the stack controls: real robot or simulation,

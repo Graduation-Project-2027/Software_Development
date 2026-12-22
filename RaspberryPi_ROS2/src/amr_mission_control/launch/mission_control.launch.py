@@ -1,4 +1,4 @@
-"""Launch mission manager + rosbridge websocket server (+ the GUI dev server).
+"""Launch mission manager + rosbridge websocket server (+ the GUI).
 
     ros2 launch amr_mission_control mission_control.launch.py              # real robot
     ros2 launch amr_mission_control mission_control.launch.py sim:=true    # with the Gazebo stack
@@ -6,7 +6,7 @@
 
 import os
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, ExecuteProcess, TimerAction
+from launch.actions import DeclareLaunchArgument, LogInfo, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -44,7 +44,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "start_gui", default_value="true",
-            description="Whether to start the Vite dev server automatically",
+            description="Build the GUI and serve it on port 5173",
         ),
         DeclareLaunchArgument(
             "open_browser", default_value=sim,
@@ -78,27 +78,26 @@ def generate_launch_description():
             }],
         ),
 
-        # ── Vite GUI Server ──────────────────────────────────────────
-        # Runs 'npm run dev' in the background
+        # ── GUI ──────────────────────────────────────────────────────
+        # Builds the GUI and serves the finished files. Do not use the Vite dev
+        # server here: it is not made to be open to the network.
         ExecuteProcess(
             condition=IfCondition(LaunchConfiguration("start_gui")),
-            cmd=["npm", "run", "dev", "--", "--host"],
+            cmd=["npm", "run", "serve"],
             cwd=gui_src_path,
             output="screen",
             shell=True
         ),
 
         # ── Open Browser ─────────────────────────────────────────────
-        # Wait a few seconds for the dev server to warm up before opening
-        TimerAction(
-            period=3.0,
-            actions=[
-                ExecuteProcess(
-                    condition=IfCondition(LaunchConfiguration("open_browser")),
-                    cmd=["xdg-open", "http://localhost:5173"],
-                    output="screen"
-                )
-            ]
+        # Wait up to two minutes for the build to finish before opening
+        ExecuteProcess(
+            condition=IfCondition(LaunchConfiguration("open_browser")),
+            cmd=["bash", "-c",
+                 "for i in $(seq 120); do "
+                 "(exec 3<>/dev/tcp/localhost/5173) 2>/dev/null && break; sleep 1; done; "
+                 "xdg-open http://localhost:5173"],
+            output="screen",
         ),
 
         LogInfo(msg="═══════════════════════════════════════════════════"),

@@ -165,7 +165,7 @@ function MapView({
       const canvas = canvasRef.current;
       const wrap = wrapRef.current;
       if (!canvas || !wrap) return;
-      const dt = Math.min(0.05, (ts - last) / 1000);
+      const dt = Math.min(0.05, Math.max(0, (ts - last) / 1000));
       last = ts;
       const W = wrap.clientWidth, H = wrap.clientHeight;
       if (!W || !H) return;
@@ -196,7 +196,7 @@ function MapView({
 
       if (anim.current) {
         const a = anim.current;
-        const k = Math.min(1, (ts - a.t0) / a.dur);
+        const k = Math.min(1, Math.max(0, (ts - a.t0) / a.dur)); // a frame can be stamped before t0
         const e = 1 - Math.pow(1 - k, 3);
         v.cx = lerp(a.from.cx, a.to.cx, e);
         v.cy = lerp(a.from.cy, a.to.cy, e);

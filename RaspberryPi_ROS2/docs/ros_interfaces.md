@@ -82,7 +82,7 @@ The state JSON carries a `fleet` object (`managed`, `held`, `by`, `reason`) whil
 controls the robot. Lanes may carry `"oneway": true` (driven only in point order).
 
 The GUI talks to ROS through `rosbridge_websocket` on port 9090; the launcher service listens on
-port 8088 and the GUI dev server on 5173. Besides the mission topics, the GUI subscribes (with CBOR,
+port 8088 and the GUI on 5173. Besides the mission topics, the GUI subscribes (with CBOR,
 only while the matching layer is on) to `/tf`, `/tf_static`, `/map`, `/map_static`,
 `/global_costmap/costmap`, `/local_costmap/costmap`, `/scan_merged`, `/scan`, `/scan_rear`,
 `/rack_obstacles` and `/local_costmap/published_footprint`.

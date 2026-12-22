@@ -58,7 +58,7 @@ mapping, RViz and the map library are then driven from the browser:
 
 ```bash
 python3 src/amr_mission_control/launcher_server.py          # port 8088
-cd src/amr_mission_control/gui && npm run dev -- --host     # http://<robot-ip>:5173
+cd src/amr_mission_control/gui && npm run serve             # http://<robot-ip>:5173
 ```
 
 **No robot at all?** `npm install && npm run dev` in `src/amr_mission_control/gui`, then open

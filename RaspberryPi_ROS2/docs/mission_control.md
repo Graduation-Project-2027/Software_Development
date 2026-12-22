@@ -14,7 +14,7 @@ Web GUI (React/Vite, :5173) ──WebSocket──> rosbridge (:9090) ──> mis
 | Mission manager node | `amr_mission_control/amr_mission_control/mission_manager_node.py` |
 | Parameters (source of truth) | `amr_mission_control/config/mission_manager.yaml` |
 | Default locations (seed) | `amr_mission_control/config/locations.json` |
-| GUI | `amr_mission_control/gui/` (`npm run dev -- --host`) |
+| GUI | `amr_mission_control/gui/` (`npm run serve` on the robot, `npm run dev` on a laptop) |
 | Launcher service | `amr_mission_control/launcher_server.py` |
 
 Running it: see [launch.md](launch.md#navigate-and-run-missions).

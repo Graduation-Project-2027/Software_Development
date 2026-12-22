@@ -44,7 +44,7 @@ the Pi with `sudo bash scripts/setup_pi_hardware.sh` plus the launcher service
 |---|---|---|
 | Python 3 with tkinter | Installer from [python.org](https://www.python.org/downloads/), tick "Add python.exe to PATH" | `sudo apt install python3 python3-tk` |
 | paramiko (Pi setup over SSH) | `pip install paramiko` | `sudo apt install python3-paramiko` |
-| Node.js 18 or newer | LTS installer from [nodejs.org](https://nodejs.org) | `sudo apt install nodejs npm` |
+| Node.js 24 (at least 20.19 or 22.12) | LTS installer from [nodejs.org](https://nodejs.org) | `curl -fsSL https://deb.nodesource.com/setup_24.x \| sudo -E bash -`, then `sudo apt install nodejs`. Ubuntu's own package (Node 18) is too old |
 | PlatformIO (firmware only) | VS Code with the PlatformIO extension | VS Code with the PlatformIO extension |
 | USB access (firmware only) | ST-Link driver; [Zadig](https://zadig.akeo.ie) WinUSB for DFU ([details](STM32_CANbus_Embedded/Blackpill_CAN_Software/README.md#blackpill-tool)) | `sudo usermod -aG dialout $USER`, the [PlatformIO udev rules](https://docs.platformio.org/en/latest/core/installation/udev-rules.html), then log out and back in |
 
@@ -198,7 +198,7 @@ To run everything from the GUI instead, start the launcher and the GUI once afte
 
 ```bash
 python3 src/amr_mission_control/launcher_server.py
-cd src/amr_mission_control/gui && npm run dev -- --host
+cd src/amr_mission_control/gui && npm run serve
 ```
 
 > **Renamed from AGV to AMR.** Packages are now `amr_*`. Machines that built the old workspace need `rm -rf build install log` before `colcon build`; saved locations and maps are migrated automatically ([details](USER_GUIDE.md#18-upgrading-from-the-old-agv-names)).

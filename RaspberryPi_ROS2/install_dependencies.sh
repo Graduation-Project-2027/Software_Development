@@ -88,8 +88,10 @@ echo "  ✓ rosdep dependencies resolved"
 # ── 3. Node.js + mission control GUI ─────────────────────────────────
 echo ""
 echo "▸ Checking Node.js..."
-if ! command -v node &> /dev/null; then
-    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Vite 8 needs Node 20.19+ or 22.12+; Ubuntu 24.04's own package is Node 18.
+if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number);
+              process.exit(a > 22 || (a === 22 && b >= 12) || (a === 20 && b >= 19) ? 0 : 1)' 2> /dev/null; then
+    curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
     sudo apt-get install -y -qq nodejs
 fi
 echo "  ✓ Node.js $(node --version), npm $(npm --version)"

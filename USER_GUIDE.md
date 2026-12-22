@@ -35,7 +35,7 @@ robot or simulator is needed. Use it to learn the interface or to give a demo.
 
 ```bash
 cd RaspberryPi_ROS2/src/amr_mission_control/gui
-npm install          # first time only (Node.js 18+)
+npm install          # first time only (Node.js 24, or at least 20.19 / 22.12)
 npm run dev
 ```
 
@@ -112,7 +112,7 @@ Open `http://localhost:5173/?robot=<robot-ip>`, or start the fleet manager as we
 pick the robot in the Fleet workspace. From now on everything (navigation, mapping, RViz, maps)
 is started from the GUI's **System** sheet.
 
-You can also run the GUI on the Pi itself (`npm run dev -- --host` there) and open
+You can also run the GUI on the Pi itself (`npm run serve` there, which builds it first) and open
 `http://<robot-ip>:5173` from a tablet or phone.
 
 <details>
@@ -321,7 +321,7 @@ file. The same GUI drives the simulated robot; RViz opens on the PC.
 | Robot ignores painted walls | Edits apply the next time navigation starts on that map; Restart from System. `use_edited_map:=false` disables them. |
 | RViz does not open | RViz needs a display on the robot computer; run it on a laptop instead. |
 | Layers show nothing | The topic is not published in the current mode (for example costmaps while mapping). |
-| GUI changes not visible after an update | Hard-refresh the browser; for a production build run `npm run build` in the GUI folder. |
+| GUI changes not visible after an update | Hard-refresh the browser; on the robot, stop `npm run serve` and start it again so it rebuilds. |
 
 More: [docs/troubleshooting.md](RaspberryPi_ROS2/docs/troubleshooting.md).
 

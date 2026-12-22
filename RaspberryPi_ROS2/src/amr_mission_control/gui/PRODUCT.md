@@ -32,7 +32,7 @@ The laptop runs `fleet_server.py` and manages several robots; robots only run `l
 
 - Talks to ROS 2 through rosbridge (`ws://<host>:9090`): subscribes `/mission_control/state`, `/mission_control/feedback`, `/plan`; publishes JSON commands on `/mission_control/command`.
 - Optional `launcher_server.py` (`http://<host>:8088`) runs the robot computer: stack modes, RViz, launcher output and the map library (`src/amr_navigation/maps`).
-- Served by Vite (`npm run dev`) on the Raspberry Pi or a laptop; labs and demo rooms are brightly lit and often projected.
+- Served on the Raspberry Pi (`npm run serve`) or a laptop (`npm run dev`); labs and demo rooms are brightly lit and often projected.
 - Must be testable with no robot, sim or ROS running (built-in Preview mode simulates the robot computer, maps and sensors).
 
 ## Capabilities and Constraints
