@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 MIN_RESTART_GAP = 5.0       # [s] never restart more often than this
@@ -92,6 +93,31 @@ class StallDetector:
             self.since = None
             return True
         return False
+
+
+LED = "/sys/class/leds/can_yellow/brightness"   # GPIO17, see setup_pi_hardware.sh
+
+
+def blink_led(iface, led=LED):
+    """Yellow LED of the RJ45 jack: 5 Hz while frames arrive, dark after 500 ms without any."""
+    rx_path = f"/sys/class/net/{iface}/statistics/rx_packets"
+    # on = None: write 0 first. A watchdog killed mid-blink leaves the LED lit, and on a dead bus
+    # nothing else would switch it off again.
+    last, heard_at, on = None, -1e9, None
+    while True:
+        rx, now = read_int(rx_path), time.monotonic()
+        if rx is not None and last is not None and rx != last:
+            heard_at = now
+        last = rx
+        want = now - heard_at < 0.5 and not on
+        if want != on:
+            try:
+                with open(led, "w") as f:
+                    f.write("1" if want else "0")
+            except OSError:
+                return             # LED gone; the watchdog itself carries on
+            on = want
+        time.sleep(0.1)
 
 
 def log(msg):
@@ -163,6 +189,9 @@ def main():
         print("can-watchdog needs root (it restarts the interface). Use: sudo can-watchdog --status")
         return 1
 
+    if os.path.exists(LED):
+        # Its own thread: the checks below can block for seconds.
+        threading.Thread(target=blink_led, args=(iface,), daemon=True).start()
     detector = StallDetector(args.stall)
     last_rebind = -1e9
     reported_missing = False

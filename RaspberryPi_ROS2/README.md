@@ -125,8 +125,8 @@ flowchart LR
 | Package | Contents |
 |---|---|
 | `amr_description` | URDF/Xacro (dual lidar, IMU, differential drive with casters, lift), meshes, Gazebo models and worlds, URDF viewer |
-| `amr_interfaces` | Custom messages (`HoverboardStatus`, `SafetyStatus`) |
-| `amr_hardware` | Real-robot drivers: CAN bridge (hoverboard + e-stop controller), MPU9250 driver, RPLidar + IMU filter launch |
+| `amr_interfaces` | Custom messages (`HoverboardStatus`, `SafetyStatus`, `LiftStatus`, `Indicator`) |
+| `amr_hardware` | Real-robot drivers: CAN bridge (hoverboard, body controller, IMU frames), launch file with the RPLidar drivers |
 | `amr_bringup` | Base bringup (real or Gazebo), EKF, Gazebo bridge config, teleop TUI |
 | `amr_mapping` | Dual-lidar scan pipeline (filters, payload filter, scan merger), SLAM mapping |
 | `amr_navigation` | SLAM Toolbox localization + Nav2 config, saved maps, navigation launch |

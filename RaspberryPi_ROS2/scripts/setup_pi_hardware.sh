@@ -39,21 +39,29 @@ LIDAR_SERIAL=""
 LIDAR_ROLE=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIDAR_CONF=/etc/amr/lidars.conf
+ARGS="$*"     # for the sudo hint: the loop below shifts them away
+
+need() {   # need N OPTION ARGS...: the option takes N values (set -u would stop on a missing one)
+    if [ $(($# - 2)) -lt "$1" ]; then echo "$2 needs $1 value(s) (see --help)"; exit 1; fi
+}
+number() {   # the arithmetic below needs plain positive integers
+    if ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then echo "$1 needs a positive whole number, not '$2'"; exit 1; fi
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --oscillator) OSCILLATOR="$2"; shift 2 ;;
-        --bitrate)    BITRATE="$2"; shift 2 ;;
-        --interrupt)  INTERRUPT="$2"; shift 2 ;;
+        --oscillator) need 1 "$@"; number "$1" "$2"; OSCILLATOR="$2"; shift 2 ;;
+        --bitrate)    need 1 "$@"; number "$1" "$2"; BITRATE="$2"; shift 2 ;;
+        --interrupt)  need 1 "$@"; number "$1" "$2"; INTERRUPT="$2"; shift 2 ;;
         --usb)        USB=true; shift ;;
-        --lidar)      LIDAR_SERIAL="${2^^}"; LIDAR_ROLE="$3"; shift 3 ;;
+        --lidar)      need 2 "$@"; LIDAR_SERIAL="${2^^}"; LIDAR_ROLE="$3"; shift 3 ;;
         -h|--help)    sed -n '2,31p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run with sudo: sudo bash $0 $*"
+    echo "Run with sudo: sudo bash $0 ${ARGS}"
     exit 1
 fi
 
@@ -67,11 +75,16 @@ if [ -n "$LIDAR_SERIAL" ]; then
     touch "$LIDAR_CONF"
     # One line per serial and per role.
     sed -i -E "/^${LIDAR_SERIAL}[[:space:]]/d; /^[0-9A-F]{32}[[:space:]]+${LIDAR_ROLE}([[:space:]]|$)/d" "$LIDAR_CONF"
+    sed -i '$a\' "$LIDAR_CONF"    # end a hand-edited last line, or the next one is glued to it
     echo "${LIDAR_SERIAL} ${LIDAR_ROLE}" >> "$LIDAR_CONF"
     udevadm control --reload
     udevadm trigger --action=add --subsystem-match=tty --sysname-match='ttyUSB*'
     udevadm settle
-    echo "  ✓ ${LIDAR_SERIAL} is /dev/lidar_${LIDAR_ROLE}"
+    echo "  ✓ ${LIDAR_SERIAL} is named ${LIDAR_ROLE} in ${LIDAR_CONF}"
+    if [ ! -e "/dev/lidar_${LIDAR_ROLE}" ]; then
+        echo "  ! /dev/lidar_${LIDAR_ROLE} is not there: plug the lidar in. If it is plugged in, stop the stack"
+        echo "    (the driver keeps the port busy) and run this again."
+    fi
     ls -l /dev/lidar_* 2>/dev/null || true
     exit 0
 fi
@@ -123,9 +136,14 @@ END="# <<< AMR hardware <<<"
 cp -n "$CONFIG" "${CONFIG}.amr-backup" 2>/dev/null || true
 # Drop the block written by an earlier run, then write the current one.
 sed -i "/^${BEGIN}$/,/^${END}$/d" "$CONFIG"
+# A last line without a newline would swallow the BEGIN marker (and the next run would not find it).
+sed -i '$a\' "$CONFIG"
 {
     echo "$BEGIN"
+    echo "[all]"    # the file may end inside a section for another board, such as [cm4]
     echo "dtparam=i2c_arm=on"
+    # Yellow LED of the RJ45 jack (GPIO17, header pin 11, through 330 ohm); can-watchdog blinks it.
+    echo "dtoverlay=gpio-led,gpio=17,label=can_yellow,trigger=none"
     # Powered through the GPIO header the Pi 5 cannot negotiate USB-PD and limits its USB ports
     # to 600 mA in total: not enough for two lidar motors.
     echo "usb_max_current_enable=1"

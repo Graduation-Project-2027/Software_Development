@@ -37,9 +37,10 @@ sends them to Gazebo on `/lift_sim/<joint>/cmd_pos`, so the linkage moves there 
 | `/imu/data` | `sensor_msgs/Imu` | `can_bridge` (IMU frames 0x2A0–0x2A2, filtered on a microcontroller) / Gazebo | EKF (yaw rate, forward acceleration) |
 | `/imu/mag` | `sensor_msgs/MagneticField` | `can_bridge` (frame 0x2A3, real only) | monitoring; not fused |
 | `/odom` | `nav_msgs/Odometry` | `can_bridge` / Gazebo diff-drive plugin | EKF, teleop TUI |
-| `/joint_states` | `sensor_msgs/JointState` | `can_bridge` (wheels) / Gazebo (wheels + lift) | `robot_state_publisher` |
-| `/hoverboard/status` | `amr_interfaces/HoverboardStatus` | `can_bridge` (real only) | monitoring (`ros2 topic echo`) |
-| `/estop/status` | `amr_interfaces/SafetyStatus` | `can_bridge` (real only) | monitoring |
+| `/joint_states` | `sensor_msgs/JointState` | `can_bridge` (wheels, and `lift_joint` once the lift reports) / Gazebo (wheels + lift) | `robot_state_publisher` |
+| `/hoverboard/status` | `amr_interfaces/HoverboardStatus` | `can_bridge` (real only) | mission manager (battery warning), monitoring |
+| `/estop/status` | `amr_interfaces/SafetyStatus` | `can_bridge` (real only) | mission manager (e-stop state), monitoring |
+| `/lift/status` | `amr_interfaces/LiftStatus` | `can_bridge` (real only) | mission manager (waits for the lift to arrive), monitoring |
 | `/cmd_vel` | `geometry_msgs/Twist` (`linear.x`, `angular.z`) | Nav2 collision monitor, mission manager, TUI | `can_bridge` / Gazebo |
 | `/lift_joint/cmd_pos` | `std_msgs/Float64` | mission manager, TUI | Gazebo lift controller; CAN bridge on the real robot |
 | `/indicator` | `amr_interfaces/Indicator` (light, buzzer, phase, flags, health) | mission manager, 5 Hz | `can_bridge` → BODY_CMD (0x020): stack light, buzzer and the NeoPixel bars |
@@ -93,7 +94,7 @@ only while the matching layer is on) to `/tf`, `/tf_static`, `/map`, `/map_stati
 | `GET /api/status` | running, target (`real`/`sim`), mode (`navigation`/`mapping`), map, RViz, default map |
 | `GET /api/logs?after=SEQ` | `ros2 launch` output since SEQ |
 | `POST /api/launch?target=&mode=&map=&rviz=` | start navigation (on a map) or mapping |
-| `POST /api/stop`, `POST /api/rviz?on=1\|0` | stop everything; open/close RViz |
+| `POST /api/stop`, `POST /api/restart`, `POST /api/rviz?on=1\|0` | stop everything; stop and launch again with the same settings; open/close RViz |
 | `GET /api/maps` | saved maps with size, pose graph, edited flag, default, in use |
 | `GET`/`PUT /api/maps/NAME/pgm` | read / replace the map image (first edit keeps `NAME.orig.pgm`) |
 | `POST /api/maps/save?name=` | save the running SLAM session (pose graph + image) |
@@ -123,7 +124,7 @@ Editing the image of the map the stack navigates on (`PUT .../pgm`) reloads it l
 | `/estop` | `std_srvs/SetBool` | `can_bridge` | `true` latches the e-stop on every CAN node (hoverboard brakes, controller cuts its power), `false` requests the release |
 | `/imu/calibrate_gyro` | `std_srvs/Trigger` | `can_bridge` | sends IMU_CMD (0x2A8): the IMU's microcontroller measures the gyro bias again. Keep the robot still about a second; `/imu/data` pauses meanwhile |
 | `/lift/home` | `std_srvs/Trigger` | `can_bridge` | run the lift down to its limit switches and zero there |
-| `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar_node` | lidar motor on/off |
+| `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar` (`rplidar_composition`) | lidar motor on/off |
 | `/slam_toolbox/serialize_map` | `slam_toolbox/SerializePoseGraph` | slam_toolbox | save the map for localization |
 | `/local_costmap/local_costmap/set_parameters`, `/global_costmap/global_costmap/set_parameters`, `/velocity_smoother/set_parameters` | `rcl_interfaces/SetParameters` | Nav2 | used by the mission manager (footprint, inflation, speed) |
 
@@ -139,8 +140,8 @@ See [HoverboardStatus.msg](../src/amr_interfaces/msg/HoverboardStatus.msg).
 ## `amr_interfaces/msg/SafetyStatus`
 
 State of the STM32F411 e-stop controller at 10 Hz. Fields: `header`, `online` (status frames
-received), `estop_active`, `hoverboard_power` (relay closed), `button_pressed`, `cause`
-(`CAUSE_NONE`, `CAUSE_HOST_REQUEST`, `CAUSE_BUTTON`, `CAUSE_HOST_TIMEOUT`), `heartbeat`.
+received), `estop_active`, `hoverboard_power` (relay closed), `button_pressed`, `relay_fault`
+(relay opened but the hoverboard still runs), `cause` (`CAUSE_NONE`, `CAUSE_HOST_REQUEST`, `CAUSE_BUTTON`, `CAUSE_HOST_TIMEOUT`), `heartbeat`.
 See [SafetyStatus.msg](../src/amr_interfaces/msg/SafetyStatus.msg).
 
 ## Parameter files

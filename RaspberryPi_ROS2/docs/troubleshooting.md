@@ -6,7 +6,8 @@
 |---|---|
 | `can_bridge`: *Cannot open the CAN interface* | `can0` is missing or down: `ip -details link show can0`, bring it up ([hardware.md](hardware.md#2-can-bus)). |
 | *No status from the hoverboard (CAN id 1)* | Board unpowered (relay open? check `/estop/status`), power latch not bypassed, wrong `CAN_NODE_ID` vs `board_id`, bitrate mismatch, missing termination or swapped CAN_H/CAN_L. `candump can0` must show 0x181/0x281/0x381 frames. |
-| *No status from the e-stop controller* | STM32F411 missing, unpowered or not sending 0x011. Only the hoverboard's own e-stop (braking, no power cut) is available. |
+| *No status from the e-stop controller* | STM32F411 missing, unpowered or not sending 0x011. The wheels stay at 0 rpm until it answers. For a bench test without the STM32 box, wheels off the ground, set `require_estop_controller: false` in `amr_hardware/config/hardware.yaml`. |
+| *E-STOP RELAY FAULT* | The relay was opened but the hoverboard keeps running, so the e-stop can only brake. Pull the battery plug. Then check for a welded relay contact and for +12 V on RJ45 pin 3 (short to pin 5 or 7). |
 | Robot does not move, `/estop/status` shows `estop_active: true` | Read `cause`: release the button and/or call `/estop` with `false` (GUI: `estop_release`). Cause *host timeout* means the controller saw no `HB_CMD` for 500 ms (bridge stopped, bus problem). |
 | E-stop release has no effect | The controller refuses it while the button is pressed (`button_pressed: true`). |
 | Rising `can_error_counter` in the status | Bit-timing or wiring problem (the hoverboard runs on its internal RC oscillator). Lower the bitrate on all nodes. |
@@ -14,7 +15,7 @@
 | *Hall tick jump (board restarted?)* warning | The board rebooted (relay cycled by the e-stop, or a brown-out under load) and restarted its counters; odometry re-baselines automatically. |
 | Robot drives the wrong way / turns the wrong way | Wheel sign or swapped motors: run the direction test in [hardware.md](hardware.md#6-first-drive-checklist). |
 | Odometry distance or heading wrong | Measure `wheel_radius` / `wheel_separation` ([hardware.md](hardware.md#parameters-to-measure)). |
-| `rplidar_node`: *cannot bind to the specified serial port* | Wrong `serial_port` or user not in `dialout` (log out/in after `install_dependencies.sh`). |
+| `rplidar` (either lidar): *cannot bind to the specified serial port* | Wrong `serial_port` or user not in `dialout` (log out/in after `install_dependencies.sh`). |
 | A scan appears behind/mirrored in RViz | `flip_x_axis` / `inverted` for that lidar in `hardware.yaml`. |
 | Lidar sees the robot itself | Narrow `lower_angle`/`upper_angle` in `amr_mapping/config/laser_filters.yaml`. |
 | `can_bridge`: *No IMU frames (0x2A0-0x2A3) on the bus* | Type `imu` in the console of the board that has the sensor. On the Blackpill, "not found": check 3V3, GND, SCL on PA8, SDA on PB4, AD0 to GND. On the Bluepill IMU node: SCL PB6, SDA PB7, and its LED (steady on = CAN trouble, type `status`). |
@@ -47,8 +48,8 @@ These were resolved during the ROS 2 Jazzy migration; keep them in mind when edi
   circumscribed radius (~0.52 m), otherwise `computeCircumscribedCost` errors.
 - **Blank costmaps in RViz on Nvidia**: GLSL sampler error with the `costmap` colour scheme; switch
   the Map display colour scheme to `map`.
-- **Spawn pose vs map start**: the Gazebo spawn pose equals the `map_start_pose` of the `Hang1` map
-  `(-1.545, 1.621, 0.014)`; change both together.
+- **Spawn pose vs map start**: the Gazebo spawn pose equals `HANG1_START_POSE` in
+  `amr_navigation/launch/navigation.launch.py` `(-1.545, 1.621, 0.014)`; change both together.
 - **Scan merger start-up**: it waits for the lidar TFs instead of crashing when they are late.
 
 ## Mission control (fixed, kept for reference)

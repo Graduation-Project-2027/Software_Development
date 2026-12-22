@@ -66,8 +66,8 @@ set as default or delete them.
    ros2 launch amr_mapping mapping.launch.py
    ```
 
-   Start where the robot will normally be parked (the dock): localization later starts from the
-   first pose of the map.
+   Start where the robot will normally be parked (the dock). That spot is `[0, 0, 0]` in the new map
+   (see step 3 for the pose localization starts from).
 
 2. Save both formats into `src/amr_navigation/maps/` (the serialized pose graph is what
    localization loads; the image is for viewing, the GUI and global planning):
@@ -75,8 +75,11 @@ set as default or delete them.
    ```bash
    ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph \
        "{filename: '$(pwd)/src/amr_navigation/maps/Site1'}"
-   ros2 run nav2_map_server map_saver_cli -f src/amr_navigation/maps/Site1
+   ros2 run nav2_map_server map_saver_cli -f src/amr_navigation/maps/Site1 --free 0.196
    ```
+
+   Keep `--free 0.196`. Without it the yaml says `free_thresh: 0.25`, and unknown cells load as free
+   floor. The GUI passes it for you. For a map saved earlier, change that line in its yaml.
 
    In the simulation append `--ros-args -p use_sim_time:=true` to the `map_saver_cli` command.
 
@@ -86,12 +89,17 @@ set as default or delete them.
    ros2 launch amr_navigation navigation.launch.py map_file:=$(pwd)/src/amr_navigation/maps/Site1
    ```
 
+   Localization starts at the first pose of the map, the dock where mapping began. For `Hang1` and
+   exact copies of it, it starts at the Gazebo spawn pose. To start elsewhere, add
+   `map_start_pose:=x,y,yaw` (metres, radians). The launch stops with an error if `<map_file>.posegraph`
+   does not exist.
+
    To make it the default, choose **Set as default** in the GUI's Maps tab (stored in
    `~/.ros/amr_launcher.json`) or change the `map_file` default in `navigation.launch.py`.
 
 4. The GUI shows whichever map the stack runs on; nothing to convert. Optionally erase the racks
    from the image with
-   `python3 src/amr_navigation/scripts/clean_map.py Site1.yaml ~/.ros/amr_locations.json`
+   `python3 src/amr_navigation/scripts/clean_map.py src/amr_navigation/maps/Site1.yaml ~/.ros/amr_locations.json`
    (writes `Site1_clean.pgm`; racks are drawn live from the mission state anyway), or paint walls
    and erase noise in the GUI map editor.
 
@@ -117,6 +125,7 @@ ros2 launch amr_mission_control mission_control.launch.py    # [sim:=true]
 | `navigation.launch.py` argument | Default | Meaning |
 |---|---|---|
 | `map_file` | `<amr_navigation>/maps/Hang1` | Serialized SLAM Toolbox map, without extension |
+| `map_start_pose` | empty | Where the robot starts, `x,y,yaw`. Empty: the first pose of the map, or the spawn pose on `Hang1` |
 | `use_edited_map` | `true` | Plan on the saved image `<map_file>.yaml` (`/map_static`, editable in the GUI) instead of the live SLAM map |
 
 | `mission_control.launch.py` argument | Default | Meaning |

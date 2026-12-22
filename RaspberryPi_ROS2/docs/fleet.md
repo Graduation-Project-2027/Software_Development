@@ -60,19 +60,24 @@ over SSH (`provision.py`). Enter its address, user and password; the laptop show
 2. installs **ROS 2 Jazzy** if missing, the official way (`ros2-apt-source` package, `ros-jazzy-ros-base`, `ros-dev-tools`);
 3. uploads this workspace (sources only: no `build/ install/ log/`, no `node_modules`, no
    simulation-only Gazebo models; Windows line endings converted; scripts executable);
-4. runs `install_dependencies.sh` and `colcon build --symlink-install --parallel-workers 2`;
+4. runs `install_dependencies.sh`, `colcon build --symlink-install --parallel-workers 2` and
+   `scripts/setup_pi_hardware.sh` (CAN, I2C, lidar names, USB power);
 5. sets the Robot ID and installs `launcher_server.py` as the **`amr-launcher` systemd service**
    (starts at boot; a sudoers rule lets the laptop restart it without a password);
 6. installs the laptop's SSH key (`~/.ros/amr_fleet/id_rsa` on the laptop) for later deploys;
 7. changes the login password, if asked (last, so the installer keeps its sudo);
 8. waits for the robot's launcher, applies name and domain, and adds it to the fleet.
 
+Afterwards reboot the Pi once (`sudo reboot`) to load the CAN, I2C and USB power settings, and name
+its lidars ([hardware.md](hardware.md#3-lidars-rplidar-a1m8)).
+
 A first setup takes 30–60 minutes on a Pi. The job runs on the laptop: the sheet can be closed and
 reopened, the log streams live. The password is kept in memory for the job only. While the job runs
 the user gets temporary password-less sudo (`/etc/sudoers.d/amr-provision`), removed at the end.
 
 **Deploy code** (robot inspector) repeats upload → build → restart for a robot that is already set
-up, over the laptop key. The robot's stack must be stopped first (the launcher restarts).
+up, over the laptop key. The robot's stack must be stopped first (the launcher restarts). It does
+not run `setup_pi_hardware.sh`: after a change in `scripts/`, run that on the Pi by hand.
 
 ## Traffic control
 
@@ -80,7 +85,9 @@ The laptop runs traffic control at 5 Hz (`fleet_server.py`; the same rules run i
 Preview, `gui/src/lib/traffic.js`).
 
 - **Reservations.** Each driving robot claims the next few metres of its Nav2 path (`speed × 5 s`,
-  1.2–4 m). Claims closer than both robots' radii plus 0.15 m conflict.
+  1.2–4 m). Claims closer than both robots' radii plus 0.15 m conflict. The path comes from `/plan`.
+  On a lane curve the Nav2 planner is not involved, so the mission manager publishes the rest of the
+  curve there itself, once a second, and clears it when the drive ends or is stopped.
 - **Rack bays.** Between a site and its entry point a robot drives straight and never turns, so
   there it counts as the square it is (rack included), not the circle it sweeps when turning.
   Robots in neighbouring slots (racks 1.16 m apart, carrying racks 0.21 m apart) don't conflict;
@@ -94,17 +101,32 @@ Preview, `gui/src/lib/traffic.js`).
   Docking, lifting and the straight in/out moves are never interrupted.
 - **Back off.** Head-on (each in the other's way): the robot with the shorter way out reverses
   along the lane to the nearest spot clear of the other's whole route and waits there; a robot in
-  a site's spur backs up its spur instead. If the lane can't clear it, it takes a **refuge**: an
+  a site's spur backs up its spur instead. The other one drives on only where the way is already
+  clear of the robot backing off. If the lane can't clear it, it takes a **refuge**: an
   empty robot drives in under an occupied rack, a carrying robot only into a free location; sites
   in another robot's task are never used. A robot already at the end of its spur has no back-off;
   a back-off after which neither robot moves is dropped and the deadlock breaker decides instead.
 - **Loops and deadlocks.** A circle of holds (A waits for B, B for C, C for A) gives one robot
   right of way: the highest-ranked whose way is clear of every robot's body; if it doesn't move
-  within 4 s another is tried. Right of way that isn't used passes on: a robot that stands still
+  within 4 s another is tried. In a tight ring, where everyone stands in the next one's way, one
+  robot at a time moves up after 4 s, only as far as it stays outside the conflict distance of every
+  other robot and gets no closer to their claims; if none has room for that, all keep holding and the
+  ring is reported to the operator. Right of way that isn't used passes on: a robot that stands still
   for 4 s (blocked by the other, or unheld and stopped by anything else its costmap sees) lets
   the other go, if the other's way is clear of it. Two robots that still block each other are
   reported for the operator, and right of way keeps alternating between them so neither
   settles; a robot stuck behind a parked one gets a **Dock** button.
+- **Dropped robots.** A robot that drops off the network may drive on for up to 2 s, so its claim
+  stays for 3 s. After that its last position stays an obstacle for the others (costmaps and
+  "stuck behind" warnings) until it links again and reports its position, or the operator presses
+  **Clear its position** in the robot inspector (`POST /api/fleet/robots/KEY/clear_obstacle`). Only
+  clear it when the robot is really gone: the others will drive through that spot. To send it back to
+  its dock, bring it back online first; that ends the obstacle by itself. Removing the robot from the
+  fleet also clears it. The obstacle is saved in `fleet.json`, so it survives a restart of the fleet
+  manager. Robots that were still linked are remembered the same way when the manager is stopped with
+  Ctrl+C, but not when the laptop crashes.
+- **Speed cap.** The max speed setting of a robot is sent every time its link is established, because
+  a restarted stack starts at its own default. This replaces a speed set on the robot's own console.
 - **Awareness.** Each robot gets the others' footprints on `/fleet/peers` (PointCloud2 in its own
   `base_footprint` frame) and marks them in both costmaps (`fleet_layer` in
   `amr_navigation/config/navigation.yaml`), so it plans around robots its lidar can't see yet.
@@ -163,8 +185,23 @@ shows every node as a handle: drag to move, drop on another node to link them, D
 
 ## Status
 
-Everything above runs in the browser Preview and the laptop/robot code paths are unit-tested
-(traffic: 19 scenarios, plus a 4-robot Preview soak of 40 simulated hours; map sync and editing against a local launcher). Not yet run on the real
-robots: Nav2 reversing along a lane for a back-off (MPPI `vx_min` is -0.3), the in-place turn and
-straight moves at lane feet, `fleet_layer` with real peers, the rosbridge link from the laptop, the
-SSH setup on a real Pi, and an empty robot fitting under a rack as a refuge.
+What the tests in this repository reproduce, all in simulation. Run from `src/amr_mission_control`:
+
+| Command | Covers | Result on 2026-12-22 |
+|---|---|---|
+| `python -m pytest test -q` | Fleet manager logic, `/plan` on lane curves, and simulated drives under the real traffic code: rings of 3 and 4 robots, head-on, crossing, priority, following, parked and dropped robots, rack bays, random traffic with 4 robots | 174 passed, 1 xfailed |
+| `npm test` (in `gui/`) | The same recorded ticks give the same holds in `traffic.js`; four Preview robots for one simulated hour | 18 passed |
+| `python test/fleet_soak.py --hours 24` | 4 robots on a one-way loop | 24 simulated hours, 109 km: no contact, no unreported standstill, closest robot centres 1.11 m |
+| `python test/fleet_soak.py --hours 8 --layout two-way` | 4 robots on a two-way grid | 8 simulated hours, 17 km: no contact, but a reported deadlock in 43 of 48 runs and footprints as close as 0.06 m. Use one-way lanes |
+| `python test/fleet_soak.py --hours 4 --layout racks` | One-way loop with rack slots | **Contact in all 24 runs**, see below |
+| `node test/preview_soak.mjs 100 100` (in `gui/`) | The Preview fleet with rack transports | 100 simulated hours, 8519 racks moved: no contact, no unreported standstill |
+
+**Known problem:** a real robot backs out of a rack slot without claiming its way and without waiting
+for a hold. Another robot passing at that moment can be hit. The Preview does not show this, because
+its robots obey holds in a slot. Do not run several robots with rack tasks until this is fixed in
+`mission_manager_node.py`. The expected failure in the test run marks this case.
+
+Not yet run on the real robots: the lane curve on `/plan`, Nav2 reversing along a lane for a back-off
+(MPPI `vx_min` is -0.3), the in-place turn and straight moves at lane feet, `fleet_layer` with real
+peers, the rosbridge link from the laptop, the SSH setup on a real Pi, and an empty robot fitting
+under a rack as a refuge.

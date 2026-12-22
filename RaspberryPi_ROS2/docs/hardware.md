@@ -2,7 +2,7 @@
 
 | Component | Connection | ROS driver | ROS interface |
 |---|---|---|---|
-| 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_node` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
+| 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_composition` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
 | MPU9250 (+ AK8963 compass), filtered on a microcontroller | CAN frames 0x2A0–0x2A3 (from the body controller now, the Bluepill IMU node later) | `amr_hardware/can_bridge` | `/imu/data`, `/imu/mag` |
 | 1x hoverboard mainboard: two hub motors on the centre axle (differential drive, 4 corner casters) | CAN, SocketCAN `can0` | `amr_hardware/can_bridge` | `/cmd_vel` in; `/odom`, `/joint_states`, `/hoverboard/status` out |
 | STM32F411CEU6 body controller: e-stop authority, relay that switches the hoverboard board on | same CAN bus | `amr_hardware/can_bridge` | `/estop` service, `/estop/status` |
@@ -26,7 +26,7 @@ Wiring, pinouts, the cables between the boxes and the safety chain are in
    bash install_dependencies.sh
    ```
 
-   The script also adds your user to `dialout` (lidars) and `i2c` (IMU). Log out and back in.
+   The script also adds your user to `dialout` (lidars) and `i2c`. Log out and back in.
 3. Build: `colcon build --symlink-install && source install/setup.bash`.
 
 ## 2. CAN bus
@@ -84,6 +84,10 @@ can-watchdog --status          # can0: up, ERROR-ACTIVE, queue 0 frames, tx ...,
 journalctl -u can-watchdog     # every restart, with the reason
 ```
 
+The watchdog also blinks the yellow LED of the Pi's RJ45 jack (GPIO17, header pin 11, through
+330 Ω): 5 Hz while CAN frames arrive, dark after 0.5 s without any. The setup script adds the
+`gpio-led` overlay for it, so it works after the reboot.
+
 After a stall the e-stop stays latched (cause host timeout) until it is released from the GUI or
 with `/estop false`; the watchdog only brings the link back.
 
@@ -125,14 +129,16 @@ has the physical e-stop button. Its required behaviour (documented in the DBC):
 3. **Release** only on `ESTOP = 0` from the Pi, and **never while the button is pressed**. It then
    closes the relay; the hoverboard reboots and its tick counters restart at 0 (the bridge
    re-baselines its odometry).
-4. Report its state in `SAFETY_STATUS` (0x011) at 10 Hz and immediately on change.
+4. Report a relay fault if the hoverboard still sends motion frames 3 s after the relay opened, and keep
+   repeating `ESTOP=1`: braking is then the only stop left.
+5. Report its state in `SAFETY_STATUS` (0x011) at 10 Hz and immediately on change.
 
 Protocol (from [hoverboard_can.dbc](../../Hoverboard_Firmware/docs/hoverboard_can.dbc), little-endian, n = hoverboard node id):
 
 | ID | Direction | Content | Rate |
 |---|---|---|---|
 | 0x010 | Pi (or BODY button) → all | e-stop: `u8` 1 = latch, 0 = release | on request |
-| 0x011 | BODY → Pi | byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed, bits 4-6 cause (0 none, 1 host request, 2 button, 3 host timeout); byte 1: heartbeat | 10 Hz + on change |
+| 0x011 | BODY → Pi | byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed, bit3 relay fault (opened, but the hoverboard still runs 3 s later), bits 4-6 cause (0 none, 1 host request, 2 button, 3 host timeout); byte 1: heartbeat | 10 Hz + on change |
 | 0x200+n | Pi → board | `i16` left rpm, `i16` right rpm | 50 Hz (bridge) |
 | 0x180+n | board → Pi | `i32` left/right hall ticks (~90 per wheel revolution) | 50 Hz |
 | 0x280+n | board → Pi | `i16` left/right rpm, `i16` left/right current [A×100] | 50 Hz |
@@ -294,7 +300,8 @@ bytes 0-1. The firmware and the scenes are in
 5. E-stop test: press the button → wheels brake, then the relay opens (`hoverboard_power: false`,
    cause button). Release the button and call `/estop` with `false` → relay closes, board online
    again. Repeat with `/estop` `true`, and by killing the bridge (cause host timeout).
-6. `ros2 topic hz /scan /scan_rear /imu/data /odom /odometry/filtered`.
+6. `ros2 topic hz <topic>` for `/scan`, `/scan_rear`, `/imu/data`, `/odom` and
+   `/odometry/filtered`, one at a time (in Jazzy the command takes a single topic).
 7. Direction test, one at a time:
 
    ```bash

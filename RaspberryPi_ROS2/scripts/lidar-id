@@ -91,8 +91,8 @@ def main():
         for dev in ports:
             try:
                 sn = query(dev)
-            except OSError as e:
-                print(f"{dev}: cannot open ({e.strerror}). Stop the lidar driver first.")
+            except (OSError, termios.error) as e:      # termios.error is not an OSError
+                print(f"{dev}: cannot read it ({e.args[-1]}). Stop the lidar driver first.")
                 continue
             if sn:
                 link = f"/dev/lidar_{known[sn]}" if sn in known else "no role in " + CONF
@@ -107,7 +107,7 @@ def main():
         return 2
     try:
         sn = query(dev)
-    except OSError:
+    except (OSError, termios.error):
         return 0
     if not sn:
         return 0

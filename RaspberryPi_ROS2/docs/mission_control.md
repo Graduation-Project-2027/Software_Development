@@ -33,13 +33,14 @@ published on `/rack_obstacles` so both costmaps keep the planner out of them.
 2. Navigate (along the lanes if drawn, as one rounded curve) to the pickup **staging point** in the aisle,
    `pickup_approach_distance` in front of the rack.
 3. **Dock** under the rack with `_dock_servo` (closed loop on the lidar-detected legs).
-4. **Lift** (`/lift_joint/cmd_pos` = `lift_height`), wait `lift_wait_time`, switch to the
+4. **Lift** (`/lift_joint/cmd_pos` = `lift_height`), wait until `/lift/status` reports the height
+   (at most `lift_timeout`; in simulation just `lift_wait_time`), switch to the
    carrying footprint and publish the measured legs on `/payload/leg_mask`.
 5. **Extract** straight back into the aisle with `_drive_straight_closed_loop` (odom frame).
 6. Navigate to the drop staging point.
 7. **Insert** with `_drive_to_map_point` (map frame, exact slot position).
-8. **Drop** (lift to 0), wait `drop_wait_time`, clear the payload mask.
-9. **Retreat** straight out, restore the normal footprint and inflation, update rack states.
+8. **Drop** (lift to 0), wait for the lift the same way (in simulation `drop_wait_time`).
+9. **Retreat** straight out, clear the payload mask, restore the normal footprint and inflation.
 
 **With lanes, every move stays on them.** The robot backs straight out of a slot or the dock
 along that site's axis to the lane (`_leave_to_lane`), follows the lane graph from where it stands
@@ -99,8 +100,8 @@ The GUI publishes JSON on `/mission_control/command` with an `action` field:
 | `return_to_dock` | queue a navigation to the dock and start |
 | `navigate_to` | single navigation goal |
 | `update_locations`, `update_dock`, `update_lanes`, `set_location_state` | edit locations |
-| `teleop` | joystick velocity `lx`, `az` (scaled by `teleop_linear_scale` / `teleop_angular_scale`; `ly` is ignored) |
-| `lift` | raise or lower the lift |
+| `teleop` | joystick velocity `lx`, `az`, both multiplied by max speed / `teleop_linear_scale` (`ly` is ignored). Ignored while a mission is driving or the e-stop is latched |
+| `lift` | raise or lower the lift (`height` in metres, at most `lift_height`); ignored while a mission runs |
 | `set_speed` | maximum autonomous speed (velocity smoother limit) |
 | `fleet_heartbeat` | from the fleet manager, ~5 Hz: `hold`, `by`, `reason`, `ttl`; optional `retreat` (lane points to back off along) and `retreat_into` (a refuge site). A missing heartbeat for `ttl` holds the robot. Not logged. |
 | `fleet_detach` | leave fleet traffic control and drive on this robot's own |
@@ -115,7 +116,8 @@ On the real robot the GUI e-stop also latches the hardware e-stop through the CA
 not exist and the stop is software only. The release is refused while the physical button is
 pressed. Release from the GUI with **Release E-stop** (shown in the top bar while the state is
 `ERROR`, behind a confirmation), or with
-`ros2 service call /estop std_srvs/srv/SetBool "{data: false}"` and press *Stop* / start a new task.
+`ros2 service call /estop std_srvs/srv/SetBool "{data: false}"`. The state returns to `IDLE` by itself
+once the controller reports the release; then start the queue again.
 
 ## GUI
 
@@ -145,7 +147,7 @@ path, footprint, merged/front/rear lidar (placed with `/tf`), dynamic obstacles 
 floor away from mapped walls, boxed), rack legs (`/rack_obstacles`), lanes, racks/zones/dock and the
 robot trail. The lane button next to it shows or hides lanes. Choices persist in the browser.
 
-Map: drag to pan, scroll or pinch to zoom, double-click to send the robot to a point, right-click a
+Map: drag to pan, scroll or pinch to zoom, double-click to send the robot to a point (it asks first), right-click a
 rack to flip free/occupied; arrow keys pan, `+`/`-` zoom, `0` fits. Only occupied sources and free
 destinations are offered when adding a transport.
 
@@ -183,7 +185,8 @@ values:
 | `dock_vx_floor` | 0.30 | minimum forward fraction while aligning |
 | `breakaway_velocity`, `stall_ratio`, `stall_time` | 0.55 m/s, 0.4, 0.35 s | anti-stiction |
 | `extract_clearance / retreat_clearance` | 1.15 m | straight pull-out distance |
-| `lift_height`, `lift_wait_time`, `drop_wait_time` | 0.05 m, 6 s, 5 s | lift timing |
+| `lift_height`, `lift_timeout` | 0.05 m, 40 s | lift target; longest time the real lift may take, homing included |
+| `lift_wait_time`, `drop_wait_time` | 6 s, 5 s | fixed waits when no lift reports (simulation) |
 | `footprint_robot / footprint_carrying` | 0.70×0.64 m / 1.05×1.05 m | Nav2 footprints |
 
 `payload_filter` has `box_margin` (0.12 m).
@@ -198,4 +201,4 @@ differential drive; re-tune them in simulation and on the hardware:
    `along` and `lat` should march to zero with `legs=4`. Frequent retries mean the Nav2 staging pose
    is too far off the rack axis or `dock_gain_y` is too low.
 3. Check `/scan_front_nav` while carrying: no legs should remain around the robot.
-4. Set `lift_height` and `lift_wait_time` to the real lift stroke and speed once it exists.
+4. Set `lift_height` to the real lift stroke, and `lift_timeout` above its slowest move with homing.
