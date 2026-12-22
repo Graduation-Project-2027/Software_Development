@@ -12,6 +12,8 @@
     <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
       <render_engine>ogre2</render_engine>
     </plugin>
+    <!-- Without this system the robot's IMU sensor never publishes (imu/data stays silent). -->
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
     <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
     <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
 
@@ -61,7 +63,7 @@
       </link>
     </model>
 
-    <!-- Robot from launch spawns near (0, 3.5). Obstacles form a boxed arena with openings. -->
+    <!-- bringup.launch.py spawns the robot at (-1.545, 1.621) in every world. Obstacles form a boxed arena with openings. -->
 
     <!-- Outer boundary -->
     <model name="wall_north">
@@ -103,14 +105,14 @@
     </model>
     <model name="inner_box_4">
       <static>true</static>
-      <pose>-0.2 1.0 0.5 0 0 0</pose>
+      <pose>-0.2 0.4 0.5 0 0 0</pose>
       <link name="link"><collision name="c"><geometry><box><size>3.4 0.6 1.0</size></box></geometry></collision><visual name="v"><geometry><box><size>3.4 0.6 1.0</size></box></geometry></visual></link>
     </model>
 
-    <!-- Spawn protection: keep immediate spawn area clear around (0,3.5) -->
+    <!-- Spawn protection: keep the robot able to turn in place around (-1.545, 1.621) -->
     <model name="spawn_marker">
       <static>true</static>
-      <pose>0 3.5 0.01 0 0 0</pose>
+      <pose>-1.545 1.621 0.01 0 0 0</pose>
       <link name="link">
         <visual name="v">
           <geometry><cylinder><radius>0.45</radius><length>0.02</length></cylinder></geometry>

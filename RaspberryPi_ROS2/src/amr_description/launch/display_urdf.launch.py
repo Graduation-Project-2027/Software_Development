@@ -30,7 +30,8 @@ def generate_launch_description():
     ]
 
     robot_description = ParameterValue(
-        Command(['xacro ', PathJoinSubstitution([pkg, 'urdf', 'urdf', LaunchConfiguration('model')])]),
+        # quoted: the workspace path may contain spaces
+        Command(["xacro '", PathJoinSubstitution([pkg, 'urdf', 'urdf', LaunchConfiguration('model')]), "'"]),
         value_type=str)
 
     # The slider GUI publishes on joint_states_gui; lift_joint_states adds the

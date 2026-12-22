@@ -98,7 +98,7 @@ def generate_launch_description():
         condition=IfCondition(sim),
     )
 
-    # Spawn pose matches map_start_pose of the Hang1 map (amr_navigation slam config).
+    # Spawn pose matches map_start_pose of the Hang1 map (amr_navigation/launch/navigation.launch.py).
     spawn = Node(
         package="ros_gz_sim",
         executable="create",

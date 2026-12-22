@@ -20,8 +20,8 @@ slam_toolbox:
     # Map to load for localization (absolute path set by launch file override)
     # map_file_name is overridden at launch time with the installed path
     map_file_name: Hang1
-    map_start_pose: [-1.54532, 1.62148, 0.0144602]
-    map_start_at_dock: true
+    # The start is set there too (map_start_pose or map_start_at_dock). Do not add map_start_pose here:
+    # it would win over map_start_at_dock and start every map at that pose.
 
     debug_logging: true
     throttle_scans: 1

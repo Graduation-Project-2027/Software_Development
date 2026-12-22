@@ -93,8 +93,15 @@ class PayloadFilter(Node):
 
     def _mask_cb(self, msg: Float32MultiArray):
         data = list(msg.data)
-        if len(data) >= 2:
-            legs = np.array(data, dtype=np.float64).reshape(-1, 2)
+        if len(data) % 2:
+            # reshape(-1, 2) would raise and take this node (and the costmaps' scans) down.
+            self.get_logger().warning(
+                f"Payload mask has an odd number of values ({len(data)}); ignoring the last one",
+                throttle_duration_sec=5.0)
+            data = data[:-1]
+        legs = np.array(data, dtype=np.float64).reshape(-1, 2) if data else np.empty((0, 2))
+        legs = legs[np.isfinite(legs).all(axis=1)]   # a NaN would make the box match nothing
+        if len(legs):
             m = self.box_margin
             self._box = (legs[:, 0].min() - m, legs[:, 0].max() + m,
                          legs[:, 1].min() - m, legs[:, 1].max() + m)

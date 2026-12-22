@@ -63,8 +63,10 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration("rviz")),
     )
 
+    # rviz goes before bringup: an include sets its launch arguments in this file's scope too, so
+    # after it "rviz" is the "false" passed to the bringup and RViz would never open.
     return LaunchDescription(args + [
-        bringup,
         rviz,
+        bringup,
         TimerAction(period=LaunchConfiguration("start_delay"), actions=[scan_pipeline, slam]),
     ])
