@@ -138,6 +138,7 @@ class SafetyStatus:
     button_pressed: bool
     cause: int
     heartbeat: int
+    relay_fault: bool = False
 
 
 @dataclass
@@ -175,8 +176,10 @@ def decode_lift_status(data):
 
 
 def encode_cmd(rpm_left, rpm_right):
-    """HB_CMD payload. Values are rpm in the firmware's SPD_MODE."""
-    clamp = lambda v: max(INT16_MIN, min(INT16_MAX, int(round(v))))
+    """HB_CMD payload. Values are rpm in the firmware's SPD_MODE. A value that is not a finite
+    number (NaN, inf) is sent as 0: stop, rather than raise inside the control loop."""
+    def clamp(v):
+        return max(INT16_MIN, min(INT16_MAX, int(round(v)))) if math.isfinite(v) else 0
     return _CMD.pack(clamp(rpm_left), clamp(rpm_right))
 
 
@@ -250,7 +253,14 @@ def decode_safety_status(data):
         button_pressed=bool(flags & 0x04),
         cause=(flags >> 4) & 0x07,
         heartbeat=heartbeat,
+        relay_fault=bool(flags & 0x08),
     )
+
+
+def wheels_blocked(online, estop_active, requested, required=True):
+    """True when the wheels must get 0 rpm: an e-stop is active or requested, or the e-stop controller
+    is silent. Without it the button and the relay are out of action, so nothing could stop the robot."""
+    return bool(requested or (estop_active if online else required))
 
 
 @dataclass
@@ -339,6 +349,21 @@ class ImuAssembler:
         return None
 
 
+def require_positive(name, value):
+    """Return value if it is a finite number above 0, otherwise raise ValueError naming the parameter.
+
+    Guards the node parameters: a zero wheel radius divides by zero in the control loop, and a
+    negative wheel speed limit would scale every command through a negative factor (wheels reversed).
+    """
+    try:
+        ok = math.isfinite(value) and value > 0
+    except TypeError:
+        ok = False
+    if not ok:
+        raise ValueError(f"parameter {name} must be a finite number above 0, got {value!r}")
+    return value
+
+
 def tick_delta(new, old):
     """Difference of two int32 hall counters, robust to wrap-around."""
     d = (new - old) & 0xFFFFFFFF
@@ -360,8 +385,8 @@ class DiffDriveKinematics:
     """
 
     def __init__(self, wheel_radius, wheel_separation):
-        self.r = wheel_radius
-        self.half_track = wheel_separation / 2.0
+        self.r = require_positive("wheel_radius", wheel_radius)
+        self.half_track = require_positive("wheel_separation", wheel_separation) / 2.0
 
     def inverse(self, v, wz):
         """Body twist -> (left, right) wheel angular speeds."""
@@ -388,7 +413,7 @@ class WheelOdometry:
 
     def __init__(self, kinematics, ticks_per_rev):
         self.kin = kinematics
-        self.ticks_per_rev = ticks_per_rev
+        self.ticks_per_rev = require_positive("ticks_per_revolution", ticks_per_rev)
         self.x = self.y = self.yaw = 0.0
         self.wheel_angle = [0.0, 0.0]
         self._last_ticks = None

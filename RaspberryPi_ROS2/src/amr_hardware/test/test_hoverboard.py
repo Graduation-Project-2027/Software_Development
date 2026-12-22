@@ -34,6 +34,13 @@ def test_estop_payload():
     assert hb.encode_estop(False) == b"\x00"
 
 
+def test_wheel_command_never_raises_on_bad_numbers():
+    # A NaN or inf used to raise inside the bridge's control timer and kill the node.
+    assert hb.encode_cmd(float("nan"), 10) == struct.pack("<hh", 0, 10)
+    assert hb.encode_cmd(float("inf"), float("-inf")) == struct.pack("<hh", 0, 0)
+    assert hb.encode_cmd(1e9, -1e9) == struct.pack("<hh", hb.INT16_MAX, hb.INT16_MIN)
+
+
 def test_body_cmd_payload_rejects_unknown_values():
     # Bytes 0-1 stay what older BODY firmware reads (it ignores the rest of the frame).
     assert hb.encode_body_cmd(hb.LIGHT_MOVING, hb.BUZZER_SLOW)[:2] == b"\x01\x01"
@@ -80,6 +87,24 @@ def test_decode_safety_status_matches_the_firmware_layout():
     assert s.cause == hb.CAUSE_BUTTON and s.heartbeat == 42
     s = hb.decode_safety_status(bytes([0x02, 0]))
     assert s.hoverboard_power and not s.estop_active and s.cause == hb.CAUSE_NONE
+
+
+def test_relay_fault_is_bit_3_and_does_not_disturb_the_cause():
+    s = hb.decode_safety_status(bytes([0x01 | 0x08 | (hb.CAUSE_HOST_TIMEOUT << 4), 1]))
+    assert s.relay_fault and s.estop_active and s.cause == hb.CAUSE_HOST_TIMEOUT
+    assert not hb.decode_safety_status(bytes([0x77, 1])).relay_fault
+
+
+@pytest.mark.parametrize("online,active,requested,required,blocked", [
+    (True, False, False, True, False),    # normal driving
+    (True, True, False, True, True),      # e-stop latched
+    (True, False, True, True, True),      # e-stop requested, not confirmed yet
+    (False, False, False, True, True),    # controller silent or never seen
+    (False, False, False, False, False),  # bench setting
+    (False, False, True, False, True),    # bench setting still honours an e-stop request
+])
+def test_wheels_blocked(online, active, requested, required, blocked):
+    assert hb.wheels_blocked(online, active, requested, required) is blocked
 
 
 def test_short_frames_raise_struct_error():
@@ -200,10 +225,10 @@ def test_protocol_matches_the_dbc():
 
     raw = db.encode_message("SAFETY_STATUS", {
         "estop_active": 1, "hoverboard_power": 0, "button_pressed": 1,
-        "estop_cause": "button", "heartbeat": 17})
+        "relay_fault": 1, "estop_cause": "button", "heartbeat": 17})
     safety = hb.decode_safety_status(raw)
     assert safety.estop_active and safety.button_pressed and not safety.hoverboard_power
-    assert safety.cause == hb.CAUSE_BUTTON and safety.heartbeat == 17
+    assert safety.relay_fault and safety.cause == hb.CAUSE_BUTTON and safety.heartbeat == 17
 
 
 def test_lift_cmd_payload():
@@ -337,3 +362,60 @@ def test_imu_frames_match_the_dbc():
     m = asm.feed(hb.IMU_MAG_ID, db.encode_message(
         "IMU_MAG", {"mag_x": 21.5, "mag_y": -3.2, "mag_z": -40.0, "counter_low": 9}), 0)
     assert m.field == pytest.approx((21.5e-6, -3.2e-6, -40e-6))
+
+
+def test_require_positive_rejects_values_that_would_crash_or_reverse():
+    assert hb.require_positive("rate", 50.0) == 50.0
+    assert hb.require_positive("board_id", 1) == 1
+    for bad in (0, 0.0, -150.0, math.nan, math.inf, None, "x"):
+        with pytest.raises(ValueError, match="max_wheel_rpm"):
+            hb.require_positive("max_wheel_rpm", bad)
+
+
+def test_kinematics_and_odometry_refuse_bad_geometry():
+    with pytest.raises(ValueError, match="wheel_radius"):
+        hb.DiffDriveKinematics(0.0, 0.5)
+    with pytest.raises(ValueError, match="wheel_separation"):
+        hb.DiffDriveKinematics(0.08, -0.5)
+    with pytest.raises(ValueError, match="ticks_per_revolution"):
+        hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 0)
+
+
+def test_odometry_same_frame_twice_and_a_skipped_frame():
+    # The bridge passes the frame arrival time, so a timer step that sees the same frame again
+    # adds nothing, and one that missed a frame integrates both steps over the right interval.
+    odo = hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 90.0)
+    rpm = (100.0, 100.0)                          # 150 ticks/s at 90 ticks per revolution
+    assert odo.update((0, 0), rpm, 1.00)
+    assert odo.update((3, 3), rpm, 1.02)
+    assert odo.update((3, 3), rpm, 1.02)          # same frame again
+    assert odo.update((9, 9), rpm, 1.06)          # one frame skipped
+    assert odo.x == pytest.approx(9 * 2 * math.pi * 0.08 / 90.0)
+
+
+def test_odometry_counts_through_the_int32_wrap():
+    odo = hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 90.0)
+    rpm = (100.0, 100.0)
+    assert odo.update((2147483646, 2147483646), rpm, 0.0)
+    assert odo.update((-2147483647, -2147483647), rpm, 0.02)   # +3 ticks across the wrap
+    assert odo.x == pytest.approx(3 * 2 * math.pi * 0.08 / 90.0)
+
+
+def test_rpm_conversions_round_trip():
+    assert hb.rpm_to_rad_s(60.0) == pytest.approx(2 * math.pi)
+    assert hb.rad_s_to_rpm(hb.rpm_to_rad_s(-123.4)) == pytest.approx(-123.4)
+
+
+def test_lift_and_imu_commands_clamp_their_arguments():
+    assert hb.encode_lift_cmd(hb.LIFT_GOTO, -0.1) == struct.pack("<BH", hb.LIFT_GOTO, 0)
+    assert hb.encode_lift_cmd(hb.LIFT_GOTO, 10.0) == struct.pack("<BH", hb.LIFT_GOTO, 0xFFFF)
+    assert hb.encode_imu_cmd(hb.IMU_CMD_MAG_CAL, -5) == bytes([hb.IMU_CMD_MAG_CAL, 0])
+
+
+def test_imu_short_frames_raise_what_the_bridge_catches():
+    asm = hb.ImuAssembler()
+    with pytest.raises(struct.error):
+        asm.feed(hb.IMU_QUAT_ID, bytes(6), 0.0)
+    with pytest.raises((struct.error, IndexError)):
+        asm.feed(hb.IMU_GYRO_ID, bytes(6), 0.0)      # counter bytes missing
+    assert asm.feed(0x2A7, bytes(8), 0.0) is None    # not an IMU data frame

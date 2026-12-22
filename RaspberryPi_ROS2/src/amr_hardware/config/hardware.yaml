@@ -24,7 +24,7 @@
     flip_x_axis: false
 
 # ── CAN bridge: hoverboard drive board, STM32F411 body controller (e-stop, lights, buzzer, lift)
-# and the IMU. The MPU9250 is read and filtered on a microcontroller (the body controller for now)
+# and the IMU. The MPU9250 is read and filtered on a microcontroller (body controller or Bluepill node)
 # and arrives as frames 0x2A0-0x2A3; its gyro bias, magnetometer calibration and axes are set in
 # that firmware's config.h, not here.
 can_bridge:
@@ -42,10 +42,12 @@ can_bridge:
     status_timeout: 0.5            # [s] without a status frame -> board reported offline
     feedback_timeout: 0.25         # [s] without odometry/motion frames -> twist 0, odometry re-baselined
     indicator_timeout: 1.0         # [s] without an /indicator message -> stack light back to idle
+    require_estop_controller: true # 0 rpm while the e-stop controller (STM32 box) is silent. false only for
+                                   # bench tests with the wheels off the ground: the button does nothing then
     travel_buzzer: false           # true: one short beep per second whenever the wheels are commanded
     release_host_timeout_on_start: true   # clear the controller's host-watchdog latch when the stack starts
                                           # (a pressed button or a requested e-stop always stays latched)
     rate: 50.0                     # [Hz] wheel commands + odometry
-    status_rate: 10.0              # [Hz] hoverboard/status and estop/status
+    status_rate: 10.0              # [Hz] hoverboard/status, estop/status and lift/status
     odom_frame: odom
     base_frame: base_footprint

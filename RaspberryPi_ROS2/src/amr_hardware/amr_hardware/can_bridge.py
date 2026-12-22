@@ -5,8 +5,8 @@ Owns the robot's CAN bus (one process for every CAN device):
     hub motors of the differential drive on the centre axle;
   * STM32F411 body controller: e-stop authority (its relay switches the hoverboard
     board's power), stack light and buzzer. The lift frames belong in this node too;
-  * IMU frames 0x2A0-0x2A3 (MPU9250, orientation filtered on the microcontroller). The body
-    controller sends them for now; a separate IMU node will send the same frames later.
+  * IMU frames 0x2A0-0x2A3 (MPU9250, orientation filtered on the microcontroller), sent by the
+    body controller or the Bluepill IMU node: the same frames either way, only one may send them.
 
 Subscribes:  cmd_vel            geometry_msgs/Twist (linear.x, angular.z; linear.y is ignored)
              indicator          amr_interfaces/Indicator (stack light, buzzer and NeoPixel lights request)
@@ -20,6 +20,7 @@ Publishes:   odom               nav_msgs/Odometry (wheel odometry, no TF)
              imu/mag            sensor_msgs/MagneticField (calibrated in the firmware) [T]
 Services:    estop              std_srvs/SetBool (true = latch e-stop, false = request release)
              lift/home          std_srvs/Trigger (home the lift on its limit switches; clears a lift fault)
+             imu/calibrate_gyro std_srvs/Trigger (IMU_CMD: measure the gyro bias again, robot still)
 """
 
 import math
@@ -65,10 +66,12 @@ TWIST_COVARIANCE = _diagonal([0.0025, 0.0025, 1e3, 1e3, 1e3, 0.01])
 
 # IMU. Roll and pitch are held to gravity; yaw comes from the integrated gyro and drifts, so its
 # variance is large and the EKF takes the yaw rate instead (amr_bringup/config/ekf.yaml).
-IMU_ORIENTATION_COVARIANCE = [0.0025, 0, 0, 0, 0.0025, 0, 0, 0, 1.0]
-IMU_GYRO_COVARIANCE = [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]
-IMU_ACCEL_COVARIANCE = [0.04, 0, 0, 0, 0.04, 0, 0, 0, 0.04]
-MAG_COVARIANCE = [1e-12, 0, 0, 0, 1e-12, 0, 0, 0, 1e-12]
+# Every element a float: with field checks on (ROS_PYTHON_CHECK_FIELDS=1) the generated setter of a
+# float64[9] field rejects a list holding an int 0, and the IMU callback would raise on every sample.
+IMU_ORIENTATION_COVARIANCE = [0.0025, 0.0, 0.0, 0.0, 0.0025, 0.0, 0.0, 0.0, 1.0]
+IMU_GYRO_COVARIANCE = [1e-4, 0.0, 0.0, 0.0, 1e-4, 0.0, 0.0, 0.0, 1e-4]
+IMU_ACCEL_COVARIANCE = [0.04, 0.0, 0.0, 0.0, 0.04, 0.0, 0.0, 0.0, 0.04]
+MAG_COVARIANCE = [1e-12, 0.0, 0.0, 0.0, 1e-12, 0.0, 0.0, 0.0, 1e-12]
 
 
 def _stamp(seconds):
@@ -111,6 +114,7 @@ class CanBridge(Node):
         self.feedback_timeout = param("feedback_timeout", 0.25)
         self.indicator_timeout = param("indicator_timeout", 1.0)
         self.travel_buzzer = param("travel_buzzer", False)
+        self.require_controller = param("require_estop_controller", True)
         self.release_host_timeout = param("release_host_timeout_on_start", True)
         self.odom_frame = param("odom_frame", "odom")
         self.base_frame = param("base_frame", "base_footprint")
@@ -119,6 +123,15 @@ class CanBridge(Node):
         self.imu = hb.ImuAssembler(param("imu_send_divider", 2))
         rate = param("rate", 50.0)
         status_rate = param("status_rate", 10.0)
+        # Refuse to start on values that would crash a timer or drive the wheels wrongly
+        # (a negative max_wheel_rpm reverses every command). The kinematics check their own.
+        for name, value in (("max_wheel_rpm", self.max_rpm), ("cmd_vel_timeout", self.cmd_timeout),
+                            ("status_timeout", self.status_timeout),
+                            ("feedback_timeout", self.feedback_timeout),
+                            ("indicator_timeout", self.indicator_timeout),
+                            ("imu_timeout", self.imu_timeout), ("rate", rate),
+                            ("status_rate", status_rate)):
+            hb.require_positive(name, value)
 
         self._lock = threading.Lock()
         self._cmd = (0.0, 0.0)
@@ -270,7 +283,8 @@ class CanBridge(Node):
             log.warning("No IMU frames (0x2A0-0x2A3) on the bus: /imu/data is not published. "
                         "Type 'imu' in the body controller console")
         elif state == "lost":
-            log.warning(f"IMU frames stopped ({self.imu.samples} samples so far)")
+            log.warning(f"IMU frames stopped ({self.imu.samples} samples so far, "
+                        f"{self.imu.skipped} incomplete sets, {self.imu.gaps} gaps)")
         elif state == "calibrating":
             log.info("IMU found, measuring its gyro bias: keep the robot still")
         else:
@@ -297,8 +311,16 @@ class CanBridge(Node):
 
     # ── ROS callbacks ────────────────────────────────────────────────
     def _on_cmd_vel(self, msg):
+        v, wz = msg.linear.x, msg.angular.z
+        if not (math.isfinite(v) and math.isfinite(wz)):
+            # A NaN or inf would crash the control timer (int() of it) or reach the wheels.
+            # Treat it as a stop command and say so.
+            self.get_logger().error(
+                f"Ignoring cmd_vel with a non-finite value (linear.x={v}, angular.z={wz}): stopping",
+                throttle_duration_sec=2.0)
+            v, wz = 0.0, 0.0
         with self._lock:
-            self._cmd = (msg.linear.x, msg.angular.z)
+            self._cmd = (v, wz)
             self._cmd_time = time.monotonic()
 
     def _on_indicator(self, msg):
@@ -332,7 +354,8 @@ class CanBridge(Node):
     def _on_estop(self, request, response):
         now = time.monotonic()
         with self._lock:
-            self._estop_requested = request.data
+            if request.data:
+                self._estop_requested = True   # stop at once, even if the CAN send below fails
             button = self._safety_online(now) and self._safety.button_pressed
         if not request.data and button:
             response.success = False
@@ -340,6 +363,11 @@ class CanBridge(Node):
             self.get_logger().warning(response.message)
             return response
         response.success = self._send(hb.ESTOP_ID, hb.encode_estop(request.data))
+        if response.success and not request.data:
+            # Only a release that went out clears our own request; a refused or failed one
+            # leaves the wheels at 0.
+            with self._lock:
+                self._estop_requested = False
         if not response.success:
             response.message = "CAN send failed"
         elif request.data:
@@ -354,16 +382,19 @@ class CanBridge(Node):
         now = time.monotonic()
         b = self.board
         with self._lock:
-            safety_stop = self._safety_online(now) and self._safety.estop_active
+            online = self._safety_online(now)
+            blocked = hb.wheels_blocked(online, online and self._safety.estop_active,
+                                        self._estop_requested, self.require_controller)
             fresh = now - self._cmd_time < self.cmd_timeout
             # While e-stopped the wheels get 0 rpm, so release never resumes a stale command.
-            v, wz = self._cmd if fresh and not (self._estop_requested or safety_stop) else (0.0, 0.0)
+            v, wz = self._cmd if fresh and not blocked else (0.0, 0.0)
             ticks = b.ticks if self._fresh(b.ticks_time, now, self.feedback_timeout) else None
+            ticks_time = b.ticks_time
             # A board that stopped reporting (power cut) must not leave its last speed in /odom.
             rpm = b.rpm if self._fresh(b.motion_time, now, self.feedback_timeout) else (0, 0)
 
         self._send_wheel_command(v, wz)
-        self._publish_odometry(ticks, rpm, now)
+        self._publish_odometry(ticks, ticks_time, rpm, now)
 
     def _send_wheel_command(self, v, wz):
         rpm = [hb.rad_s_to_rpm(w) for w in self.kin.inverse(v, wz)]
@@ -374,13 +405,16 @@ class CanBridge(Node):
         self._moving = max(abs(r) for r in rpm) > MOVING_RPM
         self._send(hb.cmd_id(self.board.node_id), hb.encode_cmd(rpm[0], rpm[1]))
 
-    def _publish_odometry(self, ticks, rpm, now):
+    def _publish_odometry(self, ticks, ticks_time, rpm, now):
         odo = self.odometry
         if ticks is None:
             # Board silent (unpowered by the e-stop relay, or unplugged): its counters restart
             # at 0, so the next sample only sets the baseline. The pose is held, the twist is 0.
             odo.reset_baseline()
-        elif not odo.update(ticks, rpm, now):
+        # ticks_time is when the frame arrived, not when this timer ran: the timer and the 50 Hz
+        # frames drift against each other, so a step may see the same frame twice or skip one,
+        # and only the arrival times give the right interval for the jump check.
+        elif not odo.update(ticks, rpm, ticks_time):
             self.get_logger().warning(
                 "Hall tick jump (board restarted?), re-baselining odometry",
                 throttle_duration_sec=2.0)
@@ -471,23 +505,34 @@ class CanBridge(Node):
             msg.button_pressed = safety.button_pressed
             msg.cause = safety.cause
             msg.heartbeat = safety.heartbeat
+            msg.relay_fault = safety.relay_fault
         self.safety_pub.publish(msg)
 
         if safety_online and not self._startup_checked:
             self._startup_checked = True
             # The controller trips its host watchdog whenever this bridge is not running.
             # Starting the stack is the operator's deliberate act, so clear that latch;
-            # a button or a requested e-stop stays latched.
-            if (self.release_host_timeout and safety.estop_active
+            # a button or a requested e-stop (ours included) stays latched.
+            if (self.release_host_timeout and safety.estop_active and not estop_requested
                     and safety.cause == hb.CAUSE_HOST_TIMEOUT and not safety.button_pressed):
                 if self._send(hb.ESTOP_ID, hb.encode_estop(False)):
                     self.get_logger().info(
                         "Controller was latched by its host watchdog (stack was not running): released")
+                else:
+                    self._startup_checked = False   # CAN send failed: try again on the next status
 
         if not safety_online:
             self.get_logger().warning(
                 "No status from the e-stop controller (STM32F411, frame 0x011): "
-                "only the hoverboard's own e-stop is available", throttle_duration_sec=30.0)
+                + ("the wheels stay at 0 rpm until it answers (require_estop_controller)"
+                   if self.require_controller else
+                   "DRIVING WITHOUT IT, the e-stop button does nothing (require_estop_controller: false)"),
+                throttle_duration_sec=30.0 if self.require_controller else 5.0)
+        elif safety.relay_fault:
+            self.get_logger().error(
+                "E-STOP RELAY FAULT: the relay was opened but the hoverboard keeps running. The e-stop can only "
+                "brake, not cut the power. Pull the battery plug and check the relay and RJ45 pin 3",
+                throttle_duration_sec=5.0)
         estop = (safety.estop_active if safety_online else estop_requested)
         if estop != self._estop_logged:
             if estop:
@@ -576,6 +621,10 @@ def main(args=None):
     rclpy.init(args=args)
     try:
         node = CanBridge()
+    except ValueError as e:
+        rclpy.logging.get_logger("can_bridge").fatal(f"Bad configuration: {e} (config/hardware.yaml)")
+        rclpy.try_shutdown()
+        raise SystemExit(1)
     except (OSError, can.CanError) as e:
         rclpy.logging.get_logger("can_bridge").fatal(
             f"Cannot open the CAN interface: {e}. See docs/hardware.md (CAN bus).")
