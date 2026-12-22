@@ -13,6 +13,7 @@ function lampState(ms, online) {
   if (!online) return { red: "off", amber: "off", green: "off", text: "No robot" };
   if (ms.state === "ERROR" && !isTaskFault(ms)) return { red: "blink", amber: "off", green: "off", text: "E-stop latched" };
   if (ms.state === "ERROR") return { red: "on", amber: "off", green: "off", text: "Fault" };
+  if (ms.state === "WAITING") return { red: "off", amber: "off", green: "off", text: "No data" };
   if (ms.state === "PAUSED" || ms.fleet?.held) return { red: "off", amber: "on", green: "off", text: "Paused" };
   if (MOVING.has(ms.state)) return { red: "off", amber: "blink", green: "on", text: "Moving" };
   return { red: "off", amber: "off", green: "on", text: "Idle" };

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { Box, Grid2x2, Route, Spline, Tag, Waypoints, FlaskConical, RefreshCw, Download, TriangleAlert, House, PencilLine } from "lucide-react";
 import { Button, IconButton, Segmented } from "../ui";
 import PanelTabs from "../PanelTabs";
+import PartBoundary from "../PartBoundary";
 import EventLog from "../EventLog";
 import FleetTopBar from "./FleetTopBar";
 import { FleetStatusBar } from "../StatusBar";
@@ -362,7 +363,7 @@ export default function FleetShell({ fleet, workspace, onWorkspace, consoleLabel
     const onKey = (e) => {
       if (e.target.closest?.("input, textarea, select")) return;
       if (e.key === "Escape") endDraw();
-      else if (e.key === "Enter") finishDraw(false);
+      else if (e.key === "Enter") { if (!e.target.closest?.("button, a")) finishDraw(false); } // Enter on Cancel must cancel
       else if (e.key === "Backspace") { e.preventDefault(); undoPoint(); }
     };
     window.addEventListener("keydown", onKey);
@@ -412,6 +413,7 @@ export default function FleetShell({ fleet, workspace, onWorkspace, consoleLabel
 
   const stage = (
     <div className="stage__map scene3d" ref={stageRef}>
+      <PartBoundary name="The 3D floor" className="notice">
       <Suspense fallback={<div className="scene3d__loading" role="status">Loading the 3D floor…</div>}>
       <FleetScene
         grid={editor ? editor.grid : fleet.floor.grid}
@@ -440,6 +442,7 @@ export default function FleetShell({ fleet, workspace, onWorkspace, consoleLabel
         layers={layers}
       />
       </Suspense>
+      </PartBoundary>
       <div className="scene3d__tools">
         <div className="scene3d__view">
           <Segmented size="sm" value={view} onValueChange={(v) => !draft && !editor && setView(v)} aria-label="Camera"

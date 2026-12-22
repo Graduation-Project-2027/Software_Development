@@ -97,10 +97,11 @@ export function Segmented({ value, onValueChange, options, "aria-label": ariaLab
 }
 
 /* ── Slider ─────────────────────────────────────────────────────────── */
-export function Slider({ value, onValueChange, onValueCommit, min, max, step, "aria-label": ariaLabel }) {
+export function Slider({ value, onValueChange, onValueCommit, min, max, step, disabled, "aria-label": ariaLabel }) {
   return (
     <RSlider.Root
       className="slider"
+      disabled={disabled}
       value={[value]}
       min={min}
       max={max}

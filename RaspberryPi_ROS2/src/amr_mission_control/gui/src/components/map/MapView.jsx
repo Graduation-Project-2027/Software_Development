@@ -16,7 +16,7 @@ import { laneGeometry, smoothPolyline, DEFAULT_RADIUS } from "../../lib/lanes";
 import { paintStroke, PAINT_VALUES } from "../../lib/edit";
 import { RACK_SIDE, fmt } from "../../lib/geometry";
 import { stateMeta } from "../../lib/mission";
-import { IconButton, Button } from "../ui";
+import { IconButton, Button, ConfirmDialog } from "../ui";
 import LayersMenu from "./LayersMenu";
 import {
   C, drawRaster, drawGrid, drawLaneNetwork, drawLaneDraft, drawPlan, drawDock, drawSite, drawPoints,
@@ -61,6 +61,7 @@ function MapView({
   const pointers = useRef(new Map());
   const gesture = useRef(null);
   const space = useRef(false);
+  const placedAt = useRef(-Infinity); // when a click last finished a pick or a lane
   const scaleBarRef = useRef(null);
   const scaleLabelRef = useRef(null);
   const coordRef = useRef(null);
@@ -399,6 +400,7 @@ function MapView({
       const dx = p.px - g.start.px, dy = p.py - g.start.py;
       const yaw = Math.hypot(dx, dy) > 10 ? Math.atan2(-dy, dx) : 0;
       pickArrow.current = null;
+      placedAt.current = performance.now();
       pick?.onPick({ x: g.start.x, y: g.start.y, yaw });
       return;
     }
@@ -421,11 +423,16 @@ function MapView({
   };
 
   const canSend = !offline && !editor && stackMode !== "mapping";
+  const [goTo, setGoTo] = useState(null);   // double-clicked point, waiting for the operator to confirm
+  const canDrive = canSend && missionState.state !== "ERROR";
   const onDoubleClick = (e) => {
-    if (laneDraft) { onFinishLane?.(); return; }
-    if (pick || !canSend) return;
+    if (laneDraft) { placedAt.current = performance.now(); onFinishLane?.(); return; }
+    // An e-stopped or failed robot would only queue the drive and run it later.
+    if (pick || !canDrive) return;
+    // The second click of a pick or a lane's last point must not send the robot there.
+    if (performance.now() - placedAt.current < 1000) return;
     const p = toWorld(e.clientX, e.clientY);
-    sendCommand({ action: "navigate_to", x: p.x, y: p.y, yaw: 0, name: `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})` });
+    setGoTo({ x: p.x, y: p.y, name: `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})` });
   };
 
   const onContextMenu = (e) => {
@@ -569,6 +576,16 @@ function MapView({
         <span className="map__coords" ref={coordRef} />
         <span className="map__scale"><i ref={scaleBarRef} /><span ref={scaleLabelRef} /></span>
       </div>
+
+      <ConfirmDialog
+        open={!!goTo && canDrive}
+        onOpenChange={(open) => { if (!open) setGoTo(null); }}
+        title="Drive to this point?"
+        body={goTo ? `The robot drives to ${goTo.name}. Check that the way is clear.` : ""}
+        confirmLabel="Drive"
+        tone="primary"
+        onConfirm={() => { if (goTo) sendCommand({ action: "navigate_to", x: goTo.x, y: goTo.y, yaw: 0, name: goTo.name }); }}
+      />
 
       {children}
     </section>

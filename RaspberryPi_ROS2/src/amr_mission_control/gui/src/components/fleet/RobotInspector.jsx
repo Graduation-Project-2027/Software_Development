@@ -3,7 +3,7 @@ import { Crosshair, SquareTerminal, Pause, Play, Square, House, OctagonX, Shield
 import { Button, Slider, Tip, ConfirmDialog, Sun, Select } from "../ui";
 import { RobotGlyph } from "./common";
 import { robotLine, robotState, robotTone } from "../../lib/fleetStatus";
-import { stateMeta, taskTitle, taskKind } from "../../lib/mission";
+import { stateMeta, taskTitle, taskKind, isTaskFault } from "../../lib/mission";
 import { ROBOT_ID_RE, ROBOT_ID_HINT } from "../../lib/fleetClient";
 import { fmt, rad2deg } from "../../lib/geometry";
 import { useToast } from "../../lib/toast";
@@ -37,7 +37,7 @@ function Settings({ robot, robots, fleet }) {
     const body = {};
     changed.forEach((k) => {
       body[k] = k === "domain_id" ? (form[k] === "" || form[k] == null ? null : Number(form[k]))
-        : k === "priority" ? Number(form[k]) : k === "max_speed" ? Number(form[k]) : form[k];
+        : k === "priority" ? Math.max(-9, Math.min(9, Math.round(Number(form[k]) || 0))) : k === "max_speed" ? Number(form[k]) : form[k];
     });
     setBusy(true);
     setError(null);
@@ -79,7 +79,7 @@ function Settings({ robot, robots, fleet }) {
         <label className="field">
           <span className="field__label">Traffic priority</span>
           <input className="input num" type="number" min={-9} max={9} step={1} value={form.priority ?? 0}
-            onChange={(e) => set("priority")(e.target.value === "" ? 0 : Math.max(-9, Math.min(9, Math.round(+e.target.value))))} />
+            onChange={(e) => set("priority")(e.target.value)} />
         </label>
         <label className="field">
           <span className="field__label">ROS domain</span>
@@ -156,7 +156,7 @@ function StartStack({ robot, fleet }) {
 
 function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOpenConsole, onSetup, onDeploy }) {
   const toast = useToast();
-  const [confirm, setConfirm] = useState(null);
+  const [confirm, setConfirm] = useState(null); // { kind, key }: the robot it was asked about
   if (!robot) {
     return (
       <div className="panel">
@@ -171,6 +171,9 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
   const send = (cmd) => fleet.act((c) => c.command(robot.key, cmd)).catch((e) => toast({ title: "Command not sent", body: e.message, tone: "error" }));
   const paused = m.state === "PAUSED";
   const faulted = m.state === "ERROR";
+  const taskFault = isTaskFault(m);
+  const ask = (kind) => setConfirm({ kind, key: robot.key });
+  const asking = (kind) => confirm?.kind === kind && confirm.key === robot.key;
   const pose = m.pose;
 
   if (!robot.adopted) {
@@ -211,6 +214,12 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
             Held by fleet traffic for <b>{robot.hold.by_label}</b> ({robot.hold.reason}), {since(robot.hold.since)}. It continues the same task once the way is clear.
           </p>
         )}
+        {robot.lost && (
+          <>
+            <p className="holdnote">The other robots keep clear of where {robot.label} was last seen ({since(robot.lost.since)} ago). That ends when it reconnects.</p>
+            <Button size="sm" variant="secondary" onClick={() => ask("clear-obstacle")}>Clear its position</Button>
+          </>
+        )}
         {m.task && (
           <div className="meter meter--labelled" aria-label={`${taskKind(m.task)} ${taskTitle(m.task)}`}>
             <div className="meter__bar"><i style={{ transform: `scaleX(${m.progress || 0})` }} /></div>
@@ -243,30 +252,31 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
           <Button icon={House} size="sm" variant="secondary" disabled={!linked || faulted} onClick={() => send({ action: "return_to_dock" })}>Dock</Button>
         </div>
         <div className="ractions__row">
-          {faulted ? (
-            <Button icon={ShieldCheck} size="sm" variant="secondary" onClick={() => setConfirm("release")}>Release E-stop</Button>
-          ) : (
-            <Tip label={linked ? `Emergency stop ${robot.label} only` : "No rosbridge link"}>
-              <span className="tipwrap"><Button icon={OctagonX} size="sm" variant="danger-quiet" disabled={!linked} onClick={() => send({ action: "estop" })}>E-stop {robot.label}</Button></span>
-            </Tip>
+          {faulted && (
+            <Button icon={ShieldCheck} size="sm" variant="secondary" disabled={!linked}
+              onClick={() => (taskFault ? send({ action: "estop_release" }) : ask("release"))}>{taskFault ? "Clear fault" : "Release E-stop"}</Button>
           )}
+          {/* Kept in a fault too: after a failed task the robot can still be driven. */}
+          <Tip label={linked ? `Emergency stop ${robot.label} only` : "No rosbridge link"}>
+            <span className="tipwrap"><Button icon={OctagonX} size="sm" variant="danger-quiet" disabled={!linked} onClick={() => send({ action: "estop" })}>E-stop {robot.label}</Button></span>
+          </Tip>
         </div>
       </section>
 
       <Settings robot={robot} robots={robots} fleet={fleet} />
 
       <section className="danger-zone">
-        {robot.stack?.running && <Button icon={Power} size="sm" variant="ghost" onClick={() => setConfirm("stop-stack")}>Stop stack</Button>}
+        {robot.stack?.running && <Button icon={Power} size="sm" variant="ghost" onClick={() => ask("stop-stack")}>Stop stack</Button>}
         <Tip label={robot.stack?.running ? "Stop the stack first: deploying restarts the launcher" : "Upload this workspace to the robot, build it and restart its launcher"}>
           <span className="tipwrap">
-            <Button icon={PackageOpen} size="sm" variant="ghost" disabled={robot.stack?.running} onClick={() => setConfirm("deploy")}>Deploy code</Button>
+            <Button icon={PackageOpen} size="sm" variant="ghost" disabled={robot.stack?.running} onClick={() => ask("deploy")}>Deploy code</Button>
           </span>
         </Tip>
-        <Button icon={LogOut} size="sm" variant="ghost" onClick={() => setConfirm("release-fleet")}>Remove from fleet</Button>
+        <Button icon={LogOut} size="sm" variant="ghost" onClick={() => ask("release-fleet")}>Remove from fleet</Button>
       </section>
 
       <ConfirmDialog
-        open={confirm === "release"}
+        open={asking("release")}
         onOpenChange={(o) => !o && setConfirm(null)}
         tone="primary"
         title={`Release ${robot.label}'s emergency stop?`}
@@ -275,7 +285,16 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
         onConfirm={() => send({ action: "estop_release" })}
       />
       <ConfirmDialog
-        open={confirm === "deploy"}
+        open={asking("clear-obstacle") && !!robot.lost}
+        onOpenChange={(o) => !o && setConfirm(null)}
+        title={`Is ${robot.label} really gone from there?`}
+        body={`The other robots will drive through the spot where ${robot.label} was last seen. If it is still standing there, they can run into it.`}
+        confirmLabel={`Clear ${robot.label}'s position`}
+        onConfirm={() => fleet.act((c) => c.clearObstacle(robot.key)).then(() => toast({ title: `${robot.label}'s last position is clear` }))
+          .catch((e) => toast({ title: "Not cleared", body: e.message, tone: "error" }))}
+      />
+      <ConfirmDialog
+        open={asking("deploy")}
         onOpenChange={(o) => !o && setConfirm(null)}
         tone="primary"
         title={`Deploy the code to ${robot.label}?`}
@@ -284,7 +303,7 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
         onConfirm={() => onDeploy?.(robot)}
       />
       <ConfirmDialog
-        open={confirm === "stop-stack"}
+        open={asking("stop-stack")}
         onOpenChange={(o) => !o && setConfirm(null)}
         title={`Stop ${robot.label}'s stack?`}
         body="Navigation, the mission manager and rosbridge shut down on the robot. Any running task is cancelled."
@@ -292,12 +311,13 @@ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOp
         onConfirm={() => fleet.act((c) => c.stopStack(robot.key)).catch((e) => toast({ title: "Stack not stopped", body: e.message, tone: "error" }))}
       />
       <ConfirmDialog
-        open={confirm === "release-fleet"}
+        open={asking("release-fleet")}
         onOpenChange={(o) => !o && setConfirm(null)}
         title={`Remove ${robot.label} from the fleet?`}
         body="The laptop stops managing it: no traffic holds, no shared layout, and the other robots stop seeing it on /fleet/peers. It keeps its settings and can be added again."
         confirmLabel="Remove"
-        onConfirm={() => fleet.act((c) => c.release(robot.key)).then(() => toast({ title: `${robot.label} left the fleet` }))}
+        onConfirm={() => fleet.act((c) => c.release(robot.key)).then(() => toast({ title: `${robot.label} left the fleet` }))
+          .catch((e) => toast({ title: "Not removed", body: e.message, tone: "error" }))}
       />
     </div>
   );

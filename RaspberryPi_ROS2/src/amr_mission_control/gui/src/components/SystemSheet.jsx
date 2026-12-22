@@ -57,6 +57,7 @@ export default function SystemSheet({ open, onOpenChange, stack, prefs, setPrefs
   const [map, setMap] = useState("");
   const [target, setTarget] = useState(prefs.target);
   const [confirmStop, setConfirmStop] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
 
   const chosenMap = usable.some((m) => m.name === map) ? map : (library.default && usable.some((m) => m.name === library.default) ? library.default : usable[0]?.name || "");
   // Opening the sheet shows what is running; edits then describe the restart.
@@ -187,7 +188,7 @@ export default function SystemSheet({ open, onOpenChange, stack, prefs, setPrefs
                     variant="primary"
                     icon={running ? RotateCw : Play}
                     disabled={!canLaunch || busy === "launch" || busy === "stop" || !status || status.stopping}
-                    onClick={go}
+                    onClick={() => (running ? setConfirmRestart(true) : go())}
                   >
                     {busy === "launch" ? (same ? "Restarting…" : "Launching…")
                       : status?.stopping ? "Stopping…"
@@ -204,6 +205,14 @@ export default function SystemSheet({ open, onOpenChange, stack, prefs, setPrefs
             </div>
           )}
 
+          <ConfirmDialog
+            open={confirmRestart}
+            onOpenChange={setConfirmRestart}
+            title="Restart the robot stack?"
+            body={`The robot stops, a running mission is cancelled and this screen disconnects for a moment.${status?.mode === "mapping" ? " Unsaved mapping progress is lost." : ""}`}
+            confirmLabel="Restart"
+            onConfirm={go}
+          />
           <ConfirmDialog
             open={confirmStop}
             onOpenChange={setConfirmStop}

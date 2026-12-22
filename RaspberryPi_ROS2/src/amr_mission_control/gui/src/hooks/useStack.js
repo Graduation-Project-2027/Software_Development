@@ -1,11 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { gridFromPGM, gridToPGM, cloneGrid, touch } from "../lib/grid";
 
+const NO_MAPS = { maps: [], default: null, in_use: null };
+
 /** Launcher status, map library and actions (HTTP or Preview, same API). */
 export function useStack(client) {
   const [status, setStatus] = useState(null);
   const [reachable, setReachable] = useState(null);
-  const [library, setLibrary] = useState({ maps: [], default: null, in_use: null });
+  const [library, setLibrary] = useState(NO_MAPS);
   const [busy, setBusy] = useState(null);
   const clientRef = useRef(client);
   clientRef.current = client;
@@ -15,10 +17,12 @@ export function useStack(client) {
     if (!c) return null;
     try {
       const s = await c.status();
+      if (c !== clientRef.current) return null; // late answer from the previous robot or Preview
       setStatus(s);
       setReachable(true);
       return s;
     } catch {
+      if (c !== clientRef.current) return null;
       setReachable(false);
       setStatus(null);
       return null;
@@ -28,15 +32,19 @@ export function useStack(client) {
   const refreshMaps = useCallback(async () => {
     const c = clientRef.current;
     if (!c) return;
-    try { setLibrary(await c.maps()); } catch { /* reported by status */ }
+    try {
+      const lib = await c.maps();
+      if (c === clientRef.current) setLibrary(lib);
+    } catch { /* reported by status */ }
   }, []);
 
   useEffect(() => {
+    setStatus(null);
+    setReachable(null);
+    setLibrary(NO_MAPS);
     if (!client) return undefined;
     let timer;
     let alive = true;
-    setStatus(null);
-    setReachable(null);
     const loop = async () => {
       const s = await poll();
       if (s) refreshMaps();
@@ -100,7 +108,14 @@ export function useStackLogs(client, enabled) {
     let timer;
     const loop = async () => {
       try {
-        const r = await client.logs(after.current);
+        let r = await client.logs(after.current);
+        if (!alive) return;
+        if (r.last < after.current) { // the launcher restarted: its numbering starts over
+          after.current = 0;
+          setLines([]);
+          r = await client.logs(0);
+          if (!alive) return;
+        }
         if (r.lines.length) {
           after.current = r.last;
           setLines((prev) => [...prev, ...r.lines].slice(-400));

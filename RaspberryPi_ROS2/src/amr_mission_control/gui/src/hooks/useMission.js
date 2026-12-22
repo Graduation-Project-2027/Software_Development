@@ -30,7 +30,7 @@ function usePreviewEngine(enabled, live, factory) {
     const e = factory ? factory() : new PreviewEngine(live);
     setEngine(e);
     const unsub = e.subscribe(setSnap);
-    return () => { unsub(); live.reset(); live.mapFile = null; };
+    return () => { unsub(); e.dispose?.(); live.reset(); live.mapFile = null; };
   }, [enabled, live, factory]);
 
   const send = useCallback((cmd) => engine?.send(cmd), [engine]);

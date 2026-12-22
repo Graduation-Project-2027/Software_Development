@@ -32,7 +32,13 @@ export function createHttpFleet() {
     url: FLEET_URL,
     state: () => call("/state"),
     getLayout: () => call("/layout"),
-    putLayout: (layout) => call("/layout", { method: "PUT", body: layout }),
+    putLayout: async (layout) => {
+      // The server replaces the whole layout: a list left out would be emptied on every robot.
+      if (![layout?.lanes, layout?.racks, layout?.drop_zones].every(Array.isArray)) {
+        throw new Error("The fleet layout hasn't loaded yet. Try again in a moment.");
+      }
+      return call("/layout", { method: "PUT", body: layout });
+    },
     importLayout: (key) => call(`/layout/import?robot=${enc(key)}`, { method: "POST" }),
     maps: () => call("/maps"),
     pgm: (name) => call(`/maps/${enc(name)}/pgm`, { raw: true }),
@@ -49,6 +55,7 @@ export function createHttpFleet() {
     adopt: (key) => call(`/robots/${enc(key)}/adopt`, { method: "POST" }),
     release: (key) => call(`/robots/${enc(key)}/release`, { method: "POST" }),
     forget: (key) => call(`/robots/${enc(key)}/forget`, { method: "POST" }),
+    clearObstacle: (key) => call(`/robots/${enc(key)}/clear_obstacle`, { method: "POST" }),
     settings: (key, body) => call(`/robots/${enc(key)}/settings`, { method: "POST", body }),
     launch: (key, map, target = "real") => call(`/robots/${enc(key)}/launch?map=${enc(map)}&target=${enc(target)}`, { method: "POST" }),
     stopStack: (key) => call(`/robots/${enc(key)}/stop`, { method: "POST" }),

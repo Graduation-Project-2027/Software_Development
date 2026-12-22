@@ -32,6 +32,7 @@ HTTP API (CORS-open, JSON) on port 8090 ($AMR_FLEET_PORT):
     POST /api/fleet/robots/add?host=IP[&port=8088]
     POST /api/fleet/robots/KEY/adopt | release | forget
     POST /api/fleet/robots/KEY/settings         body: settings JSON
+    POST /api/fleet/robots/KEY/clear_obstacle   a robot that dropped off: its last position is free
     POST /api/fleet/robots/KEY/command          body: mission command JSON
     POST /api/fleet/robots/KEY/launch?map=NAME[&target=real|sim]   start navigation
     POST /api/fleet/robots/KEY/stop             stop the robot's stack
@@ -53,12 +54,14 @@ Anything else is served from gui/dist when it has been built.
 """
 
 import base64
+import http.client
 import json
 import math
 import os
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -81,6 +84,8 @@ MANAGER = socket.gethostname()
 
 BEACON_LOST = 4.0          # s without a beacon before a robot reads as lost
 HEARTBEAT_TTL = 2.0        # s a robot keeps driving without hearing from us
+SEND_TIMEOUT = 0.5         # s one robot's full socket may delay a send (well under the TTL)
+LINK_SILENCE = 8.0         # s without a byte from rosbridge (pings included) before relinking
 TICK = 0.2                 # traffic controller period
 LOOKAHEAD_T = 5.0          # s of path a driving robot claims ...
 LOOKAHEAD_MIN, LOOKAHEAD_MAX = 1.2, 4.0   # ... clamped to these metres
@@ -88,6 +93,7 @@ CLEARANCE = 0.15           # m kept between claimed footprints
 RELEASE_AFTER = 1.0        # s a conflict must stay clear before a hold lifts
 STUCK_AFTER = 4.0          # s the robot with right of way may stand still before the order flips
 BREAK_FOR = 6.0            # s a hold-loop breaker keeps right of way
+RING_PAUSE = 2.0           # s between two moves in a ring, so the last robot has stopped
 ROBOT_R = math.hypot(0.35, 0.32)       # bounding radius, empty
 CARRY_R = math.hypot(0.525, 0.525)     # bounding radius, carrying a rack
 RACK_SIDE = 0.95                       # rack footprint (square), as the GUI draws it
@@ -103,10 +109,12 @@ _flipped = {}              # robot pair -> {"since", "winner", "reported"} (dead
 _retreats = {}             # robot pair -> back-off record (head-on on a lane)
 _breakers = {}             # robot -> {"until", "from"}: hold-loop right of way
 _breaker_failed = {}       # robot -> until: was given right of way and did not move
+_ring = {"since": {}, "reported": set(), "go": None, "ended": -math.inf}  # rings where nobody's way is clear
 _no_retreat = {}           # robot pair -> until: a back-off didn't help, don't plan another
 _layout = {"rev": 0, "map": None, "lanes": [], "racks": [], "drop_zones": [],
            "lane_corner_radius": 0.6, "sync": True, "source": None, "updated": None}
-_library_cache = {"at": 0.0, "maps": []}
+_library_cache = {"at": -math.inf, "maps": []}
+_sent_tasks = []           # (time, robot key, from id, to id) of tasks its queue may not show yet
 _jobs = {}                 # job id -> provision.Job
 _ssh_users = {}            # robot machine key / host -> SSH user it was set up with
 
@@ -120,7 +128,70 @@ class ApiError(Exception):
 def event(text, robot=None, tone="info"):
     with _L:
         _events.append({"t": time.time(), "robot": robot, "text": text, "tone": tone})
-    print(f"[fleet] {text}", flush=True)
+    # Output redirected on Windows is cp1252: an arrow or a robot's name would raise here, in
+    # the middle of a traffic tick or after a task was already sent.
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(f"[fleet] {text}".encode(enc, "replace").decode(enc), flush=True)
+
+
+# ── Checking what robots send ─────────────────────────────────────────
+# Every tick and every GUI poll reads these fields for all robots, so one odd value would
+# stop traffic control (and hold the whole fleet) or blank the GUI.
+def _num(v, default=None):
+    try:
+        v = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def _loads(data):
+    # json.loads accepts NaN and Infinity, which the GUI's JSON.parse does not.
+    return json.loads(data, parse_constant=lambda _: None)
+
+
+def _dicts(v):
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _clean_info(info):
+    """A beacon or /api/robot answer, with the fields the fleet reads in their type."""
+    out = {k: v for k, v in info.items() if k != "leverage"}
+    out["id"] = info["id"] if isinstance(info.get("id"), str) and info["id"] else None
+    out["priority"] = int(_num(info.get("priority"), 0))
+    for k, default in (("launcher", 8088), ("rosbridge", 9090)):
+        port = int(_num(info.get(k), default))
+        out[k] = port if 0 < port < 65536 else default
+    d = info.get("domain_id")
+    out["domain_id"] = d if isinstance(d, int) else None
+    st = info.get("stack")
+    out["stack"] = {k: v for k, v in st.items() if v is None or isinstance(v, (str, bool))} \
+        if isinstance(st, dict) else None
+    return out
+
+
+def _clean_mission(m):
+    """A /mission_control/state message. A pose that is not three finite numbers is no pose:
+    the robot then gets no heartbeat and holds, instead of driving where nobody checks."""
+    p = m.get("robot_pose")
+    pose = [_num(p.get("x")), _num(p.get("y")), _num(p.get("yaw", 0.0))] if isinstance(p, dict) else [None]
+    m["robot_pose"] = None if None in pose else dict(zip(("x", "y", "yaw"), pose))
+    for k in ("state", "current_step"):
+        m[k] = m.get(k) if isinstance(m.get(k), str) else ""
+    m["speed"] = _num(m.get("speed"))
+    m["queue"] = _dicts(m.get("queue"))
+    if not isinstance(m.get("current_task"), dict):
+        m["current_task"] = None
+    for t in m["queue"] + ([m["current_task"]] if m["current_task"] else []):
+        for k in ("from", "to"):
+            t[k] = t.get(k) if isinstance(t.get(k), dict) else {}
+            if not isinstance(t[k].get("id"), str):
+                t[k]["id"] = ""
+        if not isinstance(t.get("rack_id"), str):
+            t["rack_id"] = ""
+    loc = m.get("locations") if isinstance(m.get("locations"), dict) else {}
+    m["locations"] = {**loc, **{k: _dicts(loc.get(k)) for k in ("lanes", "racks", "drop_zones")}}
+    return m
 
 
 # ── Minimal rosbridge client (RFC 6455 text frames, JSON protocol) ─────
@@ -142,11 +213,26 @@ class WebSocket:
             raise ConnectionError("rosbridge refused the WebSocket upgrade")
         self.buf = head.split(b"\r\n\r\n", 1)[1]
         self.send_lock = threading.Lock()
-        self.sock.settimeout(None)
+        # Never block for good: a robot that drops off the Wi-Fi leaves the socket open, and
+        # a blocked send here would stop traffic control and E-stop for every other robot.
+        self.sock.settimeout(SEND_TIMEOUT)
+        self.aborted = False
 
     def _read(self, n):
+        quiet = 0
         while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                if self.aborted:   # Windows does not wake a reader on shutdown
+                    raise ConnectionError("link ended")
+                quiet += 1
+                if quiet * SEND_TIMEOUT >= LINK_SILENCE:
+                    raise ConnectionError("no data from the robot")
+                if quiet * SEND_TIMEOUT >= LINK_SILENCE / 2:
+                    self._frame(0x9, b"")   # ping: an idle but healthy rosbridge answers
+                continue
+            quiet = 0
             if not chunk:
                 raise ConnectionError("rosbridge closed")
             self.buf += chunk
@@ -194,6 +280,14 @@ class WebSocket:
                 if b0 & 0x80:
                     return json.loads(b"".join(parts))
 
+    def abort(self):
+        """End the connection from another thread: the reader notices and closes it."""
+        self.aborted = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def close(self):
         try:
             self.sock.close()
@@ -207,22 +301,25 @@ class Robot:
         self.machine = machine
         self.info = {}            # latest /api/robot payload (identity + settings)
         self.host = None
-        self.seen = 0.0           # last beacon / poll
+        self.host_at = -math.inf  # last time the robot answered from self.host
+        self.seen = -math.inf     # last beacon / poll (ages use time.monotonic, not the wall clock)
         self.adopted = False
         self.link = None          # RosLink while adopted
         self.mission = None       # latest /mission_control/state
-        self.mission_at = 0.0
+        self.mission_at = -math.inf
         self.plan = []
         self.log = deque(maxlen=60)
         self.maps = []            # robot's map list (with fingerprints)
-        self.maps_at = 0.0
+        self.maps_at = -math.inf
+        self.beat_at = -math.inf  # last heartbeat sent: it may drive for HEARTBEAT_TTL after it
+        self.lost = None          # dropped off: {"x", "y", "yaw", "carrying", "map", "since"}, an obstacle
         self.hold = None          # {"by": key, "reason": str, "since": t}
         self.clear_since = None
         self.claim = []
         self.moving_since = None
         self.last_pos = None
         self.last_move_at = None
-        self.applied_speed = None
+        self.applied_speed = None   # max_speed sent on this link; None: send it
         self.last_states = {}     # rack id -> state last reported by this robot
         self.layout_pushed = None  # layout rev pushed while linked
         self.layout_ok = False     # robot's lanes/racks/zones match the fleet layout
@@ -235,10 +332,10 @@ class Robot:
         return f"http://{self.host}:{self.info.get('launcher', 8088)}{path}"
 
     def online(self):
-        return time.time() - self.seen < BEACON_LOST
+        return time.monotonic() - self.seen < BEACON_LOST
 
     def linked(self):
-        return bool(self.link and self.link.connected and time.time() - self.mission_at < 2.0)
+        return bool(self.link and self.link.connected and time.monotonic() - self.mission_at < 2.0)
 
     def public(self):
         m = self.mission or {}
@@ -272,10 +369,11 @@ class Robot:
                 "state": m.get("state"), "pose": m.get("robot_pose"), "step": m.get("current_step"),
                 "task": m.get("current_task"), "progress": m.get("progress"),
                 "carrying": m.get("carrying"), "speed": m.get("speed"),
-                "queue": len(m.get("queue") or []), "fleet": m.get("fleet"),
+                "queue": len(m.get("queue") or []), "fleet": m.get("fleet"), "error": m.get("error"),
             } if m else None,
             "plan": self.plan[::4],
             "claim": self.claim,
+            "lost": self.lost,
             "hold": hold,
             "layout_sync": ("off" if not (_layout["sync"] and _layout["rev"]) else
                             "synced" if self.layout_ok and self.linked() else "sending"),
@@ -293,11 +391,12 @@ class RosLink(threading.Thread):
         self.connected = False
         self.error = None
         self.stopped = False
+        self._tx = threading.Lock()   # orders the detach after every heartbeat
 
     def run(self):
         backoff = 1.0
         while not self.stopped:
-            r = self.robot
+            r, up = self.robot, False
             try:
                 self.ws = WebSocket(r.host, r.info.get("rosbridge", 9090))
                 for topic, typ, throttle in (
@@ -309,11 +408,19 @@ class RosLink(threading.Thread):
                 self.ws.send({"op": "advertise", "topic": "/mission_control/command", "type": "std_msgs/msg/String"})
                 self.ws.send({"op": "advertise", "topic": "/fleet/peers", "type": "sensor_msgs/msg/PointCloud2"})
                 self.connected, self.error, backoff = True, None, 1.0
+                r.layout_pushed = None   # what was sent on the old link may never have arrived
+                up = True   # connected goes false on a failed send, before the error gets here
                 event(f"{r.label}: linked over rosbridge.", r.machine)
                 while not self.stopped:
-                    self._on(self.ws.recv())
+                    msg = self.ws.recv()
+                    try:
+                        self._on(msg)
+                    except (KeyError, TypeError, AttributeError, ValueError) as e:
+                        # One odd message must not end this link for good (the thread only
+                        # reconnects on network errors).
+                        self.error = f"skipped a malformed message ({e!r})"
             except (OSError, ConnectionError, ValueError) as e:
-                if self.connected:
+                if up and not self.stopped:
                     event(f"{r.label}: rosbridge link lost ({e}).", r.machine, "warn")
                 self.error = "rosbridge not reachable; is the robot's stack running?" \
                     if isinstance(e, OSError) else str(e)
@@ -321,47 +428,71 @@ class RosLink(threading.Thread):
                 self.connected = False
                 if self.ws:
                     self.ws.close()
+            if self.stopped:
+                break
             time.sleep(backoff)
             backoff = min(backoff * 2, 8.0)
 
     def stop(self):
         self.stopped = True
         if self.ws:
-            self.ws.close()
+            self.ws.abort()
+
+    def detach(self):
+        """Tell the robot it left the fleet, as the last message on this link. A heartbeat
+        after it would manage the robot again, and it would then hold forever."""
+        with self._tx:
+            ok = self._send("/mission_control/command", {"data": json.dumps({"action": "fleet_detach"})})
+            self.stopped = True
+        self.stop()
+        return ok
 
     def _on(self, msg):
-        if msg.get("op") != "publish":
+        if not isinstance(msg, dict) or msg.get("op") != "publish":
             return
         topic, body, r = msg.get("topic"), msg.get("msg", {}), self.robot
+        if not isinstance(body, dict):
+            return
         if topic == "/mission_control/state":
             try:
-                state = json.loads(body.get("data", "{}"))
+                state = _loads(body.get("data", "{}"))
             except ValueError:
                 return
+            if not isinstance(state, dict):
+                return   # traffic control reads it as a dict every tick
             with _L:
-                r.mission, r.mission_at = state, time.time()
+                r.mission, r.mission_at = _clean_mission(state), time.monotonic()
         elif topic == "/plan":
             pts = [{"x": round(p["pose"]["position"]["x"], 3), "y": round(p["pose"]["position"]["y"], 3)}
-                   for p in body.get("poses", [])]
+                   for p in body.get("poses", [])
+                   if math.isfinite(p["pose"]["position"]["x"]) and math.isfinite(p["pose"]["position"]["y"])]
             with _L:
                 r.plan = pts
-                r.plan_at = time.time()
+                r.plan_at = time.monotonic()
         elif topic == "/mission_control/feedback":
             try:
-                fb = json.loads(body.get("data", "{}"))
+                fb = _loads(body.get("data", "{}"))
             except ValueError:
                 return
-            if fb.get("message"):
+            if isinstance(fb, dict) and fb.get("message"):
                 with _L:
                     r.log.append(fb)
 
     def publish(self, topic, msg):
-        if not self.connected or not self.ws:
+        with self._tx:
+            return self._send(topic, msg)
+
+    def _send(self, topic, msg):
+        ws = self.ws
+        if self.stopped or not self.connected or not ws:
             return False
         try:
-            self.ws.send({"op": "publish", "topic": topic, "msg": msg})
+            ws.send({"op": "publish", "topic": topic, "msg": msg})
             return True
         except OSError:
+            # Part of a frame may be out, so the stream is unusable: drop it and relink.
+            self.connected = False
+            ws.abort()
             return False
 
     def command(self, cmd):
@@ -382,23 +513,33 @@ def _save_json(path, data):
     tmp = path + ".part"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
-def _save_registry():
+def _save_registry(closing=False):
     with _L:
-        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info}
+        # The last reported occupancy: a rack moved while the fleet manager was down then reads
+        # as a change, not as a robot that disagrees and has to be corrected.
+        # On the way out every robot counts as lost where it stands, until it links again.
+        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info, "states": r.last_states,
+                            "lost": r.lost or (_last_place(r) if closing else None)}
                            for r in _robots.values() if r.adopted],
                 "manual_hosts": sorted(_manual_hosts),
                 "ssh_users": _ssh_users}
-    _save_json(REGISTRY_FILE, data)
+        _save_json(REGISTRY_FILE, data)   # under the lock: two writers would share one .part file
 
 
 def _load_registry():
     data = _load_json(REGISTRY_FILE, {})
     for item in data.get("robots", []):
         r = Robot(item["machine"])
-        r.host, r.info, r.adopted = item.get("host"), item.get("info", {}), True
+        r.host, r.info, r.adopted = item.get("host"), _clean_info(item.get("info") or {}), True
+        r.last_states = dict(item.get("states") or {})
+        lost = item.get("lost")
+        if isinstance(lost, dict) and None not in [_num(lost.get(k)) for k in ("x", "y", "yaw", "since")]:
+            r.lost = lost
         _robots[r.machine] = r
     _manual_hosts.update(data.get("manual_hosts", []))
     _ssh_users.update(data.get("ssh_users", {}))
@@ -419,9 +560,18 @@ def _http(url, method="GET", body=None, ctype="application/json", timeout=4.0, r
         except Exception:
             msg = None
         raise ApiError(e.code, msg or f"Robot answered {e.code}.")
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.HTTPException):
         raise ApiError(502, "The robot's launcher isn't reachable.")
-    return data if raw else json.loads(data or b"{}")
+    if raw:
+        return data
+    try:
+        out = _loads(data or b"{}")
+    except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        # Callers read it as a dict; anything else is not a launcher answering.
+        raise ApiError(502, "The robot's launcher answered with something other than JSON.")
+    return out
 
 
 def _get_robot(key):
@@ -431,10 +581,19 @@ def _get_robot(key):
     return r
 
 
+def _resolve(host):
+    """A robot added by name (amr-03.local) must compare equal to the address its beacons
+    come from."""
+    try:
+        return socket.gethostbyname(host)
+    except (OSError, UnicodeError):
+        return host
+
+
 def _seen(info, host):
     """A beacon or a poll answered: create or refresh the robot."""
-    key = info.get("machine")
-    if not key:
+    key = info.get("machine") if isinstance(info, dict) else None
+    if not key or not isinstance(key, str):
         return None
     with _L:
         r = _robots.get(key)
@@ -442,10 +601,15 @@ def _seen(info, host):
             r = _robots[key] = Robot(key)
             event(f"Found {info.get('id') or 'a new robot'} at {host}"
                   f"{'' if info.get('id') else ' (needs first-time setup)'}.", key)
+        now = time.monotonic()
+        if r.host and r.host != host and (r.linked() or now - r.host_at < BEACON_LOST):
+            host = r.host   # on Ethernet and Wi-Fi at once: stay on the address that works
+        elif host:
+            r.host_at = now
         moved = r.host and r.host != host
-        r.host, r.seen = host, time.time()
+        r.host, r.seen = host, now
         old_id = r.info.get("id")
-        r.info = {k: v for k, v in info.items() if k != "leverage"}
+        r.info = _clean_info(info)
         if r.adopted and (moved or old_id != r.info.get("id")):
             _save_registry()
         if moved and r.link:
@@ -466,8 +630,9 @@ def _discovery():
     while True:
         try:
             data, addr = sock.recvfrom(65536)
-            info = json.loads(data)
-            if info.get("leverage") == "robot":
+            info = _loads(data)
+            # Anyone on the LAN can send to this port: ignore anything that is not a beacon.
+            if isinstance(info, dict) and info.get("leverage") == "robot":
                 _seen(info, addr[0])
         except (ValueError, OSError):
             continue
@@ -476,39 +641,86 @@ def _discovery():
 def _supervisor():
     """Polls manually added hosts, keeps links up, refreshes robot map lists."""
     while True:
-        for host in list(_manual_hosts):
-            h, _, port = host.partition(":")
-            try:
-                _seen(_http(f"http://{h}:{port or 8088}/api/robot", timeout=1.5), h)
-            except ApiError:
-                pass
-        with _L:
-            robots = list(_robots.values())
-        for r in robots:
-            if r.adopted and r.host and r.link is None:
-                r.link = RosLink(r)
-                r.link.start()
-            if r.online() and time.time() - r.maps_at > 15:
-                try:
-                    r.maps = _http(r.url("/api/maps"), timeout=3).get("maps", [])
-                except ApiError:
-                    pass
-                r.maps_at = time.time()
+        try:
+            _supervise_once()
+        except Exception as e:  # this thread starts every link: it must not die
+            event(f"Supervisor pass failed: {e}", tone="warn")
         time.sleep(2.0)
 
 
+def _supervise_once():
+    for host in list(_manual_hosts):
+        h, _, port = host.partition(":")
+        try:
+            _seen(_http(f"http://{h}:{port or 8088}/api/robot", timeout=1.5), _resolve(h))
+        except ApiError:
+            pass
+    with _L:
+        robots = list(_robots.values())
+        for r in robots:
+            # Under the lock: release/forget clear .adopted and .link under it too,
+            # so a robot just released never gets a fresh link here.
+            if r.adopted and r.host and (r.link is None or not r.link.is_alive()):
+                r.link = RosLink(r)
+                r.link.start()
+    for r in robots:
+        if r.online() and time.monotonic() - r.maps_at > 15:
+            try:
+                maps = _http(r.url("/api/maps"), timeout=3).get("maps", [])
+                r.maps = _dicts(maps)
+            except ApiError:
+                pass
+            r.maps_at = time.monotonic()
+
+
 # ── Traffic control ────────────────────────────────────────────────────
+def _carrying(r):
+    return bool((r.lost or r.mission or {}).get("carrying"))
+
+
 def _radius(r):
-    return CARRY_R if (r.mission or {}).get("carrying") else ROBOT_R
+    return CARRY_R if _carrying(r) else ROBOT_R
+
+
+def _last_place(r):
+    """What to remember of a robot that dropped off, or None if it never reported a pose."""
+    if not _pose(r):
+        return None
+    x, y, yaw = _pose(r)
+    return {"x": x, "y": y, "yaw": yaw, "carrying": _carrying(r), "map": (_map_of(r) or [None])[0],
+            "since": time.time()}
+
+
+def _track_lost():
+    """A robot that dropped off still stands where it was last seen: an obstacle for the others
+    until it links again and reports where it is, or the operator clears it."""
+    changed = False
+    for r in _robots.values():
+        if not r.adopted:
+            continue
+        p = (r.mission or {}).get("robot_pose")
+        if r.lost and r.linked() and p and any(p.values()):   # all zero: up again, not localized yet
+            r.lost, changed = None, True
+            event(f"{r.label} is back and reports its position; its old one is no longer an obstacle.", r.machine)
+        elif not r.lost and not _may_drive(r) and _pose(r):
+            r.lost, changed = _last_place(r), True
+            event(f"{r.label} dropped off the network. Its last position stays an obstacle until it is back "
+                  "or you clear it.", r.machine, "warn")
+    if changed:
+        _save_registry()
 
 
 def _pose(r):
-    p = (r.mission or {}).get("robot_pose")
+    p = r.lost or (r.mission or {}).get("robot_pose")
     return (p["x"], p["y"], p.get("yaw", 0.0)) if p else None
 
 
 def _driving(r):
     m = r.mission or {}
+    if r.lost:
+        return False
+    if m.get("state") == "RETURNING":
+        return True   # current_step still names the last step of the finished task ("dropping")
     return m.get("state") in TRAVEL_STATES and (m.get("current_step") or "") in TRAVEL_STEPS
 
 
@@ -518,7 +730,10 @@ def _claim(r):
     if not pose:
         return []
     pts = [(pose[0], pose[1])]
-    plan = r.plan if (_driving(r) and time.time() - getattr(r, "plan_at", 0) < 2.0) else []
+    # A held robot's goal is cancelled, so no new plan comes. It still claims the path it will
+    # take, or its hold would lift after 2 s with the other robot still on its way.
+    fresh = r.hold or time.monotonic() - getattr(r, "plan_at", -math.inf) < 2.0
+    plan = r.plan if (_driving(r) and fresh) else []
     if len(plan) < 2:
         return pts
     speed = float((r.mission or {}).get("speed") or 0.4)
@@ -598,11 +813,28 @@ class _Bays:
 
 
 def _map_of(r):
+    if r.lost:
+        # By name: its launcher may be off, and the map may be edited while it is away.
+        return (r.lost["map"], None) if r.lost.get("map") else None
     st = r.info.get("stack") or {}
     if not st.get("running") or st.get("mode") != "navigation":
         return None
     fp = next((m.get("fingerprint") for m in r.maps if m.get("name") == st.get("map")), None)
     return (st.get("map"), fp)
+
+
+def _same_map(a, b):
+    """May the two robots' coordinates be compared? A map whose fingerprint has not been read
+    yet (just linked, launcher slow) counts as the same copy: better a hold too many."""
+    ma, mb = _map_of(a), _map_of(b)
+    if ma and mb and ma[0] == mb[0] and None in (ma[1], mb[1]):
+        return True
+    return ma == mb
+
+
+def _may_drive(r):
+    """Linked, or dropped off so recently that its lease still lets it drive."""
+    return r.linked() or time.monotonic() - r.beat_at < HEARTBEAT_TTL + 1.0
 
 
 def _lane_graph(lanes, merge=0.5):
@@ -777,13 +1009,48 @@ def _plan_retreat(lanes, lo, hi, reach, bots, sites):
 def _rank(r):
     """Higher goes first: operator priority, carrying, first to start driving."""
     return (int(r.info.get("priority") or 0), bool((r.mission or {}).get("carrying")),
-            -(r.moving_since or time.time()), r.label)
+            -(r.moving_since or time.monotonic()), r.label)
+
+
+def _ring_room(r, bots, waiting):
+    """Metres r can drive along its claim without coming within the conflict distance of
+    another robot or of its claim. The robot behind it in the ring already claims the spot r
+    stands on; as long as that robot waits, r only may not get any closer to its claim."""
+    lanes = _layout["lanes"] if _layout["rev"] else []
+    bay = _Bays(lanes, _layout["racks"] + _layout["drop_zones"]) if lanes else None
+    others = []
+    for o in bots:
+        if o is r or not _same_map(o, r):
+            continue
+        need = _radius(r) + _radius(o) + CLEARANCE
+        path = o.claim[1:]
+        limit = need
+        if path and o.machine in waiting:
+            limit = min(need, _gap(r.claim[:1], path, bay, _radius(r), _radius(o)) - 1e-6)
+        others.append((o, need, path, limit))
+    room, last = 0.0, r.claim[0]
+    for p in r.claim[1:]:
+        for o, need, path, limit in others:
+            if _gap([p], o.claim[:1], bay, _radius(r), _radius(o)) < need:
+                return room
+            if path and _gap([p], path, bay, _radius(r), _radius(o)) < limit:
+                return room
+        room += math.hypot(p[0] - last[0], p[1] - last[1])
+        last = p
+    return room
+
+
+def _ring_stretch(r):
+    """Metres that must stay free ahead of a robot moving up in a ring: what it covers
+    between a tick that says stop and standing still."""
+    return max(0.6, 1.5 * float((r.mission or {}).get("speed") or 0.4))
 
 
 def _traffic_tick():
-    now = time.time()
+    now = time.monotonic()
     with _L:
-        bots = [r for r in _robots.values() if r.adopted and r.linked() and _pose(r)]
+        _track_lost()
+        bots = [r for r in _robots.values() if r.adopted and (_may_drive(r) or r.lost) and _pose(r)]
         for r in bots:
             r.claim = _claim(r)
             if _driving(r):
@@ -803,9 +1070,26 @@ def _traffic_tick():
         wants = {}   # yielder key -> (winner, reason, retreat)
         seen = set()
         handled = set()
+        clearing = set()   # robots waiting for the one backing off for them to be out of the way
         lanes = _layout["lanes"] if _layout["rev"] else []
         sites = _layout["racks"] + _layout["drop_zones"]
         bay = _Bays(lanes, sites) if lanes else None
+        def wait_for_back_off(lo, hi, rt, reach):
+            """hi has right of way, but lo is still on its way out of it: hi drives on only
+            where neither lo nor the rest of its back-off comes into its next metres."""
+            path = [tuple(p) for p in rt["path"]]
+            lp = _pose(lo)[:2]
+            k = min(range(len(path)), key=lambda i: math.hypot(path[i][0] - lp[0], path[i][1] - lp[1]))
+            rest = [lp] + path[k:]
+            if rt["into"]:
+                site = (rt["into"]["x"], rt["into"]["y"])
+                if math.dist(lp, site) < math.dist(path[-1], site):
+                    rest = [lp]     # past the lane foot, on its way in
+                rest.append(site)
+            if _driving(hi) and len(hi.claim) > 1 and _gap(hi.claim[1:], rest, bay, _radius(hi), _radius(lo)) < reach:
+                wants[hi.machine] = (lo, f"waits until {lo.label} has backed off", None)
+                clearing.add(hi.machine)
+
         # Robots backing off stay held until the robot they made way for no
         # longer drives past the spot they left (or past them).
         for pair, rt in list(_retreats.items()):
@@ -819,7 +1103,7 @@ def _traffic_tick():
             # Backed off and the other still can't get past: the back-off
             # didn't help. Drop it (no new one for this pair for a while) so
             # the deadlock breaker decides instead.
-            if not hi.hold and now - rt["at"] > 2 * STUCK_AFTER and stuck(lo, rt["at"]) and stuck(hi, rt["at"]):
+            if (not hi.hold or hi.hold["by"] == lo.machine) and now - rt["at"] > 2 * STUCK_AFTER and stuck(lo, rt["at"]) and stuck(hi, rt["at"]):
                 del _retreats[pair]
                 _no_retreat[pair] = now + 20
                 if lo.hold:
@@ -832,13 +1116,14 @@ def _traffic_tick():
                 wants[lo.machine] = (hi, f"backing off for {hi.label}", rt)
                 conflicts.append({"a": hi.machine, "b": lo.machine, "kind": "yield",
                                   "reason": "backing off to let it pass", "gap": 0.0})
+                wait_for_back_off(lo, hi, rt, reach)
             else:
                 del _retreats[pair]
                 go_now.add(lo.machine)
 
         for i, a in enumerate(bots):
             for b in bots[i + 1:]:
-                if _map_of(a) != _map_of(b):
+                if not _same_map(a, b):
                     continue
                 reach = _radius(a) + _radius(b) + CLEARANCE
                 gap = _gap(a.claim, b.claim, bay, _radius(a), _radius(b))
@@ -880,7 +1165,7 @@ def _traffic_tick():
                         if plan:
                             lp = _pose(lo)
                             rt = {"loser": lo.machine, "winner": hi.machine, "path": plan["path"],
-                                  "into": plan["into"], "id": f"{pair[0]}|{pair[1]}@{now:.1f}",
+                                  "into": plan["into"], "id": f"{pair[0]}|{pair[1]}@{time.time():.1f}",
                                   "from": (lp[0], lp[1]), "at": now}
                             _retreats[pair] = rt
                             where = (f"into {plan['into'].get('name', 'a site')}"
@@ -891,6 +1176,7 @@ def _traffic_tick():
                             wants[lo.machine] = (hi, f"backing off for {hi.label}", rt)
                             conflicts.append({"a": hi.machine, "b": lo.machine, "kind": "yield",
                                               "reason": "backing off to let it pass", "gap": round(gap, 2)})
+                            wait_for_back_off(lo, hi, rt, reach)
                             continue
 
                     # Deadlock breaker: right of way that goes nowhere flips.
@@ -945,6 +1231,20 @@ def _traffic_tick():
         # Hold loops (A waits for B, B for C, C for A) never resolve pair by
         # pair: one robot in the loop gets right of way for BREAK_FOR, the
         # highest-ranked whose path is not physically blocked.
+        # A robot moving up in a ring goes on only while the stretch ahead stays free.
+        go = _ring["go"]
+        if go:
+            r = _robots.get(go["key"])
+            ok = r in bots and _driving(r) and r.machine in wants and wants[r.machine][2] is None
+            if ok and now - go["at"] > STUCK_AFTER and stuck(r, go["at"]):
+                _breaker_failed[r.machine] = now + 20.0
+                ok = False
+            if ok and _ring_room(r, bots, wants) >= _ring_stretch(r):
+                del wants[r.machine]
+                go_now.add(r.machine)
+            else:
+                _ring.update(go=None, ended=now)
+        rings = set()
         waits_on = {k: w[0].machine for k, w in wants.items()}
         visited = set()
         for start in list(waits_on):
@@ -957,7 +1257,9 @@ def _traffic_tick():
             if k not in at:
                 continue
             loop = chain[at[k]:]
-            cand = [c for c in loop if wants[c][2] is None]
+            if _ring["go"]:
+                continue   # one at a time
+            cand = [c for c in loop if wants[c][2] is None and c not in clearing]
 
             def unblocked(c):
                 # Its way ahead must be clear of every robot's body, not just
@@ -969,6 +1271,41 @@ def _traffic_tick():
             cand = [c for c in cand if _breaker_failed.get(c, 0) <= now]
             pool = [c for c in cand if unblocked(c)]
             if not pool:
+                # Everyone stands in the next one's way. After a few seconds one robot moves
+                # up as far as that is safe, which opens the way for the one behind it.
+                ring = "|".join(sorted(loop))
+                rings.add(ring)
+                since = _ring["since"].setdefault(ring, now)
+                if any(wants[c][2] for c in loop):
+                    # One of them is backing off. If that got nobody moving, drop it.
+                    if now - since > 2 * STUCK_AFTER and all(stuck(_robots[c], since) for c in loop):
+                        for pair in [p for p, rt in _retreats.items() if rt["loser"] in loop]:
+                            del _retreats[pair]
+                            _no_retreat[pair] = now + 20
+                        event(f"Backing off didn't free {', '.join(_robots[c].label for c in loop)}; "
+                              "trying another way.", loop[0], "warn")
+                    continue
+                if now - since <= STUCK_AFTER or now - _ring["ended"] <= RING_PAUSE or any(
+                        b["until"] > now for b in _breakers.values()):
+                    continue
+                room = {c: _ring_room(_robots[c], bots, wants) for c in cand}
+                able = [c for c in cand if room[c] >= _ring_stretch(_robots[c]) + 0.3]
+                if able:
+                    go = max(able, key=lambda c: (math.floor(room[c] / 0.05 + 1e-6), _rank(_robots[c])))
+                    _ring["go"] = {"key": go, "at": now}
+                    _ring["reported"].discard(ring)
+                    del wants[go]
+                    go_now.add(go)
+                    event(f"Ring of holds {' → '.join(_robots[c].label for c in loop)}: "
+                          f"{_robots[go].label} moves up, the others hold.", go, "warn")
+                    continue
+                for c in conflicts:
+                    if c["a"] in loop and c["b"] in loop and c["kind"] == "yield":
+                        c.update(kind="deadlock", reason="block each other in a ring")
+                if ring not in _ring["reported"]:
+                    _ring["reported"].add(ring)
+                    event(f"{', '.join(_robots[c].label for c in loop)} block each other in a ring and none "
+                          "has room to move. Drive one aside from its console.", loop[0], "fault")
                 continue
             go = max(pool, key=lambda c: _rank(_robots[c]))
             _breakers[go] = {"until": now + BREAK_FOR, "at": now}
@@ -976,6 +1313,10 @@ def _traffic_tick():
             go_now.add(go)
             event(f"Hold loop {' → '.join(_robots[c].label for c in loop)}: {_robots[go].label} goes first.",
                   go, "warn")
+        if not _ring["go"]:
+            for ring in [k for k in _ring["since"] if k not in rings]:
+                del _ring["since"][ring]
+                _ring["reported"].discard(ring)
         for k, b in list(_breakers.items()):
             r = _robots.get(k)
             # Right of way it could not use: try someone else for a while.
@@ -991,7 +1332,7 @@ def _traffic_tick():
                 if not r.hold or r.hold["by"] != winner.machine:
                     if rt is None:
                         event(f"{r.label} holds for {winner.label}: {reason}.", r.machine, "warn")
-                    r.hold = {"by": winner.machine, "reason": reason, "since": now}
+                    r.hold = {"by": winner.machine, "reason": reason, "since": time.time()}
                 r.hold["reason"] = reason
                 r.hold["retreat"] = rt
                 r.clear_since = None
@@ -1000,21 +1341,32 @@ def _traffic_tick():
                 if now - r.clear_since >= RELEASE_AFTER or r.machine in go_now:
                     event(f"{r.label} is clear and continues.", r.machine)
                     r.hold, r.clear_since = None, None
+                    r.plan_at = now   # it drives on along the plan it was held on; its next one comes with the goal
         for r in _robots.values():
             if r.hold and r not in bots:
                 r.hold = None
-        _traffic.update(conflicts=conflicts, updated=now)
-    for r in bots:
-        rt = (r.hold or {}).get("retreat")
-        beat = {"action": "fleet_heartbeat", "manager": MANAGER, "ttl": HEARTBEAT_TTL,
-                "hold": bool(r.hold),
-                "by": _robots[r.hold["by"]].label if r.hold else "",
-                "reason": r.hold["reason"] if r.hold else ""}
-        if rt:
-            beat.update(retreat=[[round(x, 3), round(y, 3)] for x, y in rt["path"]], retreat_id=rt["id"],
-                        retreat_into=({k: rt["into"][k] for k in ("x", "y", "yaw")} if rt["into"] else None))
-        r.link.command(beat)
-        _publish_peers(r, [b for b in bots if b is not r and _map_of(b) == _map_of(r)])
+        _traffic.update(conflicts=conflicts, updated=time.time())
+        # Built under the lock (a release or forget may clear a robot at any time), sent
+        # without it, every heartbeat before the larger peer clouds.
+        out = [(r, r.link, _heartbeat(r),
+                _peers_msg(r, [b for b in bots if b is not r and _same_map(b, r)]))
+               for r in bots if r.linked()]
+    for r, link, beat, _ in out:
+        if link.command(beat):
+            r.beat_at = time.monotonic()
+    for _, link, _, peers in out:
+        link.publish("/fleet/peers", peers)
+
+
+def _heartbeat(r):
+    hold = r.hold or {}
+    by, rt = _robots.get(hold.get("by")), hold.get("retreat")
+    beat = {"action": "fleet_heartbeat", "manager": MANAGER, "ttl": HEARTBEAT_TTL,
+            "hold": bool(hold), "by": by.label if by else "", "reason": hold.get("reason", "")}
+    if rt:
+        beat.update(retreat=[[round(x, 3), round(y, 3)] for x, y in rt["path"]], retreat_id=rt["id"],
+                    retreat_into=({k: rt["into"][k] for k in ("x", "y", "yaw")} if rt["into"] else None))
+    return beat
 
 
 def _footprint_points(pose, half_l, half_w, step=0.1):
@@ -1032,47 +1384,58 @@ def _footprint_points(pose, half_l, half_w, step=0.1):
 FAN = [(13.0 * math.cos(2 * math.pi * k / 720), 13.0 * math.sin(2 * math.pi * k / 720)) for k in range(720)]
 
 
-def _publish_peers(r, peers):
+def _peers_msg(r, peers):
     """Other robots' footprints (padded 0.1 m) in r's base_footprint frame,
     plus a ring of far points that only clears stale marks."""
     me = _pose(r)
-    if not me:
-        return
     c, s = math.cos(-me[2]), math.sin(-me[2])
     pts = []
     for p in peers:
         pose = _pose(p)
-        carrying = (p.mission or {}).get("carrying")
+        carrying = _carrying(p)
         hl, hw = (0.625, 0.625) if carrying else (0.45, 0.42)
         for (wx, wy) in _footprint_points(pose, hl, hw):
             dx, dy = wx - me[0], wy - me[1]
             pts.append((c * dx - s * dy, s * dx + c * dy, 0.1))
     pts.extend((fx, fy, 0.1) for fx, fy in FAN)
     data = b"".join(struct.pack("<fff", *p) for p in pts)
-    r.link.publish("/fleet/peers", {
+    return {
         "header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "base_footprint"},
         "height": 1, "width": len(pts),
         "fields": [{"name": n, "offset": o, "datatype": 7, "count": 1} for n, o in (("x", 0), ("y", 4), ("z", 8))],
         "is_bigendian": False, "point_step": 12, "row_step": 12 * len(pts),
         "data": base64.b64encode(data).decode(), "is_dense": True,
-    })
+    }
 
 
 def _traffic_loop():
     while True:
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             _traffic_tick()
+            _speed_tick()
             _layout_tick()
         except Exception as e:  # keep traffic control alive whatever happens
             event(f"Traffic tick failed: {e}", tone="warn")
-        time.sleep(max(0.0, TICK - (time.time() - t0)))
+        time.sleep(max(0.0, TICK - (time.monotonic() - t0)))
 
 
 # ── Shared layout (lanes, racks, zones) ────────────────────────────────
 def _layout_sig(lanes, racks, zones):
     strip = lambda items: [{k: v for k, v in it.items() if k != "state"} for it in items]
     return json.dumps([lanes, strip(racks), strip(zones)], sort_keys=True)
+
+
+def _speed_tick():
+    """The robot's max_speed setting is its cap. A restarted stack starts at its default, so
+    the cap is sent on every new link (and again if the setting changed on the robot)."""
+    with _L:
+        for r in _robots.values():
+            cap = _num(r.info.get("max_speed"))
+            if not r.adopted or not r.linked():
+                r.applied_speed = None
+            elif cap is not None and r.applied_speed != cap and r.link.command({"action": "set_speed", "speed": cap}):
+                r.applied_speed = cap
 
 
 def _layout_tick():
@@ -1082,15 +1445,17 @@ def _layout_tick():
         bots = [r for r in _robots.values() if r.adopted and r.linked()]
         want = _layout_sig(_layout["lanes"], _layout["racks"], _layout["drop_zones"])
         states = {it["id"]: it.get("state") for it in _layout["racks"] + _layout["drop_zones"]}
+        reported = False
         for r in bots:
             loc = (r.mission or {}).get("locations") or {}
             have = _layout_sig(loc.get("lanes", []), loc.get("racks", []), loc.get("drop_zones", []))
             r.layout_ok = have == want
             if have != want:
                 if r.layout_pushed != _layout["rev"]:
-                    r.link.command({"action": "update_locations", "racks": _layout["racks"],
-                                    "drop_zones": _layout["drop_zones"]})
-                    r.link.command({"action": "update_lanes", "lanes": _layout["lanes"]})
+                    if not (r.link.command({"action": "update_locations", "racks": _layout["racks"],
+                                            "drop_zones": _layout["drop_zones"]})
+                            and r.link.command({"action": "update_lanes", "lanes": _layout["lanes"]})):
+                        continue
                     r.layout_pushed = _layout["rev"]
                     event(f"{r.label}: layout rev {_layout['rev']} sent.", r.machine)
                 continue
@@ -1098,6 +1463,7 @@ def _layout_tick():
             for it in loc.get("racks", []) + loc.get("drop_zones", []):
                 sid, st = it.get("id"), it.get("state")
                 prev = r.last_states.get(sid)
+                reported = reported or prev != st
                 r.last_states[sid] = st
                 if prev is not None and st != prev and states.get(sid) != st:
                     states[sid] = st
@@ -1108,28 +1474,45 @@ def _layout_tick():
                         if o is not r:
                             o.link.command({"action": "set_location_state", "id": sid, "state": st})
                     event(f"{it.get('name', sid)} is now {st} (reported by {r.label}).", r.machine)
+                    # The GUI reloads the layout on a new rev. With the old occupancy it would
+                    # offer the wrong sites and write it back with its next lane edit.
+                    _layout["rev"] += 1
                     _save_json(LAYOUT_FILE, _layout)
             # Correct robots that disagree with the fleet's occupancy.
             for it in loc.get("racks", []) + loc.get("drop_zones", []):
                 fs = states.get(it.get("id"))
                 if fs and it.get("state") != fs and r.last_states.get(it["id"]) == it.get("state"):
                     r.link.command({"action": "set_location_state", "id": it["id"], "state": fs})
+        if reported:
+            _save_registry()
+
+
+def _finite(v):
+    v = float(v)
+    if not math.isfinite(v):
+        raise ValueError("not a finite number")
+    return v
 
 
 def _clean_layout(body):
+    if not all(isinstance(body[k], list) for k in ("lanes", "racks", "drop_zones")):
+        raise ValueError("incomplete layout")   # a missing list would erase it on every robot
     def pts(lane):
-        return [{"x": float(p["x"]), "y": float(p["y"])} for p in lane.get("points", [])]
+        return [{"x": _finite(p["x"]), "y": _finite(p["y"])} for p in lane.get("points", [])]
     lanes = [{"id": str(l.get("id") or f"lane_{i}"), "name": str(l.get("name", "")), "points": pts(l),
               "oneway": bool(l.get("oneway", False))}
              for i, l in enumerate(body.get("lanes", []))]
     lanes = [l for l in lanes if len(l["points"]) >= 2]
 
     def site(it, default):
-        out = {"id": str(it["id"]), "name": str(it.get("name", "")), "x": float(it["x"]),
-               "y": float(it["y"]), "yaw": float(it.get("yaw", 0.0)),
+        out = {"id": str(it["id"]), "name": str(it.get("name", "")), "x": _finite(it["x"]),
+               "y": _finite(it["y"]), "yaw": _finite(it.get("yaw", 0.0)),
                "state": it.get("state") if it.get("state") in ("free", "occupied") else default}
         return out
-    return {"lanes": lanes,
+    extra = {}
+    if "lane_corner_radius" in body:
+        extra["lane_corner_radius"] = max(0.0, min(2.0, _finite(body["lane_corner_radius"])))
+    return {**extra, "lanes": lanes,
             "racks": [site(r, "occupied") for r in body.get("racks", [])],
             "drop_zones": [site(z, "free") for z in body.get("drop_zones", [])]}
 
@@ -1137,16 +1520,21 @@ def _clean_layout(body):
 def _set_layout(body, source=None):
     try:
         clean = _clean_layout(body)
-    except (KeyError, TypeError, ValueError):
-        raise ApiError(400, "Layout needs lanes with points, and racks/zones with id, x, y.")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ApiError(400, "Layout needs the lists lanes, racks and drop_zones: lanes with points, "
+                            "racks and zones with id, x, y.")
     with _L:
+        if source is None:
+            # The GUI sends back the whole layout it last loaded and never edits occupancy, so
+            # what the robots reported wins. An import takes the robot's own occupancy.
+            states = {it["id"]: it["state"] for it in _layout["racks"] + _layout["drop_zones"] if it.get("state")}
+            for it in clean["racks"] + clean["drop_zones"]:
+                it["state"] = states.get(it["id"], it["state"])
         _layout.update(clean)
         if "map" in body:
             _layout["map"] = body["map"]
         if "sync" in body:
             _layout["sync"] = bool(body["sync"])
-        if "lane_corner_radius" in body:
-            _layout["lane_corner_radius"] = max(0.0, min(2.0, float(body["lane_corner_radius"])))
         _layout["rev"] += 1
         _layout["source"] = source or "fleet"
         _layout["updated"] = time.time()
@@ -1161,7 +1549,7 @@ def _set_layout(body, source=None):
 
 # ── Maps ───────────────────────────────────────────────────────────────
 def _library():
-    if time.time() - _library_cache["at"] < 2.0:
+    if time.monotonic() - _library_cache["at"] < 2.0:
         return _library_cache["maps"]
     out = []
     if os.path.isdir(MAPS_DIR):
@@ -1178,7 +1566,7 @@ def _library():
                             "has_posegraph": os.path.exists(p(".posegraph")) and os.path.exists(p(".data")),
                             "modified": max(stamps) if stamps else None,
                             "bytes": sum(os.path.getsize(p(e)) for e in map_bundle.ALL_EXTS if os.path.exists(p(e)))})
-    _library_cache.update(at=time.time(), maps=out)
+    _library_cache.update(at=time.monotonic(), maps=out)
     return out
 
 
@@ -1191,7 +1579,7 @@ def _pull(key, name, as_name=None, overwrite=False):
         raise ApiError(409, str(e))
     except ValueError as e:
         raise ApiError(400, str(e))
-    _library_cache["at"] = 0
+    _library_cache["at"] = -math.inf
     event(f"Map {as_name or name} ({fp}) copied from {r.label} to the fleet library.", key)
     return fp
 
@@ -1210,7 +1598,7 @@ def _push(name, keys, overwrite=False):
             _http(r.url(f"/api/maps/{quote(name)}/bundle{'?overwrite=1' if overwrite else ''}"),
                   method="PUT", body=data, ctype="application/zip", timeout=60)
             results[key] = {"ok": True}
-            r.maps_at = 0
+            r.maps_at = -math.inf
             event(f"Map {name} sent to {r.label}.", key)
         except ApiError as e:
             results[key] = {"ok": False, "error": str(e)}
@@ -1234,7 +1622,7 @@ def _edit_map(name, body):
     with open(img + ".part", "wb") as f:
         f.write(body)
     os.replace(img + ".part", img)
-    _library_cache["at"] = 0
+    _library_cache["at"] = -math.inf
     new_fp = map_bundle.fingerprint(MAPS_DIR, name)
     results = {}
     with _L:
@@ -1253,7 +1641,7 @@ def _edit_map(name, body):
             info = _http(r.url(f"/api/maps/{quote(name)}/pgm"), method="PUT", body=body,
                          ctype="application/octet-stream", timeout=30)
             results[r.machine] = {"ok": True, "live": bool(info.get("map", info).get("reloaded"))}
-            r.maps_at = 0
+            r.maps_at = -math.inf
         except ApiError as e:
             results[r.machine] = {"ok": False, "error": str(e)}
     sent = [k for k, v in results.items() if v["ok"]]
@@ -1266,8 +1654,8 @@ def _edit_map(name, body):
 def _provision_done(job, wait):
     """After setup/deploy: find the robot over HTTP, apply its settings, add it."""
     host = job.result["host"]
-    info, t0 = None, time.time()
-    while time.time() - t0 < (120 if wait else 30):
+    info, t0 = None, time.monotonic()
+    while time.monotonic() - t0 < (120 if wait else 30):
         try:
             info = _http(f"http://{host}:8088/api/robot", timeout=2)
             break
@@ -1279,7 +1667,9 @@ def _provision_done(job, wait):
     settings = {k: job.result[k] for k in ("name", "domain_id") if job.result.get(k) not in (None, "")}
     if settings:
         info = _http(f"http://{host}:8088/api/robot", method="POST", body=json.dumps(settings).encode())
-    r = _seen(info, host)
+    r = _seen(info, _resolve(host))
+    if r is None:
+        raise provision.ProvisionError(f"{host}:8088 answers, but not as a robot launcher.")
     with _L:
         if job.result.get("user"):
             _ssh_users[r.machine] = _ssh_users[host] = job.result["user"]
@@ -1309,9 +1699,30 @@ def _provision_body(body):
 
 
 # ── Tasks ──────────────────────────────────────────────────────────────
+def _site_in_use(end, sid):
+    """The fleet robot with a rack move from ("from") or to ("to") this site, or None. The
+    robots check occupancy only when a task starts, so two racks sent to one free slot would
+    both be driven in."""
+    now = time.monotonic()
+    _sent_tasks[:] = [s for s in _sent_tasks if now - s[0] < 2.0]
+    for r in _robots.values():
+        if not r.adopted or (not r.linked() and r.online() and not (r.info.get("stack") or {}).get("running")):
+            continue   # a stopped stack has no task queue any more
+        m = r.mission or {}
+        for t in [m.get("current_task") or {}] + (m.get("queue") or []):
+            # A failed task stays the robot's current_task until its next one starts.
+            if t.get("type") == "transport" and t.get("status") not in ("done", "failed") and t[end].get("id") == sid:
+                return r
+        if any(k == r.machine and sid == (src if end == "from" else dst) for _, k, src, dst in _sent_tasks):
+            return r
+    return None
+
+
 def _dispatch(body):
     sites = {s["id"]: s for s in _layout["racks"] + _layout["drop_zones"]}
     typ = body.get("type", "transport")
+    if typ not in ("transport", "navigate"):
+        raise ApiError(400, "Task type must be transport or navigate.")
     src, dst = sites.get(body.get("from_id")), sites.get(body.get("to_id"))
     if not dst or (typ == "transport" and not src):
         raise ApiError(400, "Pick sites from the fleet layout.")
@@ -1322,7 +1733,12 @@ def _dispatch(body):
             raise ApiError(409, f"{dst['name']} is already occupied.")
     target = src if typ == "transport" else dst
     with _L:
-        pool = [r for r in _robots.values() if r.adopted and r.linked()
+        if typ == "transport":
+            for end, s in (("from", src), ("to", dst)):
+                by = _site_in_use(end, s["id"])
+                if by:
+                    raise ApiError(409, f"{s['name']} is already in a task of {by.label}.")
+        pool = [r for r in _robots.values() if r.adopted and r.linked() and _pose(r)
                 and (r.info.get("stack") or {}).get("mode") == "navigation"]
         if body.get("robot") not in (None, "", "auto"):
             pool = [r for r in pool if r.machine == body["robot"]]
@@ -1347,12 +1763,16 @@ def _dispatch(body):
             reason = f"{'queued behind its current task' if busy else 'idle'}, {dist:.1f} m from {target['name']}"
             if len(cands) > 1:
                 reason += f"; next best {cands[1][3].label} ({cands[1][0] - cost:+.1f} m)"
+        link, start = chosen.link, chosen.mission["state"] in ("IDLE", "COMPLETED")
+        if typ == "transport":
+            _sent_tasks.append((time.monotonic(), chosen.machine, src["id"], dst["id"]))
     cmd = {"action": "add_task", "type": typ, "to_name": dst["name"], "to": dst}
     if typ == "transport":
         cmd.update(rack_id=src["id"], from_name=src["name"], **{"from": src})
-    chosen.link.command(cmd)
-    if (chosen.mission or {}).get("state") in ("IDLE", "COMPLETED"):
-        chosen.link.command({"action": "start"})
+    if not link.command(cmd):
+        raise ApiError(409, f"The link to {chosen.label} dropped; the task was not sent.")
+    if start and not link.command({"action": "start"}):
+        raise ApiError(409, f"The link to {chosen.label} dropped; the task is queued but not started.")
     event(f"Task {src['name'] + ' → ' if src and typ == 'transport' else ''}{dst['name']} → {chosen.label} ({reason}).",
           chosen.machine)
     return {"robot": chosen.machine, "label": chosen.label, "reason": reason}
@@ -1361,15 +1781,19 @@ def _dispatch(body):
 # ── Fleet state ────────────────────────────────────────────────────────
 def _warnings():
     out = []
+
+    def label(key):   # a robot just forgotten stays in the conflicts until the next tick
+        return _robots[key].label if key in _robots else "A removed robot"
+
     with _L:
         fleet = [r for r in _robots.values() if r.adopted]
         for c in _traffic["conflicts"]:
             if c["kind"] == "blocked":
-                la, lb = _robots[c["a"]].label, _robots[c["b"]].label
+                la, lb = label(c["a"]), label(c["b"])
                 out.append({"tone": "caution", "robots": [c["a"], c["b"]],
                             "text": f"{la} is stuck behind parked {lb}. Send {lb} to its dock or move it."})
             if c["kind"] == "deadlock":
-                la, lb = _robots[c["a"]].label, _robots[c["b"]].label
+                la, lb = label(c["a"]), label(c["b"])
                 out.append({"tone": "fault", "robots": [c["a"], c["b"]],
                             "text": f"{la} and {lb} block each other. Drive one aside from its console, or stop one task."})
         machines_by_id, domains = {}, {}
@@ -1391,14 +1815,18 @@ def _warnings():
         maps = {}
         for r in fleet:
             mp = _map_of(r)
-            if mp:
+            if mp and not r.lost:
                 maps.setdefault(mp, []).append(r)
         if len(maps) > 1:
             out.append({"tone": "caution", "robots": [r.machine for r in fleet],
                         "text": "Robots run different maps (or different copies of one). Only robots on "
                                 "the same map are kept apart; sync the map from the Maps tab."})
         for r in fleet:
-            if r.adopted and not r.online():
+            if r.lost:
+                out.append({"tone": "caution", "robots": [r.machine],
+                            "text": f"{r.label} dropped off the network. The others keep clear of where it was "
+                                    "last seen; clear it once the robot is no longer there."})
+            elif r.adopted and not r.online():
                 out.append({"tone": "caution", "robots": [r.machine], "text": f"{r.label} is not answering."})
             elif r.adopted and r.online() and not r.linked() and (r.info.get("stack") or {}).get("running"):
                 out.append({"tone": "caution", "robots": [r.machine],
@@ -1450,9 +1878,12 @@ class Handler(BaseHTTPRequestHandler):
         if n > 4 * 1024 * 1024:
             raise ApiError(413, "Body too large.")
         try:
-            return json.loads(self.rfile.read(n) or b"{}")
+            body = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
-            raise ApiError(400, "Expected a JSON body.")
+            body = None
+        if not isinstance(body, dict):
+            raise ApiError(400, "Expected a JSON object.")
+        return body
 
     def _route(self, method):
         u = urlparse(self.path)
@@ -1494,7 +1925,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "Type the robot's IP address or hostname.")
                 port = q.get("port") or "8088"
                 info = _http(f"http://{host}:{port}/api/robot", timeout=3)
-                r = _seen(info, socket.gethostbyname(host))
+                r = _seen(info, _resolve(host))
+                if r is None:
+                    raise ApiError(502, f"{host}:{port} answers, but not as a robot launcher.")
                 _manual_hosts.add(f"{host}:{port}")
                 _save_registry()
                 return self._json(200, {"ok": True, "robot": r.public()})
@@ -1514,17 +1947,31 @@ class Handler(BaseHTTPRequestHandler):
                 speed = r.info.get("max_speed")
                 return self._json(200, {"ok": True, "speed": speed})
             if r and method == "POST" and action in ("release", "forget"):
-                if r.link:
-                    r.link.command({"action": "fleet_detach"})
-                    r.link.stop()
-                    r.link = None
-                r.adopted, r.hold, r.mission = False, None, None
-                if action == "forget":
-                    with _L:
+                # Looked up before the lock: a name can take seconds to resolve.
+                known = {h: _resolve(h.split(":")[0]) for h in list(_manual_hosts)} if action == "forget" else {}
+                with _L:
+                    # adopted goes false with the link taken, so the supervisor
+                    # cannot relink the robot in between.
+                    link, r.link = r.link, None
+                    r.adopted, r.hold, r.mission, r.lost = False, None, None, None
+                    if action == "forget":
                         _robots.pop(r.machine, None)
-                        _manual_hosts.difference_update({h for h in _manual_hosts if h.split(":")[0] == r.host})
+                        _manual_hosts.difference_update({h for h, ip in known.items() if r.host in (ip, h.split(":")[0])})
+                if link and not link.detach():
+                    event(f"{r.label} could not be told it left the fleet. If it holds position, "
+                          "restart its stack.", r.machine, "warn")
                 _save_registry()
                 event(f"{r.label} removed from the fleet.", r.machine)
+                return self._json(200, {"ok": True})
+            if r and method == "POST" and action == "clear_obstacle":
+                with _L:
+                    if not r.lost:
+                        raise ApiError(409, f"{r.label} is not marked as an obstacle.")
+                    r.lost = r.mission = None   # no known position until it reports one
+                    r.beat_at = -math.inf
+                    _save_registry()
+                event(f"Operator cleared {r.label}'s last position; the others may drive there again.",
+                      r.machine, "warn")
                 return self._json(200, {"ok": True})
             if r and method == "POST" and action == "settings":
                 body = self._body()
@@ -1536,8 +1983,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(409, f"{clash[0].label} already uses that ID.")
                 info = _http(r.url("/api/robot"), method="POST", body=json.dumps(body).encode())
                 _seen(info, r.host)
-                if "max_speed" in body and r.link:
-                    r.link.command({"action": "set_speed", "speed": info.get("max_speed")})
+                if "max_speed" in body:
+                    r.applied_speed = None   # _speed_tick sends it, also when it is the same value
                 if r.adopted:
                     _save_registry()
                 return self._json(200, {"ok": True, "robot": r.public()})
@@ -1569,18 +2016,26 @@ class Handler(BaseHTTPRequestHandler):
                 if not r.adopted:
                     raise ApiError(409, "Add the robot to the fleet first.")
                 cmd = self._body()
-                if not r.link or not r.link.command(cmd):
+                linked, link = r.linked(), r.link
+                if not link or not link.command(cmd):
                     raise ApiError(409, f"{r.label} has no rosbridge link; start its stack first.")
+                if not linked:
+                    raise ApiError(409, f"{r.label} is not answering; the command may not have reached it.")
                 return self._json(200, {"ok": True})
             raise ApiError(404, "Not found.")
 
         if method == "POST" and rest == ["command"]:
             cmd = self._body()
-            sent = []
             with _L:
-                for r in _robots.values():
-                    if r.adopted and r.link and r.link.command(cmd):
-                        sent.append(r.machine)
+                targets = [(r.linked(), r) for r in _robots.values() if r.adopted and r.link]
+            # Answering robots first and without the lock: a dead link must not delay an E-stop
+            # for the others. A silent robot is tried too, but not reported as reached.
+            targets.sort(key=lambda t: not t[0])
+            sent = []
+            for linked, r in targets:
+                link = r.link
+                if link and link.command(cmd) and linked:
+                    sent.append(r.machine)
             event(f"Fleet command '{cmd.get('action')}' sent to {len(sent)} robot(s).",
                   tone="fault" if cmd.get("action") == "estop" else "info")
             return self._json(200, {"ok": True, "sent": sent})
@@ -1633,9 +2088,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and rest[1:] == ["import"]:
                 r = _get_robot(q.get("robot", ""))
                 loc = (r.mission or {}).get("locations")
-                if not loc:
+                if not loc or not any(loc[k] for k in ("lanes", "racks", "drop_zones")):
                     raise ApiError(409, f"{r.label} has not reported a layout yet.")
-                body = {**loc, "map": (_map_of(r) or [None])[0]}
+                body = {**{k: loc[k] for k in ("lanes", "racks", "drop_zones")}, "map": (_map_of(r) or [None])[0]}
                 return self._json(200, {"ok": True, "layout": _set_layout(body, source=r.label)})
 
         if rest[:1] == ["maps"]:
@@ -1667,7 +2122,7 @@ class Handler(BaseHTTPRequestHandler):
                     p = os.path.join(MAPS_DIR, name + e)
                     if os.path.exists(p):
                         os.remove(p)
-                _library_cache["at"] = 0
+                _library_cache["at"] = -math.inf
                 event(f"Map {name} removed from the fleet library.")
                 return self._json(200, {"ok": True})
         raise ApiError(404, "Not found.")
@@ -1704,6 +2159,7 @@ def main():
         # Deliberately no fleet_detach: robots that were driving under traffic
         # control hold position until the manager is back, rather than carry
         # on uncoordinated. Detach a robot from its own console to free it.
+        _save_registry(closing=True)
         event("Fleet manager stopped; managed robots hold their drives until it returns.")
 
 

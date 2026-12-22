@@ -16,6 +16,15 @@ const PAD = [
 /** On-screen hold-to-drive buttons; keyboard driving lives in useDrive (app-wide). */
 function DrivePad({ drive, disabled }) {
   const { held, press, release } = drive;
+  // Keys this pad holds down. If it goes away while pressed (a second finger
+  // switches the tab), no pointerup reaches it, so it lets go of them itself.
+  const mine = useRef(new Set());
+  const down = (k) => { mine.current.add(k); press(k); };
+  const up = (k) => { mine.current.delete(k); release(k); };
+  useEffect(() => {
+    const keys = mine.current;
+    return () => { keys.forEach(release); keys.clear(); };
+  }, [release]);
   return (
     <div className="pad" role="group" aria-label="Drive">
       {PAD.map(({ k, icon: Icon, label, col, row }) => {
@@ -29,12 +38,13 @@ function DrivePad({ drive, disabled }) {
             aria-label={`${label} (hold ${k.toUpperCase()})`}
             aria-pressed={on}
             disabled={disabled}
-            onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); press(k); }}
-            onPointerUp={() => release(k)}
-            onPointerCancel={() => release(k)}
-            onLostPointerCapture={() => release(k)}
-            onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); press(k); } }}
-            onKeyUp={(e) => { if (e.key === " " || e.key === "Enter") release(k); }}
+            onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); down(k); }}
+            onPointerUp={() => up(k)}
+            onPointerCancel={() => up(k)}
+            onLostPointerCapture={() => up(k)}
+            onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (!e.repeat) down(k); } }}
+            onKeyUp={(e) => { if (e.key === " " || e.key === "Enter") up(k); }}
+            onBlur={() => up(k)}
             onContextMenu={(e) => e.preventDefault()}
           >
             <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -66,8 +76,10 @@ function Steps({ task, step }) {
   );
 }
 
-function RobotPanel({ missionState, sendCommand, disabled, drive }) {
+function RobotPanel({ missionState, sendCommand, disabled, drive, estopped }) {
   const meta = missionMeta(missionState);
+  // The mission owns the lift while it drives, and nothing may move in an e-stop.
+  const liftOff = disabled || estopped || meta.tone === "live";
   const task = missionState.current_task;
   const pose = missionState.robot_pose;
   const [speed, setSpeed] = useState(num(missionState.speed, 0.4));
@@ -135,10 +147,10 @@ function RobotPanel({ missionState, sendCommand, disabled, drive }) {
           <h2>Manual drive</h2>
           <span className="count">Hold W A S D</span>
         </div>
-        <DrivePad drive={drive} disabled={disabled} />
+        <DrivePad drive={drive} disabled={disabled || drive.disabled} />
         <div className="lift">
-          <Button size="sm" icon={ChevronsUp} disabled={disabled} onClick={() => sendCommand({ action: "lift", height: 1.0 })}>Lift up</Button>
-          <Button size="sm" icon={ChevronsDown} disabled={disabled} onClick={() => sendCommand({ action: "lift", height: 0.0 })}>Lift down</Button>
+          <Button size="sm" icon={ChevronsUp} disabled={liftOff} onClick={() => sendCommand({ action: "lift", height: 1.0 })}>Lift up</Button>
+          <Button size="sm" icon={ChevronsDown} disabled={liftOff} onClick={() => sendCommand({ action: "lift", height: 0.0 })}>Lift down</Button>
         </div>
         <div className="speed">
           <div className="speed__head">
@@ -149,6 +161,7 @@ function RobotPanel({ missionState, sendCommand, disabled, drive }) {
             aria-label="Max speed"
             min={0.1} max={1} step={0.05}
             value={speed}
+            disabled={disabled}
             onValueChange={(v) => { editingSpeed.current = true; setSpeed(v); }}
             onValueCommit={(v) => { editingSpeed.current = false; if (!disabled) sendCommand({ action: "set_speed", speed: v }); }}
           />

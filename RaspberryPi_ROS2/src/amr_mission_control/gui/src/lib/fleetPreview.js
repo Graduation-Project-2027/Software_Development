@@ -81,6 +81,7 @@ class SimRobot {
     this.plan = [];
     this.exec = null;
     this.log = [];
+    this.logSeq = 0; // lines ever logged; `log` keeps only the last ones
     this.hold = null;
     this.clearSince = null;
     this.movingSince = null;
@@ -92,6 +93,7 @@ class SimRobot {
   get linked() { return this.adopted && this.info.stack.running; }
 
   say(message) {
+    this.logSeq += 1;
     this.log = [...this.log.slice(-60), { timestamp: now(), message }];
   }
 
@@ -587,6 +589,12 @@ export class FleetPreview {
       case "stop":
         if (r.exec?.task) r.exec.task.status = "queued";
         r.exec = null; r.plan = [];
+        // As on the robot: Stop never releases a latched emergency stop.
+        if (s.state === "ERROR") {
+          Object.assign(s, { current_task: null, current_step: "", progress: 0 });
+          r.say("Mission stopped. The emergency stop is still latched.");
+          break;
+        }
         Object.assign(s, { state: "IDLE", current_task: null, current_step: "", progress: 0 });
         r.say("Mission stopped.");
         break;
@@ -1034,11 +1042,12 @@ export class FleetConsole {
         const st = r?.info.stack || {};
         return { version: 2, running: !!st.running, target: st.target, mode: st.mode, map: st.map, started_at: f.started,
           rviz: { running: false, error: "Preview: no RViz." }, display: false, last_exit: null,
-          default_map: r?.info.default_map || "Hang1", maps_dir: "~/AMR/src/amr_navigation/maps", log_seq: r?.log.length || 0 };
+          default_map: r?.info.default_map || "Hang1", maps_dir: "~/AMR/src/amr_navigation/maps", log_seq: r?.logSeq || 0 };
       },
       logs: async (after) => {
-        const lines = (c.robot?.log || []).map((l, i) => ({ seq: i + 1, t: l.timestamp, source: "mission", text: l.message }));
-        return { lines: lines.filter((l) => l.seq > (after || 0)), last: lines.length };
+        const r = c.robot, log = r?.log || [], first = (r?.logSeq || 0) - log.length;
+        const lines = log.map((l, i) => ({ seq: first + i + 1, t: l.timestamp, source: "mission", text: l.message }));
+        return { lines: lines.filter((l) => l.seq > (after || 0)), last: r?.logSeq || 0 };
       },
       launch: ({ map }) => f.launch(c.robot.machine, map),
       stop: () => f.stopStack(c.robot.machine),

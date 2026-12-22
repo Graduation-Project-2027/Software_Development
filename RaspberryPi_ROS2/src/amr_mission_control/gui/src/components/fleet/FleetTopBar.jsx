@@ -4,6 +4,7 @@ import { Button, Tip, Sun } from "../ui";
 import { WorkspaceNav } from "../TopBar";
 import { isDriving } from "../../lib/traffic";
 import { cx } from "../../lib/cx";
+import { useToast } from "../../lib/toast";
 import ThemeSwitch from "../ThemeSwitch";
 
 function ManagerStatus({ fleet, onExitPreview }) {
@@ -38,7 +39,21 @@ function FleetTopBar({ fleet, workspace, onWorkspace, consoleLabel, onExitPrevie
   const holding = linked.filter((r) => r.hold).length;
   const paused = linked.filter((r) => r.mission?.state === "PAUSED").length;
   const usable = fleet.status === "online" && linked.length > 0;
-  const send = (cmd) => fleet.act((c) => c.commandAll(cmd));
+  const toast = useToast();
+  // The e-stop stays live while any robot is in the fleet, even if polling just
+  // failed or a robot isn't reporting: the manager sends to every link it has.
+  const running = robots.filter((r) => r.linked || r.stack?.running);
+  // Say how many robots got it: an e-stop that reached only some must not look done.
+  const send = (cmd) => fleet.act((c) => c.commandAll(cmd))
+    .then((res) => {
+      const n = res?.sent?.length ?? 0;
+      const want = (cmd.action !== "estop" ? linked : running.length ? running : robots).length;
+      if (n < want) {
+        toast({ title: `${cmd.action === "estop" ? "E-stop" : "Command"} reached ${n} of ${want} robots`,
+          body: "Stop the others from their consoles or on the robot.", tone: "error" });
+      } else if (cmd.action === "estop") toast({ title: `E-stop sent to ${n} robot${n === 1 ? "" : "s"}` });
+    })
+    .catch((e) => toast({ title: cmd.action === "estop" ? "E-stop not sent" : "Command not sent", body: e.message, tone: "error" }));
   const why = fleet.status !== "online" ? "Fleet manager offline" : !linked.length ? "No robot is linked" : undefined;
 
   const controls = [
@@ -85,9 +100,9 @@ function FleetTopBar({ fleet, workspace, onWorkspace, consoleLabel, onExitPrevie
         ))}
       </div>
 
-      <Tip label={usable ? "Emergency stop every robot in the fleet" : why} side="bottom">
+      <Tip label={robots.length ? "Emergency stop every robot in the fleet" : "No robot in the fleet"} side="bottom">
         <span className="tipwrap">
-          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => send({ action: "estop" })}>
+          <Button className="estop" variant="danger" icon={OctagonX} disabled={!robots.length} onClick={() => send({ action: "estop" })}>
             {compact ? "E-stop" : "E-stop all"}
           </Button>
         </span>

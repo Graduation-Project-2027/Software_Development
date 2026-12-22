@@ -32,6 +32,7 @@ import os
 import math
 import threading
 import time
+import traceback
 import uuid
 from enum import Enum
 from threading import Lock
@@ -59,6 +60,8 @@ from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformListener
 
 from amr_mission_control import indication
+from amr_mission_control.command_values import BadCommand, number, site
+from amr_mission_control.lane_path import progress_index, resume
 
 
 def _quaternion_to_yaw(x, y, z, w):
@@ -79,6 +82,11 @@ class MissionState(str, Enum):
     RETURNING = "RETURNING"
     ERROR = "ERROR"
     COMPLETED = "COMPLETED"
+
+
+# States in which the mission drives the wheels through Nav2 or its own moves.
+DRIVING_STATES = (MissionState.RUNNING, MissionState.NAVIGATING, MissionState.LIFTING,
+                  MissionState.DROPPING, MissionState.RETURNING)
 
 
 class MissionManagerNode(Node):
@@ -117,6 +125,9 @@ class MissionManagerNode(Node):
         # carrying.  Empty ⇒ not carrying.
         self._payload_legs = []
         self._lock = Lock()
+        # Serialises edits of self._locations against writing it to disk: the
+        # mission thread (rack states) and GUI commands both save it.
+        self._loc_lock = threading.RLock()
         self._paused = False
         self._cancel_requested = False
         self._nav_goal_handle = None
@@ -221,6 +232,15 @@ class MissionManagerNode(Node):
         # ── Teleop publisher (relayed from GUI) ──────────────────────
         self._cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
 
+        # ── Lane curve being followed ────────────────────────────────
+        # FollowPath skips the planner, so nobody publishes /plan then. Fleet
+        # traffic control needs the path ahead to keep robots apart.
+        self._plan_pub = self.create_publisher(Path, "/plan", 1)
+        self._lane_path = None         # (Path, [(x, y)]) while one is driven
+        self._lane_k = 0               # index of the robot on it
+        self._plan_left = False        # held: the last one published still stands
+        self._lane_path_lock = Lock()
+
         # ── Stack light + buzzer (CAN bridge -> body controller) ─────
         self._indicator_pub = self.create_publisher(Indicator, "/indicator", 10)
 
@@ -294,6 +314,9 @@ class MissionManagerNode(Node):
 
         # ── Periodic state broadcast (5 Hz) ──────────────────────────
         self.create_timer(0.2, self._publish_state)
+
+        # ── Rest of the lane curve while one is followed (1 Hz) ──────
+        self.create_timer(1.0, self._publish_lane_path)
 
         # ── Periodic rack-obstacles broadcast (3 Hz) ─────────────────
         self.create_timer(0.33, self._publish_rack_obstacles)
@@ -369,18 +392,13 @@ class MissionManagerNode(Node):
 
         # Inflation radius profiles.  We use three values:
         #   - normal: default safe inflation for general navigation
-        #   - pickup: medium inflation during empty-footprint approach.
-        #             Higher than carrying so the planner pulls paths to
-        #             the centerline of rack rows (avoids clipping legs).
-        #   - carrying: low inflation so the larger carrying footprint can
-        #               still find paths through the warehouse.
+        #   - pickup: the approach to a rack with the empty footprint.
+        #   - carrying: with a rack on top.
+        # Each must reach past the footprint's half diagonal, or Nav2 skips the
+        # footprint check near walls (see mission_manager.yaml).
         self.p_inflation_normal   = g("inflation_radius_normal", 0.55).double_value
-        # Low during the pickup approach: dock_servo (not Nav2) does the
-        # precise under-rack drive, so Nav2 must NOT be repelled by the rack
-        # legs its own lidar sees — otherwise it "fears" the staging point and
-        # creeps/stalls at the rack mouth.
-        self.p_inflation_pickup   = g("inflation_radius_pickup", 0.25).double_value
-        self.p_inflation_carrying = g("inflation_radius_carrying", 0.25).double_value
+        self.p_inflation_pickup   = g("inflation_radius_pickup", 0.55).double_value
+        self.p_inflation_carrying = g("inflation_radius_carrying", 0.80).double_value
 
         # ── Closed-loop docking controller ───────────────────────────
         # Robot half-extents (used to size staging so the footprint stops
@@ -471,6 +489,8 @@ class MissionManagerNode(Node):
         try:
             with open(self._locations_file, "r") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("top level is not a JSON object")
             self.get_logger().info(f"Loaded locations from {self._locations_file}")
             # Backfill missing keys for older files
             data.setdefault("racks", [])
@@ -479,13 +499,32 @@ class MissionManagerNode(Node):
             return data
         except Exception as e:
             self.get_logger().warn(f"Could not load locations: {e}")
+            if os.path.exists(self._locations_file):
+                # Unreadable, not missing: keep a copy, or the first save below
+                # would overwrite the operator's racks and lanes with this empty set.
+                backup = f"{self._locations_file}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
+                try:
+                    os.replace(self._locations_file, backup)
+                    self.get_logger().error(f"Locations file was unreadable; moved it to {backup}")
+                except OSError as e2:
+                    self.get_logger().error(f"Could not move the bad locations file aside: {e2}")
             return {"dock": {"x": 0, "y": 0, "yaw": 0, "name": "Dock"},
                     "racks": [], "drop_zones": [], "lanes": []}
 
     def _save_locations(self):
+        """Write the locations atomically: a crash or power cut mid-write leaves
+        the previous file, never a truncated one."""
+        tmp = f"{self._locations_file}.tmp"
         try:
-            with open(self._locations_file, "w") as f:
-                json.dump(self._locations, f, indent=2)
+            with self._loc_lock:
+                text = json.dumps(self._locations, indent=2)
+                d = os.path.dirname(os.path.abspath(self._locations_file))
+                os.makedirs(d, exist_ok=True)
+                with open(tmp, "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self._locations_file)
             self._log("Locations saved.")
         except Exception as e:
             self._log(f"ERROR: Could not save locations: {e}")
@@ -513,7 +552,19 @@ class MissionManagerNode(Node):
         except json.JSONDecodeError:
             self._log("ERROR: Invalid JSON command received.")
             return
+        if not isinstance(cmd, dict):
+            self._log("ERROR: A command must be a JSON object.")
+            return
+        try:
+            self._dispatch(cmd)
+        except BadCommand as e:
+            self._log(f"ERROR: Rejected '{cmd.get('action', '')}' command: {e}.")
+        except (TypeError, ValueError, KeyError, AttributeError) as e:
+            # A malformed command must never take the mission manager down with it.
+            self.get_logger().error(f"Malformed '{cmd.get('action', '')}' command ignored: {e!r}")
+            self._log(f"ERROR: Malformed '{cmd.get('action', '')}' command ignored.")
 
+    def _dispatch(self, cmd):
         action = cmd.get("action", "")
         if action == "fleet_heartbeat":  # several per second; not logged
             self._handle_fleet_heartbeat(cmd)
@@ -579,7 +630,13 @@ class MissionManagerNode(Node):
         # Source must be OCCUPIED (something to pick up) and destination
         # must be FREE (room for a rack).  Reject otherwise so the user
         # doesn't queue physically impossible tasks.
-        if cmd.get("type", "transport") == "transport":
+        task_type = cmd.get("type", "transport")
+        if task_type not in ("transport", "navigate"):
+            raise BadCommand(f"unknown task type {task_type!r}")
+        ends = {k: site(cmd[k], f"'{k}'") for k in ("from", "to") if cmd.get(k)}
+        if task_type == "navigate" and "to" not in ends:
+            raise BadCommand("a navigate task needs 'to'")
+        if task_type == "transport":
             src_id = (cmd.get("from") or {}).get("id")
             dst_id = (cmd.get("to") or {}).get("id")
             src_state = self._get_location_state(src_id)
@@ -598,12 +655,12 @@ class MissionManagerNode(Node):
 
         task = {
             "id": cmd.get("id", str(uuid.uuid4())[:8]),
-            "type": cmd.get("type", "transport"),  # transport | navigate
+            "type": task_type,  # transport | navigate
             "rack_id": cmd.get("rack_id", ""),
             "from_name": cmd.get("from_name", ""),
             "to_name": cmd.get("to_name", ""),
-            "from": cmd.get("from", {}),
-            "to": cmd.get("to", {}),
+            "from": ends.get("from", {}),
+            "to": ends.get("to", {}),
             "status": "queued",
         }
         with self._lock:
@@ -620,7 +677,13 @@ class MissionManagerNode(Node):
         order = cmd.get("order", [])
         with self._lock:
             id_map = {t["id"]: t for t in self._task_queue}
-            self._task_queue = [id_map[tid] for tid in order if tid in id_map]
+            if not isinstance(order, list):
+                raise BadCommand("'order' must be a list of task ids")
+            ordered = [id_map.pop(tid) for tid in order
+                       if isinstance(tid, str) and tid in id_map]
+            # Tasks the GUI did not list (added meanwhile, or the one running) stay queued,
+            # instead of silently vanishing with the reorder.
+            self._task_queue = ordered + list(id_map.values())
         self._log("Task queue reordered.")
 
     def _mission_busy(self):
@@ -631,8 +694,37 @@ class MissionManagerNode(Node):
 
     def _start_mission_thread(self):
         # Execute in a separate thread so the node keeps spinning
-        self._mission_thread = threading.Thread(target=self._execute_queue, daemon=True)
+        self._mission_thread = threading.Thread(target=self._run_mission, daemon=True)
         self._mission_thread.start()
+
+    def _run_mission(self):
+        """The mission thread. Afterwards the state must match why it ended.
+
+        STOP, PAUSE and E-STOP arrive on the ROS thread and set the state there, but the mission
+        thread may set its next step's state (NAVIGATING, ...) a moment later, notice the request
+        and return. Without this the robot stayed in that step's state with nothing running:
+        START and RESUME were refused. An unexpected exception used to end the thread silently.
+        """
+        try:
+            self._execute_queue()
+        except Exception as e:   # noqa: BLE001 - anything, so the robot is never left driving
+            self.get_logger().error(f"Mission thread failed: {e!r}\n{traceback.format_exc()}")
+            self._cmd_vel_pub.publish(Twist())
+            self._end_lane_path()
+            if self._nav_goal_handle is not None:
+                self._nav_goal_handle.cancel_goal_async()
+            self._state = MissionState.ERROR
+            self._error_kind = "task"
+            self._log(f"ERROR: The mission stopped on an internal error ({type(e).__name__}). "
+                      "The robot is stopped; check the mission manager log.")
+            return
+        if self._estop_latched:
+            self._state = MissionState.ERROR
+            self._error_kind = "estop"
+        elif self._paused:
+            self._state = MissionState.PAUSED
+        elif self._cancel_requested and self._state in DRIVING_STATES:
+            self._state = MissionState.IDLE
 
     def _handle_start(self):
         if self._estop_latched:
@@ -654,9 +746,9 @@ class MissionManagerNode(Node):
         self._start_mission_thread()
 
     def _handle_pause(self):
-        if self._state in (MissionState.RUNNING, MissionState.NAVIGATING,
-                           MissionState.LIFTING, MissionState.DROPPING):
+        if self._state in DRIVING_STATES:
             self._paused = True
+            self._end_lane_path()
             self._state = MissionState.PAUSED
             # Cancel current nav goal if navigating
             if self._nav_goal_handle is not None:
@@ -676,6 +768,7 @@ class MissionManagerNode(Node):
     def _handle_stop(self):
         self._cancel_requested = True
         self._paused = False
+        self._end_lane_path()
         if self._nav_goal_handle is not None:
             self._nav_goal_handle.cancel_goal_async()
         self._current_task = None
@@ -693,6 +786,7 @@ class MissionManagerNode(Node):
         self._paused = False
         # Stop all movement immediately
         self._cmd_vel_pub.publish(Twist())
+        self._end_lane_path()
         if self._nav_goal_handle is not None:
             self._nav_goal_handle.cancel_goal_async()
         self._state = MissionState.ERROR
@@ -729,12 +823,16 @@ class MissionManagerNode(Node):
         self._error_kind = ""
 
     def _safety_online(self):
-        return self._safety is not None and time.time() - self._safety_time < 1.5 and self._safety.online
+        return self._safety is not None and time.monotonic() - self._safety_time < 1.5 and self._safety.online
 
     def _safety_cb(self, msg: SafetyStatus):
         was_active = self._safety is not None and self._safety.online and self._safety.estop_active
+        relay_fault = self._safety is not None and self._safety.relay_fault
         self._safety = msg
-        self._safety_time = time.time()
+        self._safety_time = time.monotonic()
+        if msg.online and msg.relay_fault and not relay_fault:
+            self._log("E-STOP RELAY FAULT: the e-stop can only brake, not cut the motor power. "
+                      "Pull the battery plug and check the relay.")
         if not msg.online:
             return
         if msg.estop_active and not was_active and not self._estop_latched:
@@ -749,10 +847,10 @@ class MissionManagerNode(Node):
 
     def _lift_cb(self, msg: LiftStatus):
         self._lift = msg
-        self._lift_time = time.time()
+        self._lift_time = time.monotonic()
 
     def _lift_online(self):
-        return self._lift is not None and time.time() - self._lift_time < 1.5 and self._lift.online
+        return self._lift is not None and time.monotonic() - self._lift_time < 1.5 and self._lift.online
 
     def _move_lift(self, height, fallback_wait):
         """Command the lift and wait until it is there.
@@ -766,9 +864,9 @@ class MissionManagerNode(Node):
         if not self._lift_online():
             time.sleep(fallback_wait)
             return True
-        deadline = time.time() + self.p_lift_timeout
+        deadline = time.monotonic() + self.p_lift_timeout
         time.sleep(0.5)                 # let the controller take the command
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if self._cancel_requested:
                 return False
             lift = self._lift
@@ -786,7 +884,7 @@ class MissionManagerNode(Node):
 
     def _board_cb(self, msg: HoverboardStatus):
         self._board = msg
-        self._board_time = time.time()
+        self._board_time = time.monotonic()
         if msg.online and msg.battery_low and not self._battery_warned:
             self._battery_warned = True
             self._log(f"⚠ Battery low ({msg.battery_voltage:.1f} V, {msg.battery_percent} %). "
@@ -804,7 +902,17 @@ class MissionManagerNode(Node):
                                 if f.result() is not None
                                 else "Hardware e-stop call failed."))
 
+    def _refuse_in_error(self, what):
+        """After an e-stop or a failed task a new drive must not wait in the queue: it would start by
+        itself later, when somebody has long forgotten it."""
+        if self._state != MissionState.ERROR:
+            return False
+        self._log(f"{what} refused: release the e-stop or clear the fault first.")
+        return True
+
     def _handle_return_to_dock(self):
+        if self._refuse_in_error("Return to dock"):
+            return
         dock = self._locations.get("dock", {})
         if not dock:
             self._log("No dock position configured.")
@@ -828,33 +936,37 @@ class MissionManagerNode(Node):
         # location-list edit from the GUI (renaming, etc.) would wipe out
         # which racks are currently free/occupied.
         prev_state = {}
-        for key in ("racks", "drop_zones"):
-            for loc in self._locations.get(key, []):
-                if loc.get("id"):
-                    prev_state[loc["id"]] = loc.get("state")
+        with self._loc_lock:
+            for key in ("racks", "drop_zones"):
+                for loc in self._locations.get(key, []):
+                    if loc.get("id"):
+                        prev_state[loc["id"]] = loc.get("state")
 
         def restore_state(items, default):
+            items = [site(it, "a location") for it in items]
             for it in items:
                 if "state" not in it:
                     it["state"] = prev_state.get(it.get("id"), default)
             return items
 
-        self._locations["racks"] = restore_state(
-            cmd.get("racks", []), default="occupied")
-        self._locations["drop_zones"] = restore_state(
-            cmd.get("drop_zones", []), default="free")
-        self._save_locations()
+        with self._loc_lock:
+            self._locations["racks"] = restore_state(
+                cmd.get("racks", []), default="occupied")
+            self._locations["drop_zones"] = restore_state(
+                cmd.get("drop_zones", []), default="free")
+            self._save_locations()
         self._publish_rack_obstacles()
 
     def _handle_update_dock(self, cmd):
+        dock = site(cmd, "the dock")
         self._locations["dock"] = {
-            "x": cmd.get("x", 0.0),
-            "y": cmd.get("y", 0.0),
-            "yaw": cmd.get("yaw", 0.0),
+            "x": dock["x"],
+            "y": dock["y"],
+            "yaw": dock["yaw"],
             "name": cmd.get("name", "Dock"),
         }
         self._save_locations()
-        self._log(f"Dock updated to ({cmd.get('x')}, {cmd.get('y')})")
+        self._log(f"Dock updated to ({dock['x']:.2f}, {dock['y']:.2f})")
 
     def _handle_update_lanes(self, cmd):
         """Replace the lane set with the GUI's authoritative copy.
@@ -866,7 +978,7 @@ class MissionManagerNode(Node):
         cleaned = []
         for lane in lanes_in:
             pts = [
-                {"x": float(p["x"]), "y": float(p["y"])}
+                {"x": number(p, "x"), "y": number(p, "y")}
                 for p in lane.get("points", [])
                 if "x" in p and "y" in p
             ]
@@ -884,9 +996,19 @@ class MissionManagerNode(Node):
         self._log(f"Lanes updated: {len(cleaned)} polyline(s).")
 
     def _handle_teleop(self, cmd):
+        lx = number(cmd, "lx", 0.0, lo=-1.0, hi=1.0)
+        az = number(cmd, "az", 0.0, lo=-1.0, hi=1.0)
+        if self._state in DRIVING_STATES and (lx or az):
+            # Nav2 owns /cmd_vel during a mission; a joystick would fight it.
+            self.get_logger().warning(
+                f"Teleop ignored while the mission is {self._state.value}: pause or stop it first",
+                throttle_duration_sec=2.0)
+            return
+        if self._estop_latched and (lx or az):
+            self.get_logger().warning("Teleop ignored: the emergency stop is latched",
+                                      throttle_duration_sec=2.0)
+            return
         twist = Twist()
-        lx = float(cmd.get("lx", 0.0))
-        az = float(cmd.get("az", 0.0))
         # Scale by speed multiplier (GUI sends ±1 relative values)
         # The speed values from the GUI are already in the 0.4 range,
         # so we scale by multiplier / 0.4.  Sideways (ly) is ignored: diff drive.
@@ -904,7 +1026,7 @@ class MissionManagerNode(Node):
         if not f["managed"]:
             self._log(f"Fleet manager {cmd.get('manager', '')} connected; "
                       "drives now follow fleet traffic control.")
-        elif time.time() - f["beat"] > f["ttl"]:
+        elif time.monotonic() - f["beat"] > f["ttl"]:
             self._log("Fleet manager is back.")
         if hold and not f["hold"]:
             self._log(f"Holding for {by or 'another robot'}"
@@ -918,14 +1040,18 @@ class MissionManagerNode(Node):
         retreat = cmd.get("retreat")
         if hold and retreat and cmd.get("retreat_id") != f["retreat_id"]:
             try:
-                f["retreat"] = [(float(x), float(y)) for x, y in retreat]
-                f["retreat_id"] = cmd.get("retreat_id")
+                path = [(float(x), float(y)) for x, y in retreat]
                 into = cmd.get("retreat_into")
-                f["retreat_into"] = ((float(into["x"]), float(into["y"]), float(into.get("yaw", 0.0)))
-                                     if into else None)
-            except (TypeError, ValueError):
+                into = ((float(into["x"]), float(into["y"]), float(into.get("yaw", 0.0)))
+                        if into else None)
+                # NaN / inf would turn into NaN wheel speeds in the closed-loop drives.
+                if not all(math.isfinite(v) for v in [c for p in path for c in p] + list(into or ())):
+                    raise ValueError("non-finite retreat")
+                f["retreat"], f["retreat_id"], f["retreat_into"] = path, cmd.get("retreat_id"), into
+            except (TypeError, ValueError, KeyError, AttributeError):
+                # Bad back-off: ignore it, but keep the heartbeat (below) so the lease stays alive.
                 f["retreat"] = None
-        f.update(managed=True, manager=str(cmd.get("manager", "")), beat=time.time(), ttl=ttl,
+        f.update(managed=True, manager=str(cmd.get("manager", "")), beat=time.monotonic(), ttl=ttl,
                  hold=hold, by=by, reason=str(cmd.get("reason", "")))
 
     def _handle_fleet_detach(self):
@@ -935,7 +1061,7 @@ class MissionManagerNode(Node):
 
     def _fleet_lease_lost(self):
         f = self._fleet
-        return f["managed"] and time.time() - f["beat"] > f["ttl"]
+        return f["managed"] and time.monotonic() - f["beat"] > f["ttl"]
 
     def _fleet_held(self):
         return self._fleet["managed"] and (self._fleet["hold"] or self._fleet_lease_lost())
@@ -964,8 +1090,7 @@ class MissionManagerNode(Node):
         return not (self._cancel_requested or self._paused)
 
     def _handle_set_speed(self, cmd):
-        speed = float(cmd.get("speed", 0.4))
-        speed = max(0.1, min(1.0, speed))
+        speed = number(cmd, "speed", 0.4, lo=0.1, hi=1.0)
         self._speed_multiplier = speed
         self._set_nav_max_speed(speed)
         self._log(f"Max speed set to {speed:.2f} m/s")
@@ -987,7 +1112,13 @@ class MissionManagerNode(Node):
 
     def _handle_lift(self, cmd):
         # The GUI sends 1.0 for "up": never command past the lift's travel.
-        height = max(0.0, min(self.p_lift_height, float(cmd.get("height", 0.0))))
+        # number() rejects NaN: min(lift_height, nan) would have meant "all the way up".
+        height = number(cmd, "height", 0.0, lo=0.0, hi=self.p_lift_height)
+        if self._state in DRIVING_STATES or self._mission_busy():
+            # The mission owns the lift: lowering mid-drive drops the rack in the aisle.
+            self._log(f"Lift command ignored while the mission is {self._state.value}: "
+                      "pause or stop it first.")
+            return
         msg = Float64()
         msg.data = height
         self._lift_pub.publish(msg)
@@ -1003,9 +1134,11 @@ class MissionManagerNode(Node):
 
     def _handle_navigate_to(self, cmd):
         """Direct click-to-navigate from the map."""
-        x = float(cmd.get("x", 0.0))
-        y = float(cmd.get("y", 0.0))
-        yaw = float(cmd.get("yaw", 0.0))
+        if self._refuse_in_error("Drive"):
+            return
+        x = number(cmd, "x")
+        y = number(cmd, "y")
+        yaw = number(cmd, "yaw", 0.0)
         task = {
             "id": str(uuid.uuid4())[:8],
             "type": "navigate",
@@ -1048,8 +1181,10 @@ class MissionManagerNode(Node):
                 return
 
             with self._lock:
-                if self._task_queue and self._task_queue[0]["id"] == task["id"]:
-                    self._task_queue.pop(0)
+                # By identity, wherever it is now: return_to_dock / navigate_to insert at the
+                # front while a task runs, and popping only a matching queue[0] left the
+                # finished task queued, so it ran a second time.
+                self._task_queue = [t for t in self._task_queue if t is not task]
 
             task["status"] = "done" if success else "failed"
 
@@ -1160,12 +1295,16 @@ class MissionManagerNode(Node):
 
             # ── Step 3b: Insert to the EXACT drop coordinate ─────────
             # No legs to servo on at an empty slot, so close the loop on
-            # map localization: holonomic P-servo straight onto the drop
-            # pose.  This is what fixes "leaves it in the aisle".
+            # map localization: line-follow straight onto the drop pose.
+            # This is what fixes "leaves it in the aisle".
             if dst:
                 self._current_task_step = "inserting"
-                self._drive_to_map_point(
+                inserted = self._drive_to_map_point(
                     dst["x"], dst["y"], dst_yaw, label="drop insert")
+                if not inserted and not (self._cancel_requested or self._paused):
+                    self._log("ERROR: Could not drive into the drop slot; the rack stays on "
+                              "the robot rather than being set down short of it.")
+                    return False
 
             if self._cancel_requested or self._paused:
                 return False
@@ -1184,9 +1323,12 @@ class MissionManagerNode(Node):
 
             # ── Step 4b: Retreat straight back into the aisle ────────
             if dst:
-                self._drive_straight_closed_loop(
-                    -self.p_retreat_clearance,
-                    label="Retreating to aisle")
+                if not self._drive_straight_closed_loop(
+                        -self.p_retreat_clearance, label="Retreating to aisle"):
+                    if not (self._cancel_requested or self._paused):
+                        self._log("ERROR: The rack is down but the robot could not back "
+                                  "out of the slot.")
+                    return False
 
             self._log(f"Transport complete: "
                       f"{task.get('from_name')} → {task.get('to_name')}")
@@ -1272,9 +1414,12 @@ class MissionManagerNode(Node):
         # Pure straight reverse with lateral + yaw hold, closed-loop
         # on odom, so the carried rack pulls out without swinging.
         if src:
-            self._drive_straight_closed_loop(
-                -self.p_extract_clearance,
-                label="Extracting rack to aisle")
+            if not self._drive_straight_closed_loop(
+                    -self.p_extract_clearance, label="Extracting rack to aisle"):
+                # Never hand Nav2 a lifted rack that is still between the legs of its slot.
+                if not (self._cancel_requested or self._paused):
+                    self._log("ERROR: Could not pull the rack out into the aisle.")
+                return False
             time.sleep(0.3)
             self._clear_costmaps()
             time.sleep(0.5)
@@ -1329,10 +1474,11 @@ class MissionManagerNode(Node):
         )
 
         # Wait for goal acceptance (callbacks fire from the main executor)
-        t0 = time.time()
+        t0 = time.monotonic()
         while not future.done():
-            if time.time() - t0 > self.p_nav_timeout:
+            if time.monotonic() - t0 > self.p_nav_timeout:
                 self._log("Nav2 goal send timed out!")
+                self._cancel_if_accepted_late(future)
                 return False
             time.sleep(self.p_nav_poll)
 
@@ -1370,6 +1516,19 @@ class MissionManagerNode(Node):
         else:
             self._log(f"Navigation failed with status {result.status}")
             return False
+
+    @staticmethod
+    def _cancel_if_accepted_late(send_future):
+        """A goal whose acceptance we stopped waiting for must not drive the robot
+        with nobody watching it: cancel it if the server accepts it after all."""
+        def cancel(f):
+            try:
+                handle = f.result()
+                if handle is not None and handle.accepted:
+                    handle.cancel_goal_async()
+            except Exception:   # noqa: BLE001 - best effort, runs in the executor
+                pass
+        send_future.add_done_callback(cancel)
 
     def _nav_feedback_cb(self, feedback_msg):
         fb = feedback_msg.feedback
@@ -1639,12 +1798,13 @@ class MissionManagerNode(Node):
     def _turn_in_place(self, yaw, tol=0.05, timeout=15.0):
         """Rotate on the spot to *yaw* (map frame), closed-loop on TF."""
         dt = 1.0 / self.p_drive_rate
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             if self._cancel_requested or self._paused:
                 break
             pose = self._get_tf_pose("map")
             if pose is None:
+                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
                 time.sleep(dt)
                 continue
             err = self._wrap_angle(yaw - pose[2])
@@ -1698,8 +1858,11 @@ class MissionManagerNode(Node):
              target_yaw, so the robot is already aligned for the
              perpendicular hop from foot → staging → rack.
 
-        Returns True on success / no lanes defined / disconnected graph,
-        False if a Nav2 hop failed.
+        Returns True on success or when no lanes are defined, False if a hop
+        failed or no lane route exists. With lanes defined the caller's next
+        move (_approach_site) is a straight closed-loop drive that does not
+        avoid obstacles, so a missing route must fail the task, not fall
+        through to that drive across the warehouse.
         """
         lanes = self._locations.get("lanes", [])
         if not lanes:
@@ -1712,8 +1875,8 @@ class MissionManagerNode(Node):
         # Step 1: find perpendicular foot on the approach side
         foot_info = self._find_lane_approach_foot(target_x, target_y, target_yaw)
         if foot_info is None:
-            self._log("  Lane routing: no perpendicular foot found.")
-            return True
+            self._log("ERROR: Lane routing: no lane leads to the target.")
+            return False
         foot_x, foot_y, a_node, b_node, t = foot_info
 
         # Step 2: onto the lane (straight back out of a slot or the dock),
@@ -1725,7 +1888,8 @@ class MissionManagerNode(Node):
         start_xy = (self._robot_pose["x"], self._robot_pose["y"])
         here = self._nearest_lane_foot(start_xy[0], start_xy[1])
         if here is None:
-            return True
+            self._log("ERROR: Lane routing: the robot is not near any lane.")
+            return False
         hx, hy, ha, hb, _ = here
         start_node = -1  # virtual node: the robot's own spot on the lane
         edges = dict(edges)
@@ -1762,8 +1926,9 @@ class MissionManagerNode(Node):
         a_cost = reach_cost(a_node) if (b_node, a_node) not in ow else float("inf")
         b_cost = reach_cost(b_node) if (a_node, b_node) not in ow else float("inf")
         if a_cost == float("inf") and b_cost == float("inf"):
-            self._log("  Lane routing: graph disconnected from start.")
-            return True
+            self._log("ERROR: Lane routing: no lane connection from the robot to the target "
+                      "(check the lanes and their one-way directions).")
+            return False
         end_node = a_node if a_cost <= b_cost else b_node
 
         # Step 3: reconstruct node path from start to end
@@ -1773,8 +1938,8 @@ class MissionManagerNode(Node):
             node_path = [end_node]
             while node_path[-1] != start_node:
                 if node_path[-1] not in prev:
-                    self._log("  Lane routing: cannot reach foot endpoint.")
-                    return True
+                    self._log("ERROR: Lane routing: cannot reach the target's lane segment.")
+                    return False
                 node_path.append(prev[node_path[-1]])
             node_path.reverse()
 
@@ -1873,19 +2038,60 @@ class MissionManagerNode(Node):
                      for i in range(1, len(pts)))
         self._log(f"  Following lane curve: {length:.1f} m, corners rounded at "
                   f"{self.p_lane_radius:.2f} m.")
+        k = 0
+        if not self._wait_fleet_clear():
+            return False
         while True:
-            if not self._wait_fleet_clear():
-                return False
-            result = self._send_follow(pts)
+            result = self._send_follow(pts[k:])
             if result != "held":
                 return result
-            # Held by fleet traffic: resume from the closest point ahead.
+            # Held by fleet traffic: go on from where it then stands on the curve.
+            k += self._lane_k
+            if not self._wait_fleet_clear():
+                self._end_lane_path()
+                return False
             self._update_robot_pose()
-            rx, ry = self._robot_pose["x"], self._robot_pose["y"]
-            k = min(range(len(pts)), key=lambda i: math.hypot(pts[i][0] - rx, pts[i][1] - ry))
-            pts = pts[k:]
-            if len(pts) < 2:
+            pts, k = resume(pts, self._robot_pose["x"], self._robot_pose["y"], k)
+            if len(pts) - k < 2:
+                self._end_lane_path()
                 return True
+
+    def _begin_lane_path(self, path, pts):
+        """Publish path on /plan now, then what is left of it once a second."""
+        with self._lane_path_lock:
+            if self._cancel_requested or self._paused:
+                return      # stopped just now: that handler has already cleared /plan
+            self._lane_path, self._lane_k, self._plan_left = (path, pts), 0, False
+        self._publish_lane_path()
+
+    def _publish_lane_path(self):
+        with self._lane_path_lock:      # so an older rest can never follow the final empty one
+            if self._lane_path is None:
+                return
+            path, pts = self._lane_path
+            self._lane_k = progress_index(pts, self._robot_pose["x"], self._robot_pose["y"], self._lane_k)
+            self._publish_plan(path.poses[self._lane_k:])
+
+    def _end_lane_path(self, held=False):
+        """The curve is no longer driven: an empty /plan clears it at once. In a fleet hold the
+        last one stands, because the robot goes on along it and still claims it. Does nothing
+        when no lane curve was published, so it never clears a plan of the Nav2 planner."""
+        with self._lane_path_lock:
+            if self._lane_path is None and not self._plan_left:
+                return
+            if self._lane_path is not None:
+                self._lane_k = progress_index(self._lane_path[1], self._robot_pose["x"],
+                                              self._robot_pose["y"], self._lane_k)
+            self._lane_path, self._plan_left = None, held
+            if not held:
+                self._publish_plan([])
+
+    def _publish_plan(self, poses):
+        msg = Path()
+        msg.header.frame_id = "map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.poses = poses
+        self._plan_pub.publish(msg)
 
     def _drive_back_off(self, pts):
         """A straight back-off (up a spur) is one closed-loop straight drive,
@@ -1897,7 +2103,18 @@ class MissionManagerNode(Node):
             abs(-(x - x0) * (y1 - y0) / L + (y - y0) * (x1 - x0) / L) < 0.05 for x, y in pts)
         if straight:
             self._update_robot_pose()
-            return self._drive_to_map_point(x1, y1, self._robot_pose["yaw"], label="back off")
+            path = Path()
+            for x, y in pts:
+                ps = PoseStamped()
+                ps.header.frame_id = "map"
+                ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+                ps.pose.orientation.w = 1.0
+                path.poses.append(ps)
+            self._begin_lane_path(path, pts)
+            try:
+                return self._drive_to_map_point(x1, y1, self._robot_pose["yaw"], label="back off")
+            finally:
+                self._end_lane_path()
         return self._follow_reverse(pts)
 
     def _follow_reverse(self, pts):
@@ -1926,27 +2143,44 @@ class MissionManagerNode(Node):
         if hasattr(goal, "goal_checker_id"):
             goal.goal_checker_id = "general_goal_checker"
         future = self._follow_client.send_goal_async(goal)
-        t0 = time.time()
+        t0 = time.monotonic()
         while not future.done():
-            if time.time() - t0 > self.p_nav_timeout:
+            if time.monotonic() - t0 > self.p_nav_timeout:
+                self._cancel_if_accepted_late(future)
                 return False
             time.sleep(self.p_nav_poll)
         handle = future.result()
         if handle is None or not handle.accepted:
             self._log("  Back-off path rejected by the controller.")
             return False
+        self._nav_goal_handle = handle      # so STOP / E-STOP cancel it at once
         result = handle.get_result_async()
-        t0 = time.time()
-        while not result.done():
-            if self._cancel_requested or self._paused or self._fleet_lease_lost() or time.time() - t0 > 60:
-                handle.cancel_goal_async()
-                return False
-            time.sleep(0.1)
+        self._begin_lane_path(path, pts)
+        try:
+            t0 = time.monotonic()
+            while not result.done():
+                if self._cancel_requested or self._paused or self._fleet_lease_lost() or time.monotonic() - t0 > 60:
+                    handle.cancel_goal_async()
+                    self._nav_goal_handle = None
+                    return False
+                time.sleep(0.1)
+        finally:
+            self._end_lane_path()
+        self._nav_goal_handle = None
         return result.result().status == 4
 
     def _send_follow(self, pts):
         """One FollowPath goal along pts. True / False / None as
-        _follow_smoothed, or "held" when fleet traffic stopped it."""
+        _follow_smoothed, or "held" when fleet traffic stopped it.
+        The rest of the curve is on /plan while it runs."""
+        result = None
+        try:
+            result = self._run_follow(pts)
+            return result
+        finally:
+            self._end_lane_path(held=result == "held")
+
+    def _run_follow(self, pts):
         path = Path()
         path.header.frame_id = "map"
         path.header.stamp = self.get_clock().now().to_msg()
@@ -1968,10 +2202,11 @@ class MissionManagerNode(Node):
             goal.goal_checker_id = "general_goal_checker"
 
         future = self._follow_client.send_goal_async(goal)
-        t0 = time.time()
+        t0 = time.monotonic()
         while not future.done():
-            if time.time() - t0 > self.p_nav_timeout:
+            if time.monotonic() - t0 > self.p_nav_timeout:
                 self._log("  Lane curve goal send timed out.")
+                self._cancel_if_accepted_late(future)
                 return None
             time.sleep(self.p_nav_poll)
         handle = future.result()
@@ -1981,7 +2216,8 @@ class MissionManagerNode(Node):
 
         self._nav_goal_handle = handle
         result_future = handle.get_result_async()
-        t0 = time.time()
+        self._begin_lane_path(path, pts)
+        t0 = time.monotonic()
         while not result_future.done():
             if self._cancel_requested or self._paused:
                 try:
@@ -1996,7 +2232,7 @@ class MissionManagerNode(Node):
                     pass
                 self._nav_goal_handle = None
                 return "held"
-            if time.time() - t0 > self.p_lane_timeout:
+            if time.monotonic() - t0 > self.p_lane_timeout:
                 handle.cancel_goal_async()
                 self._log("  Lane curve timed out.")
                 return None
@@ -2127,6 +2363,9 @@ class MissionManagerNode(Node):
         stalled, else the timestamp the stall began.
         """
         cmd_mag = math.hypot(vx, vy)
+        if self._odom_time is None or time.monotonic() - self._odom_time > 0.5:
+            # No fresh measured speed: a frozen reading would look like a stall forever.
+            return vx, vy, None
         act_mag = math.hypot(self._odom_vel[0], self._odom_vel[1])
         # Stalled if we want to move but are dragging at < stall_ratio of the
         # command (or essentially stopped).  This catches the partial drag at
@@ -2134,7 +2373,7 @@ class MissionManagerNode(Node):
         stall_thresh = max(self.p_stall_speed_eps,
                            self.p_stall_ratio * cmd_mag)
         if cmd_mag > self.p_stall_speed_eps and act_mag < stall_thresh:
-            now = time.time()
+            now = time.monotonic()
             if stall_since is None:
                 return vx, vy, now
             if now - stall_since > self.p_stall_time:
@@ -2297,7 +2536,7 @@ class MissionManagerNode(Node):
         retries = 0
         lost = 0
         lost_limit = int(self.p_dock_lost_timeout * self.p_dock_rate)
-        t0 = time.time()
+        t0 = time.monotonic()
         last_log = 0.0
         stall_since = None
         self._log(f"  Docking servo: locking onto {label} legs...")
@@ -2306,7 +2545,7 @@ class MissionManagerNode(Node):
             if self._cancel_requested or self._paused:
                 self._cmd_vel_pub.publish(Twist())
                 return False
-            if time.time() - t0 > self.p_dock_timeout:
+            if time.monotonic() - t0 > self.p_dock_timeout:
                 self._cmd_vel_pub.publish(Twist())
                 self._log("  Docking timed out.")
                 return False
@@ -2388,7 +2627,7 @@ class MissionManagerNode(Node):
             self._cmd_vel_pub.publish(twist)
 
             # Throttled live telemetry (~1 Hz) for tuning.
-            now = time.time()
+            now = time.monotonic()
             if now - last_log > 1.0:
                 last_log = now
                 ov = self._odom_vel
@@ -2408,7 +2647,7 @@ class MissionManagerNode(Node):
         """
         pos_tol = self.p_drive_pos_tol if pos_tol is None else pos_tol
         dt = 1.0 / self.p_drive_rate
-        t0 = time.time()
+        t0 = time.monotonic()
         if label:
             self._log(f"  Driving to ({tx:.2f}, {ty:.2f}) [{label}]...")
 
@@ -2416,13 +2655,14 @@ class MissionManagerNode(Node):
             if self._cancel_requested or self._paused:
                 self._cmd_vel_pub.publish(Twist())
                 return False
-            if time.time() - t0 > self.p_drive_timeout:
+            if time.monotonic() - t0 > self.p_drive_timeout:
                 self._cmd_vel_pub.publish(Twist())
                 self._log("  Drive-to-point timed out.")
                 return False
 
             pose = self._get_tf_pose("map")
             if pose is None:
+                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
                 time.sleep(dt)
                 continue
             rx, ry, ryaw = pose
@@ -2464,7 +2704,7 @@ class MissionManagerNode(Node):
         x0, y0, yaw0 = start
         c0, s0 = math.cos(yaw0), math.sin(yaw0)
         dt = 1.0 / self.p_drive_rate
-        t0 = time.time()
+        t0 = time.monotonic()
         stall_since = None
         if label:
             self._log(f"  {label} ({distance:+.2f} m, closed-loop)...")
@@ -2473,13 +2713,14 @@ class MissionManagerNode(Node):
             if self._cancel_requested or self._paused:
                 self._cmd_vel_pub.publish(Twist())
                 return False
-            if time.time() - t0 > self.p_drive_timeout:
+            if time.monotonic() - t0 > self.p_drive_timeout:
                 self._cmd_vel_pub.publish(Twist())
                 self._log("  Straight drive timed out.")
                 return False
 
             pose = self._get_tf_pose("odom")
             if pose is None:
+                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
                 time.sleep(dt)
                 continue
             rx, ry, ryaw = pose
@@ -2598,11 +2839,32 @@ class MissionManagerNode(Node):
             self._apply_params(client, name, params)
 
         # Clear costmaps so stale obstacles are removed
-        time.sleep(0.3)
+        if self._on_mission_thread():
+            time.sleep(0.3)
         self._clear_costmaps()
 
+    def _on_mission_thread(self):
+        """Blocking waits are only allowed here. rclpy.spin() runs a single-threaded
+        executor: a callback that sleeps or polls a future stalls every other callback,
+        e-stop and GUI commands included, and the future it polls can never complete."""
+        return threading.current_thread() is self._mission_thread
+
     def _apply_params(self, client, name, params):
-        """Send a SetParameters request and wait briefly for response."""
+        """Send a SetParameters request; on the mission thread wait briefly for
+        the response, from a ROS callback just log it when it arrives."""
+        def report(future):
+            try:
+                resp = future.result()
+            except Exception as e:   # noqa: BLE001
+                self.get_logger().warn(f"[Carrying] {name} error: {e}")
+                return
+            if resp and resp.results:
+                failed = [r.reason for r in resp.results if not r.successful]
+                if failed:
+                    self.get_logger().warn(
+                        f"[Carrying] {name} partial failure: {failed}")
+                else:
+                    self.get_logger().info(f"[Carrying] {name} updated OK")
         try:
             if not client.service_is_ready():
                 self.get_logger().warn(
@@ -2610,23 +2872,28 @@ class MissionManagerNode(Node):
                 return
             req = SetParameters.Request(parameters=params)
             future = client.call_async(req)
-            t0 = time.time()
-            while not future.done() and time.time() - t0 < 3.0:
+            if not self._on_mission_thread():
+                future.add_done_callback(report)
+                return
+            t0 = time.monotonic()
+            while not future.done() and time.monotonic() - t0 < 3.0:
                 time.sleep(0.05)
             if future.done():
-                resp = future.result()
-                if resp and resp.results:
-                    failed = [r.reason for r in resp.results if not r.successful]
-                    if failed:
-                        self.get_logger().warn(
-                            f"[Carrying] {name} partial failure: {failed}")
-                    else:
-                        self.get_logger().info(f"[Carrying] {name} updated OK")
+                report(future)
+            else:
+                self.get_logger().warn(f"[Carrying] {name} did not answer within 3 s")
         except Exception as e:
             self.get_logger().warn(f"[Carrying] {name} error: {e}")
 
     def _clear_costmaps(self):
-        """Clear both costmaps via ros2 CLI (infrequent operation)."""
+        """Clear both costmaps via ros2 CLI (infrequent operation). From a ROS
+        callback it runs in the background: each call can take seconds."""
+        if not self._on_mission_thread():
+            threading.Thread(target=self._clear_costmaps_now, daemon=True).start()
+            return
+        self._clear_costmaps_now()
+
+    def _clear_costmaps_now(self):
         import subprocess
         for svc in [
             '/local_costmap/clear_entirely_local_costmap',
@@ -2656,16 +2923,18 @@ class MissionManagerNode(Node):
             return
         changed = False
         name = location_id
-        for key in ("racks", "drop_zones"):
-            for loc in self._locations.get(key, []):
-                if loc.get("id") == location_id or loc.get("name") == location_id:
-                    name = loc.get("name") or loc.get("id") or location_id
-                    if loc.get("state") != state:
-                        loc["state"] = state
-                        changed = True
-                    break
+        with self._loc_lock:
+            for key in ("racks", "drop_zones"):
+                for loc in self._locations.get(key, []):
+                    if loc.get("id") == location_id or loc.get("name") == location_id:
+                        name = loc.get("name") or loc.get("id") or location_id
+                        if loc.get("state") != state:
+                            loc["state"] = state
+                            changed = True
+                        break
+            if changed:
+                self._save_locations()
         if changed:
-            self._save_locations()
             self._publish_rack_obstacles()
             icon = "🟩" if state == "free" else "🟥"
             self._log(f"{icon} '{name}' is now {state.upper()}.")
@@ -2749,12 +3018,13 @@ class MissionManagerNode(Node):
 
     def _hardware_state(self):
         """E-stop controller and battery for the GUI; None on a robot without them (simulation)."""
-        now = time.time()
+        now = time.monotonic()
         safety = battery = None
         if self._safety is not None and now - self._safety_time < 1.5:
             m = self._safety
             safety = {"online": m.online, "active": m.estop_active, "cause": m.cause,
-                      "button": m.button_pressed, "power": m.hoverboard_power}
+                      "button": m.button_pressed, "power": m.hoverboard_power,
+                      "relay_fault": m.relay_fault}
         if self._board is not None and now - self._board_time < 1.5:
             b = self._board
             battery = {"online": b.online, "voltage": round(b.battery_voltage, 1),
@@ -2763,7 +3033,7 @@ class MissionManagerNode(Node):
         return safety, battery
 
     def _lift_state(self):
-        if self._lift is None or time.time() - self._lift_time >= 1.5:
+        if self._lift is None or time.monotonic() - self._lift_time >= 1.5:
             return None
         m = self._lift
         return {"online": m.online, "state": m.state, "fault": m.fault, "homed": m.homed,
@@ -2820,6 +3090,13 @@ def main(args=None):
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Stop the mission thread's loops and leave the wheels commanded to zero:
+        # otherwise the last closed-loop /cmd_vel stays in force after we exit.
+        node._cancel_requested = True
+        try:
+            node._cmd_vel_pub.publish(Twist())
+        except Exception:   # noqa: BLE001 - context may already be shut down
+            pass
         node.destroy_node()
         rclpy.try_shutdown()
 

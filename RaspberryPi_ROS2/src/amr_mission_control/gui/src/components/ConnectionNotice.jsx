@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { RefreshCw, FlaskConical, Navigation, Radar, Server } from "lucide-react";
 import { Button } from "./ui";
+import { useToast } from "../lib/toast";
 
 function useCountdown(at) {
   const [now, setNow] = useState(Date.now());
@@ -15,10 +16,12 @@ function useCountdown(at) {
 
 /** Shown over the map while there is no robot to talk to, with the next step. */
 export default function ConnectionNotice({ mode, status, url, retryAt, onRetry, onPreview, stack, prefs, onOpenSystem }) {
+  const toast = useToast();
   const secs = useCountdown(retryAt);
   const s = stack.status;
   const preview = mode === "preview";
-  const launch = (opts) => stack.launch({ target: prefs.target, rviz: prefs.rviz, ...opts }).catch(() => onOpenSystem());
+  const launch = (opts) => stack.launch({ target: prefs.target, rviz: prefs.rviz, ...opts })
+    .catch((e) => { toast({ title: "The stack didn't start", body: e.message, tone: "error" }); onOpenSystem(); });
   const defaultMap = s?.default_map;
 
   let title, body, actions;

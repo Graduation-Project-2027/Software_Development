@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { TELEOP_LINEAR, TELEOP_ANGULAR } from "../lib/geometry";
 
 const KEYS = ["q", "w", "e", "a", "s", "d"];
@@ -17,10 +17,13 @@ function isTyping() {
 /**
  * Hold-to-drive, app-wide: W A S D work from any tab or layout (essential
  * while mapping). Publishes at 10 Hz while held and one zero on release.
+ * `disabled` drops every held key; driving again needs a fresh press.
  */
 export function useDrive(sendCommand, disabled) {
   const [held, setHeld] = useState(() => new Set());
   const wasMoving = useRef(false);
+  const off = useRef(disabled);
+  off.current = disabled;
 
   const publish = useCallback((keys) => {
     let lx = 0, az = 0;
@@ -33,7 +36,7 @@ export function useDrive(sendCommand, disabled) {
     wasMoving.current = !!moving;
   }, [sendCommand]);
 
-  const press = useCallback((k) => setHeld((p) => (p.has(k) ? p : new Set(p).add(k))), []);
+  const press = useCallback((k) => { if (!off.current) setHeld((p) => (p.has(k) ? p : new Set(p).add(k))); }, []);
   const release = useCallback((k) => setHeld((p) => {
     if (!p.has(k)) return p;
     const n = new Set(p);
@@ -44,22 +47,29 @@ export function useDrive(sendCommand, disabled) {
   useEffect(() => {
     if (disabled) return undefined;
     const down = (e) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || isTyping()) return;
+      // A shortcut can swallow the keyup (macOS never sends it while Cmd is down): stop driving.
+      if (e.ctrlKey || e.metaKey || e.altKey) { setHeld((p) => (p.size ? new Set() : p)); return; }
+      if (isTyping()) return;
       const k = e.key.toLowerCase();
-      if (KEYS.includes(k)) { e.preventDefault(); press(k); }
+      // Auto-repeat never starts a drive: a key still down after an e-stop or reconnect must be pressed again.
+      if (KEYS.includes(k)) { e.preventDefault(); if (!e.repeat) press(k); }
     };
     const up = (e) => {
       const k = e.key.toLowerCase();
       if (KEYS.includes(k)) release(k);
     };
     const blur = () => setHeld(new Set());
+    // A hidden tab may get no keyup and throttles the 10 Hz timer: stop driving.
+    const hidden = () => { if (document.hidden) setHeld(new Set()); };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", blur);
+    document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", hidden);
     };
   }, [disabled, press, release]);
 
@@ -72,5 +82,13 @@ export function useDrive(sendCommand, disabled) {
 
   useEffect(() => { if (disabled) setHeld(new Set()); }, [disabled]);
 
-  return { held, press, release };
+  // Leaving the console while driving: send the zero here, in a layout effect,
+  // because the connection's own cleanup (a passive effect) closes the link next.
+  useLayoutEffect(() => () => {
+    if (!wasMoving.current) return;
+    wasMoving.current = false;
+    sendCommand({ action: "teleop", lx: 0, ly: 0, az: 0 });
+  }, [sendCommand]);
+
+  return { held, press, release, disabled };
 }

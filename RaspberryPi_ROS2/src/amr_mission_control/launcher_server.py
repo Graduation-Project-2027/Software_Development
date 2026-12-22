@@ -78,7 +78,8 @@ LEGACY_FILES = {
     TRASH_DIR: os.path.expanduser("~/.ros/agv_map_trash"),
 }
 MAP_EXTS = (".yaml", ".pgm", ".posegraph", ".data", ".orig.pgm")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
+TRASH_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}__\d+\Z")  # as _delete() makes them
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 MAX_UPLOAD = 64 * 1024 * 1024
 
@@ -89,6 +90,7 @@ RVIZ_CONFIGS = {
 
 _lock = threading.Lock()
 _maps_lock = threading.Lock()
+_rviz_lock = threading.Lock()   # two "open RViz" requests must not start two, one of them untracked
 _proc = {"popen": None, "target": None, "mode": None, "map": None, "started": None, "stopping": False}
 _rviz = {"popen": None, "error": None}
 _last_exit = {"code": None, "at": None, "mode": None}
@@ -113,8 +115,7 @@ def _load_state():
 
 def _save_state(state):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+    _write_atomic(STATE_FILE, json.dumps(state, indent=2).encode())
 
 
 def _default_map():
@@ -146,12 +147,18 @@ def _pump(popen, source):
     popen.stdout.close()
 
 
-def _spawn(cmd, source):
-    env = dict(os.environ, PYTHONUNBUFFERED="1", RCUTILS_COLORIZED_OUTPUT="0")
+def _ros_env(**extra):
+    """Environment for every ROS command we run. One domain per robot keeps robots' ROS graphs
+    apart on shared Wi-Fi, so a command without it can't see the running stack."""
+    env = dict(os.environ, **extra)
     domain = _robot().get("domain_id")
     if domain is not None:
-        # One domain per robot keeps robots' ROS graphs apart on shared Wi-Fi.
         env["ROS_DOMAIN_ID"] = str(domain)
+    return env
+
+
+def _spawn(cmd, source):
+    env = _ros_env(PYTHONUNBUFFERED="1", RCUTILS_COLORIZED_OUTPUT="0")
     popen = subprocess.Popen(
         ["bash", "-c", cmd], preexec_fn=os.setsid, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
@@ -182,10 +189,7 @@ def _wait_group(popen, pgid, timeout):
 def _kill_group(popen, timeout=12):
     # The whole group has to be gone, not only the shell: a lidar driver that outlives it keeps its
     # serial port, and the next launch's driver then fails with 80008000.
-    try:
-        pgid = os.getpgid(popen.pid)
-    except ProcessLookupError:
-        return
+    pgid = popen.pid    # _spawn uses setsid, so the group id is the shell's pid, also after it exited
     for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5), (signal.SIGKILL, 3)):
         try:
             os.killpg(pgid, sig)   # SIGINT first: ros2 launch shuts its nodes down cleanly
@@ -214,13 +218,19 @@ def _rviz_running():
 def _watch(popen):
     code = popen.wait()
     with _lock:
-        if _proc["popen"] is popen and not _proc["stopping"]:
+        mine = _proc["popen"] is popen and not _proc["stopping"]   # else _stop() is handling it
+        leftover = mine and _group_alive(popen.pid)
+        if leftover:
+            _proc["stopping"] = True    # status shows "stopping" until the stragglers are gone
+    if leftover:
+        # The shell was killed (out of memory, by hand) but its children were not. They would keep
+        # the lidar ports and the CAN bus, and the next launch would fight them.
+        _log("The stack's shell ended but some of its processes did not; stopping them.")
+        _kill_group(popen)
+    if mine:
+        with _lock:
             _last_exit.update(code=code, at=time.time(), mode=_proc["mode"])
-            _proc.update(popen=None, target=None, mode=None, map=None, started=None)
-            stopped_by_user = False
-        else:
-            stopped_by_user = True
-    if not stopped_by_user:
+            _proc.update(popen=None, target=None, mode=None, map=None, started=None, stopping=False)
         _log(f"Stack exited with code {code}.")
 
 
@@ -299,6 +309,11 @@ def _restart(rviz):
 
 
 def _start_rviz():
+    with _rviz_lock:
+        _start_rviz_locked()
+
+
+def _start_rviz_locked():
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         _rviz["error"] = "This computer has no display. Run RViz on a laptop on the same network."
         raise ApiError(409, _rviz["error"])
@@ -315,11 +330,12 @@ def _start_rviz():
 
 
 def _stop_rviz():
-    p = _rviz["popen"]
-    _rviz["popen"] = None
-    if p is not None and p.poll() is None:
-        _kill_group(p, timeout=5)
-        _log("RViz closed.")
+    with _rviz_lock:
+        p = _rviz["popen"]
+        _rviz["popen"] = None
+        if p is not None and p.poll() is None:
+            _kill_group(p, timeout=5)
+            _log("RViz closed.")
 
 
 def _status():
@@ -381,8 +397,8 @@ def _read_robot_file():
 
 def _write_robot_file(data):
     os.makedirs(os.path.dirname(ROBOT_FILE), exist_ok=True)
-    with open(ROBOT_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+    # A power cut mid-write must not leave an empty file: the robot would lose its ID.
+    _write_atomic(ROBOT_FILE, json.dumps(data, indent=2).encode())
 
 
 def _robot():
@@ -499,37 +515,53 @@ def _read_yaml(path):
 
 def _set_yaml_image(path, image):
     with open(path) as f:
-        lines = f.readlines()
-    with open(path, "w") as f:
-        for line in lines:
-            f.write(f"image: {image}\n" if line.startswith("image:") else line)
+        text = f.read()
+    _write_atomic(path, map_bundle.set_image_line(text, image).encode())
+
+
+def _write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _pgm_header(data):
-    """Return (width, height, maxval, offset) of a binary P5 PGM."""
-    if data[:2] != b"P5":
+    """Return (width, height, maxval, offset) of a binary P5 PGM.
+    Raises ApiError(400) for anything else, including a truncated header."""
+    if data[:2] != b"P5" or not data[2:3].isspace():
         raise ApiError(400, "Only binary PGM (P5) images are supported.")
-    fields, i = [], 2
+    fields, i, n = [], 2, len(data)
     while len(fields) < 3:
-        while data[i:i + 1].isspace():
+        while i < n and data[i:i + 1].isspace():
             i += 1
         if data[i:i + 1] == b"#":
-            while data[i:i + 1] not in (b"\n", b""):
+            while i < n and data[i:i + 1] not in (b"\n", b"\r"):
                 i += 1
             continue
         j = i
-        while not data[j:j + 1].isspace():
+        while j < n and data[j:j + 1].isdigit():
             j += 1
+        if j == i or j >= n or not data[j:j + 1].isspace():
+            raise ApiError(400, "Malformed PGM header.")
         fields.append(int(data[i:j]))
         i = j
-    return fields[0], fields[1], fields[2], i + 1
+    w, h, maxval = fields
+    if w <= 0 or h <= 0 or not 0 < maxval < 65536:
+        raise ApiError(400, "Malformed PGM header.")
+    return w, h, maxval, i + 1
 
 
 def _map_image_path(name):
     yaml_path = _map_path(name, ".yaml")
     img = _read_yaml(yaml_path)["image"] if os.path.exists(yaml_path) else ""
-    path = os.path.join(MAPS_DIR, img) if img else _map_path(name, ".pgm")
-    return path if os.path.exists(path) else _map_path(name, ".pgm")
+    # Only a file next to the yaml: the image line comes from uploaded bundles too, and this path is
+    # read (GET pgm), overwritten (PUT pgm, revert) and moved (rename, delete).
+    img = os.path.basename(img.replace("\\", "/"))
+    path = os.path.join(MAPS_DIR, img) if img not in ("", ".", "..") else _map_path(name, ".pgm")
+    return path if os.path.isfile(path) else _map_path(name, ".pgm")
 
 
 def _map_info(name):
@@ -539,7 +571,7 @@ def _map_info(name):
     w = h = None
     if os.path.exists(img_path):
         with open(img_path, "rb") as f:
-            w, h, _, _ = _pgm_header(f.read(256))
+            w, h, _, _ = _pgm_header(f.read(4096))   # room for header comments
     stamps = [os.path.getmtime(_map_path(name, e)) for e in MAP_EXTS if os.path.exists(_map_path(name, e))]
     res = meta["resolution"]
     return {
@@ -596,20 +628,25 @@ def _save_map(name, overwrite):
     steps = [
         ("pose graph", ["ros2", "service", "call", "/slam_toolbox/serialize_map",
                         "slam_toolbox/srv/SerializePoseGraph", f"{{filename: '{base}'}}"]),
-        ("image", ["ros2", "run", "nav2_map_server", "map_saver_cli", "-f", base, "--fmt", "pgm"] + ros_args),
+        # --free: the saver writes unknown cells as grey 205, which reads back as 0.196. With its default
+        # threshold (0.25) they would load as free floor, and Nav2 would plan through unseen space.
+        ("image", ["ros2", "run", "nav2_map_server", "map_saver_cli", "-f", base, "--fmt", "pgm",
+                   "--free", "0.196"] + ros_args),
     ]
     if overwrite and os.path.exists(_map_path(name, ".orig.pgm")):
         os.remove(_map_path(name, ".orig.pgm"))
     for label, cmd in steps:
         _log(f"Saving {label}: {' '.join(shlex.quote(c) for c in cmd)}")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_ros_env())
         except subprocess.TimeoutExpired:
             raise ApiError(504, f"Saving the {label} timed out after 60 s.")
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         for line in tail:
             _log(line, "save")
-        if r.returncode != 0:
+        # slam_toolbox reports a failed write in the reply (result=255), and the call still exits 0.
+        refused = label == "pose graph" and "result=0" not in r.stdout.replace(" ", "")
+        if r.returncode != 0 or refused:
             raise ApiError(500, f"Saving the {label} failed: {' '.join(tail) or r.returncode}")
     missing = [e for e in (".yaml", ".pgm", ".posegraph", ".data") if not os.path.exists(_map_path(name, e))]
     if missing:
@@ -648,12 +685,8 @@ def _reload_static_map(name):
     yaml_path = _map_path(name, ".yaml")
     cmd = ("ros2 service call /map_server_static/load_map nav2_msgs/srv/LoadMap "
            f"\"{{map_url: '{yaml_path}'}}\"")
-    env = dict(os.environ)
-    domain = _robot().get("domain_id")
-    if domain is not None:
-        env["ROS_DOMAIN_ID"] = str(domain)
     try:
-        out = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=20)
+        out = subprocess.run(["bash", "-c", cmd], env=_ros_env(), capture_output=True, text=True, timeout=20)
         ok = out.returncode == 0 and "result=0" in out.stdout.replace(" ", "")
     except (OSError, subprocess.TimeoutExpired):
         ok = False
@@ -718,7 +751,8 @@ def _delete(name):
 
 
 def _restore(trash_id):
-    if not trash_id or "/" in trash_id or "\\" in trash_id or ".." in trash_id:
+    # "." would pass a separator check and empty the whole trash into the maps folder.
+    if not TRASH_ID_RE.match(trash_id or ""):
         raise ApiError(400, "Bad trash id.")
     src = os.path.join(TRASH_DIR, trash_id)
     if not os.path.isdir(src):
@@ -775,7 +809,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/status":
             return self._json(200, _status())
         if method == "GET" and path == "/api/logs":
-            after = int(q.get("after", "0") or 0)
+            try:
+                after = int(q.get("after", "0") or 0)
+            except ValueError:
+                raise ApiError(400, "after must be a number.")
             with _lock:
                 lines = [l for l in _logs if l["seq"] > after]
             return self._json(200, {"lines": lines, "last": _seq[0]})
@@ -805,8 +842,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._maps(method, parts[2:], q)
         raise ApiError(404, "Not found.")
 
+    # A client that stalls mid-upload must not hold its thread (and _maps_lock) for good. It also caps
+    # the time to send one response, so keep it generous for map bundles on slow Wi-Fi.
+    timeout = 120
+
+    def _length(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ApiError(400, "Bad Content-Length.")
+        if length < 0:   # rfile.read(-1) would wait until the client hangs up
+            raise ApiError(400, "Bad Content-Length.")
+        return length
+
     def _body_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
+        length = self._length()
         if length > 64 * 1024:
             raise ApiError(413, "Body too large.")
         try:
@@ -849,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
         if action == "bundle" and method == "PUT":
             _check_name(name)
             _require_unused(name, "replace")
-            length = int(self.headers.get("Content-Length", "0"))
+            length = self._length()
             if length <= 0 or length > map_bundle.MAX_BUNDLE:
                 raise ApiError(413, "Bundle too large.")
             try:
@@ -861,7 +911,7 @@ class Handler(BaseHTTPRequestHandler):
             _log(f"Map '{name}' received from the fleet ({fp}).")
             return self._json(200, {"ok": True, "map": _map_info(name)})
         if action == "pgm" and method == "PUT":
-            length = int(self.headers.get("Content-Length", "0"))
+            length = self._length()
             if length <= 0 or length > MAX_UPLOAD:
                 raise ApiError(413, "Image too large.")
             return self._json(200, {"ok": True, "map": _put_pgm(name, self.rfile.read(length))})

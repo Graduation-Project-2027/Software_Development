@@ -9,6 +9,7 @@ import { FleetPreview } from "../lib/fleetPreview";
 import { gridFromPGM } from "../lib/grid";
 
 const POLL_MS = 250;
+const LAYOUT_MS = 2000;
 const EMPTY = { robots: [], traffic: { conflicts: [] }, warnings: [], events: [], layout: { rev: 0 } };
 
 export function useFleet(preview) {
@@ -17,16 +18,23 @@ export function useFleet(preview) {
 
   const [state, setState] = useState(EMPTY);
   const [status, setStatus] = useState("connecting");
-  const [layout, setLayout] = useState(null);
+  const [layout, setLayoutState] = useState(null);
   const [maps, setMaps] = useState(null);
   const [floor, setFloor] = useState({ grid: null, name: null, missing: null });
   const failures = useRef(0);
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  const layoutSeq = useRef(0); // bumped by every save, so a read that started before it is dropped
+  const setLayout = useCallback((l) => { layoutSeq.current += 1; setLayoutState(l); }, []);
 
   // Fleet state, polled. Poses are smoothed in the scene, not here.
   useEffect(() => {
     let alive = true, timer = null;
     setStatus("connecting");
     setState(EMPTY);
+    // Never show, or save back, the layout and maps of the other mode (Preview or live).
+    setLayout(null);
+    setMaps(null);
     const poll = async () => {
       try {
         const s = await client.state();
@@ -43,13 +51,29 @@ export function useFleet(preview) {
     };
     poll();
     return () => { alive = false; clearTimeout(timer); };
-  }, [client]);
+  }, [client, setLayout]);
 
   const rev = state.layout?.rev ?? 0;
-  const refreshLayout = useCallback(() => client.getLayout().then(setLayout).catch(() => {}), [client]);
-  useEffect(() => { if (status === "online") refreshLayout(); }, [rev, status, refreshLayout]);
+  const refreshLayout = useCallback(() => {
+    const seq = layoutSeq.current;
+    return client.getLayout().then((l) => {
+      if (clientRef.current !== client || layoutSeq.current !== seq) return;
+      setLayoutState((old) => (JSON.stringify(old) === JSON.stringify(l) ? old : l));
+    }).catch(() => {});
+  }, [client]);
+  // Polled as well as fetched on a new rev: robots moving racks change the
+  // occupancy without a new rev, and saves send the whole layout back.
+  useEffect(() => {
+    if (status !== "online") return undefined;
+    refreshLayout();
+    const id = setInterval(refreshLayout, LAYOUT_MS);
+    return () => clearInterval(id);
+  }, [rev, status, refreshLayout]);
 
-  const refreshMaps = useCallback(() => client.maps().then(setMaps).catch(() => {}), [client]);
+  const refreshMaps = useCallback(
+    () => client.maps().then((m) => { if (clientRef.current === client) setMaps(m); }).catch(() => {}),
+    [client],
+  );
   useEffect(() => {
     if (status !== "online") return undefined;
     refreshMaps();
@@ -83,7 +107,7 @@ export function useFleet(preview) {
 
   const act = useCallback(async (fn) => {
     const res = await fn(client);
-    client.state().then(setState).catch(() => {});
+    client.state().then((s) => { if (clientRef.current === client) setState(s); }).catch(() => {});
     return res;
   }, [client]);
 

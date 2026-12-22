@@ -10,21 +10,26 @@ const natural = (a, b) => String(a.name || a.id).localeCompare(String(b.name || 
 // Autofocus only with a mouse/trackpad, so phones don't pop the keyboard.
 const finePointer = () => window.matchMedia("(pointer: fine)").matches;
 
-function Editor({ initial, kind, onSave, onCancel, onPick }) {
+function Editor({ initial, isNew, kind, onSave, onCancel, onPick, disabled }) {
+  const [start] = useState(initial);
   const [form, setForm] = useState(initial);
+  // Fields keep the text as typed ("-", "1.") and are read as numbers on save.
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
-  const numVal = (v) => (v === "" || v === "-" ? v : Number(v));
-  const valid = String(form.name || "").trim() && [form.x, form.y].every((v) => v !== "" && Number.isFinite(Number(v)));
+  const read = (v) => (String(v).trim() === "" ? NaN : Number(v));
+  const valid = String(form.name || "").trim() && [form.x, form.y, form.heading].every((v) => Number.isFinite(read(v)));
 
   const save = (e) => {
     e.preventDefault();
-    if (!valid) return;
-    onSave({
-      ...form,
-      name: String(form.name).trim(),
-      x: Number(form.x), y: Number(form.y),
-      yaw: deg2rad(Number(form.heading) || 0),
-    });
+    if (!valid || disabled) return;
+    // Only what was edited: the form shows rounded values, and the robot may
+    // have changed the state of a site since it opened.
+    const edited = (k) => isNew || form[k] !== start[k];
+    const data = { name: String(form.name).trim() };
+    if (edited("x")) data.x = read(form.x);
+    if (edited("y")) data.y = read(form.y);
+    if (edited("heading")) data.yaw = deg2rad(read(form.heading));
+    if (kind !== "dock" && edited("state")) data.state = form.state;
+    onSave(data);
   };
 
   return (
@@ -43,13 +48,13 @@ function Editor({ initial, kind, onSave, onCancel, onPick }) {
         </label>
         <div className="editor__pose">
           <label className="field"><span className="field__label">X (m)</span>
-            <input className="input num" name="x" autoComplete="off" inputMode="decimal" value={form.x} onChange={(e) => setForm((f) => ({ ...f, x: numVal(e.target.value) }))} />
+            <input className="input num" name="x" autoComplete="off" inputMode="decimal" value={form.x} onChange={set("x")} />
           </label>
           <label className="field"><span className="field__label">Y (m)</span>
-            <input className="input num" name="y" autoComplete="off" inputMode="decimal" value={form.y} onChange={(e) => setForm((f) => ({ ...f, y: numVal(e.target.value) }))} />
+            <input className="input num" name="y" autoComplete="off" inputMode="decimal" value={form.y} onChange={set("y")} />
           </label>
           <label className="field"><span className="field__label">Heading (°)</span>
-            <input className="input num" name="heading" autoComplete="off" inputMode="numeric" value={form.heading} onChange={(e) => setForm((f) => ({ ...f, heading: numVal(e.target.value) }))} />
+            <input className="input num" name="heading" autoComplete="off" inputMode="numeric" value={form.heading} onChange={set("heading")} />
           </label>
         </div>
         <Button size="sm" variant="secondary" icon={MapPin} onClick={() => onPick((p) => setForm((f) => ({
@@ -71,7 +76,7 @@ function Editor({ initial, kind, onSave, onCancel, onPick }) {
         )}
         <div className="editor__actions">
           <Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
-          <Button size="sm" variant="primary" type="submit" icon={Check} disabled={!valid}>Save</Button>
+          <Button size="sm" variant="primary" type="submit" icon={Check} disabled={!valid || disabled}>Save</Button>
         </div>
       </div>
     </motion.form>
@@ -89,7 +94,7 @@ function toForm(item, kind) {
   };
 }
 
-function SiteRow({ item, kind, hovered, onHover, onEdit, onFlip, onFocus, onDelete, editing }) {
+function SiteRow({ item, kind, hovered, onHover, onEdit, onFlip, onFocus, onDelete, editing, disabled }) {
   const [arm, setArm] = useState(false);
   useEffect(() => {
     if (!arm) return undefined;
@@ -114,6 +119,7 @@ function SiteRow({ item, kind, hovered, onHover, onEdit, onFlip, onFocus, onDele
           type="button"
           className={cx("state-toggle", occupied ? "is-occ" : "is-free")}
           onClick={onFlip}
+          disabled={disabled}
           aria-label={`${item.name || item.id} is ${occupied ? "occupied" : "free"}. Mark ${occupied ? "free" : "occupied"}`}
         >
           {occupied ? "Occupied" : "Free"}
@@ -124,9 +130,9 @@ function SiteRow({ item, kind, hovered, onHover, onEdit, onFlip, onFocus, onDele
         {kind === "dock" ? (
           <IconButton label="Edit dock" icon={Pencil} variant="ghost" size="sm" onClick={onEdit} />
         ) : arm ? (
-          <Button size="sm" variant="danger-quiet" onClick={onDelete} autoFocus>Delete</Button>
+          <Button size="sm" variant="danger-quiet" onClick={onDelete} disabled={disabled} autoFocus>Delete</Button>
         ) : (
-          <IconButton label="Delete" icon={Trash2} variant="ghost" size="sm" onClick={() => setArm(true)} />
+          <IconButton label="Delete" icon={Trash2} variant="ghost" size="sm" disabled={disabled} onClick={() => setArm(true)} />
         )}
       </span>
     </li>
@@ -145,15 +151,15 @@ function LocationsPanel({ missionState, sendCommand, onPick, onStartLane, laneAc
     sendCommand({ action: "update_locations", racks: nextRacks, drop_zones: nextZones });
 
   const save = (kind, id, data) => {
-    const clean = { name: data.name, x: data.x, y: data.y, yaw: data.yaw, state: data.state };
     if (kind === "dock") {
-      sendCommand({ action: "update_dock", name: data.name, x: data.x, y: data.y, yaw: data.yaw });
+      const d = { ...loc.dock, ...data };
+      sendCommand({ action: "update_dock", name: d.name, x: d.x, y: d.y, yaw: d.yaw || 0 });
     } else {
       const key = kind === "rack" ? "racks" : "drop_zones";
       const list = loc[key];
       const next = id
-        ? list.map((it) => (it.id === id ? { ...it, ...clean } : it))
-        : [...list, { ...clean, id: `${key}_${Date.now()}` }];
+        ? list.map((it) => (it.id === id ? { ...it, ...data } : it))
+        : [...list, { ...data, id: `${key}_${Date.now()}` }];
       pushSites(kind === "rack" ? next : loc.racks, kind === "zone" ? next : loc.drop_zones);
     }
     setEditing(null);
@@ -177,6 +183,8 @@ function LocationsPanel({ missionState, sendCommand, onPick, onStartLane, laneAc
     <Editor
       key={`${kind}-${item?.id || "new"}`}
       kind={kind}
+      isNew={!item}
+      disabled={disabled}
       initial={item ? toForm(item, kind) : toForm({ name: kind === "rack" ? nextName("R", loc.racks) : nextName("Z", loc.drop_zones), x: missionState.robot_pose.x, y: missionState.robot_pose.y }, kind)}
       onCancel={() => setEditing(null)}
       onSave={(d) => save(kind, item?.id || null, d)}
@@ -202,6 +210,7 @@ function LocationsPanel({ missionState, sendCommand, onPick, onStartLane, laneAc
               <SiteRow
                 item={it}
                 kind={kind}
+                disabled={disabled}
                 hovered={hoverId === it.id}
                 editing={editing?.id === it.id}
                 onHover={onHoverId}
@@ -264,6 +273,7 @@ function LocationsPanel({ missionState, sendCommand, onPick, onStartLane, laneAc
               <LaneRow
                 key={lane.id}
                 lane={lane}
+                disabled={disabled}
                 hovered={laneHover === lane.id}
                 onHover={onLaneHover}
                 onDelete={() => sendCommand({ action: "update_lanes", lanes: lanes.filter((l) => l.id !== lane.id) })}
@@ -276,7 +286,7 @@ function LocationsPanel({ missionState, sendCommand, onPick, onStartLane, laneAc
   );
 }
 
-function LaneRow({ lane, onDelete, onHover, hovered }) {
+function LaneRow({ lane, onDelete, onHover, hovered, disabled }) {
   const [arm, setArm] = useState(false);
   useEffect(() => {
     if (!arm) return undefined;
@@ -293,8 +303,8 @@ function LaneRow({ lane, onDelete, onHover, hovered }) {
       <span className="site__xy num">{len.toFixed(1)} m</span>
       <span className="site__actions">
         {arm
-          ? <Button size="sm" variant="danger-quiet" onClick={onDelete} autoFocus>Delete</Button>
-          : <IconButton label="Delete lane" icon={Trash2} variant="ghost" size="sm" onClick={() => setArm(true)} />}
+          ? <Button size="sm" variant="danger-quiet" onClick={onDelete} disabled={disabled} autoFocus>Delete</Button>
+          : <IconButton label="Delete lane" icon={Trash2} variant="ghost" size="sm" disabled={disabled} onClick={() => setArm(true)} />}
       </span>
     </li>
   );

@@ -15,11 +15,13 @@ import io
 import os
 import re
 import zipfile
+import zlib
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
 CORE_EXTS = (".yaml", ".pgm", ".posegraph", ".data")
 ALL_EXTS = CORE_EXTS + (".orig.pgm",)
 MAX_BUNDLE = 256 * 1024 * 1024
+MAX_UNPACKED = 256 * 1024 * 1024   # sum of the files we extract (a small zip can claim gigabytes)
 
 _cache = {}
 
@@ -66,6 +68,23 @@ def read_meta(maps_dir, name):
     }
 
 
+_IMAGE_LINE = re.compile(r"(?m)^[ \t]*image[ \t]*:[^\r\n]*")
+
+
+def set_image_line(text, image):
+    """Point a map yaml at `image`. Every image key counts, indented or not (the launcher's
+    flat parser reads either): the first becomes `image: <image>` in place, so the
+    fingerprint stays the same, and any others are dropped. No image key: one is added."""
+    count = [0]
+
+    def repl(m):
+        count[0] += 1
+        return f"image: {image}" if count[0] == 1 else ""
+
+    text = _IMAGE_LINE.sub(repl, text)
+    return text if count[0] else f"image: {image}\n{text}"
+
+
 def pack(maps_dir, name):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -94,23 +113,29 @@ def unpack(maps_dir, name, data, overwrite=False):
             if base.endswith(e) and NAME_RE.match(base[: -len(e)]):
                 members.setdefault(e, info)
                 break
+    if sum(info.file_size for info in members.values()) > MAX_UNPACKED:
+        raise ValueError("Bundle unpacks to more than the size limit.")
     missing = [e for e in (".yaml", ".pgm") if e not in members]
     if missing:
         raise ValueError(f"Bundle has no {' or '.join(missing)} file.")
     if os.path.exists(os.path.join(maps_dir, name + ".yaml")) and not overwrite:
         raise FileExistsError(f"A map named '{name}' already exists.")
+    # Read (and CRC-check) every member before touching the map, so a damaged zip can't leave a
+    # new yaml next to the old pose graph.
+    bodies = {}
+    try:
+        for e, info in members.items():
+            bodies[e] = z.read(info)
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as err:
+        raise ValueError(f"Damaged map bundle: {err}")
+    bodies[".yaml"] = set_image_line(bodies[".yaml"].decode("utf-8", "replace"), name + ".pgm").encode()
     os.makedirs(maps_dir, exist_ok=True)
     for e in ALL_EXTS:
         target = os.path.join(maps_dir, name + e)
-        if e in members:
-            body = z.read(members[e])
-            if e == ".yaml":
-                # The image line must point at this name's .pgm.
-                text = re.sub(r"(?m)^image:.*$", f"image: {name}.pgm", body.decode("utf-8", "replace"))
-                body = text.encode()
+        if e in bodies:
             tmp = target + ".part"
             with open(tmp, "wb") as f:
-                f.write(body)
+                f.write(bodies[e])
             os.replace(tmp, target)
         elif os.path.exists(target):
             os.remove(target)  # stale file from the map this replaces

@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useRef, memo } from "react";
 import { Reorder, AnimatePresence, motion, useDragControls } from "motion/react";
 import { GripVertical, X, Plus, ArrowRight, Repeat2, Navigation } from "lucide-react";
 import { Button, IconButton, Select, Segmented, Sun } from "./ui";
-import { allSites, siteState, taskSteps, taskTitle, taskKind } from "../lib/mission";
+import { allSites, siteState, stateMeta, taskSteps, taskTitle, taskKind } from "../lib/mission";
 import { cx } from "../lib/cx";
 
 const ease = [0.22, 1, 0.36, 1];
@@ -98,7 +98,7 @@ function Composer({ locations, sendCommand, disabled, mapping }) {
   );
 }
 
-function QueueItem({ task, index, active, step, progress, onRemove, dragDisabled, onDragEnd }) {
+function QueueItem({ task, index, active, locked, step, progress, onRemove, dragDisabled, onDragEnd }) {
   const controls = useDragControls();
   const [arm, setArm] = useState(false);
   useEffect(() => {
@@ -136,12 +136,12 @@ function QueueItem({ task, index, active, step, progress, onRemove, dragDisabled
           <span className="qitem__title">{taskTitle(task)}</span>
           <span className="qitem__sub">{active && stepLabel ? stepLabel : taskKind(task)}</span>
         </div>
-        {arm ? (
+        {arm && !locked ? (
           <Button size="sm" variant="danger-quiet" className="qitem__confirm" onClick={() => onRemove(task.id)} autoFocus>
             Remove
           </Button>
         ) : (
-          <IconButton label="Remove task" icon={X} variant="ghost" size="sm" className="qitem__remove" onClick={() => setArm(true)} />
+          <IconButton label={locked ? "Running: stop the mission first" : "Remove task"} icon={X} variant="ghost" size="sm" className="qitem__remove" disabled={locked} onClick={() => setArm(true)} />
         )}
       </div>
       {active && (
@@ -205,6 +205,8 @@ function TasksPanel({ missionState, sendCommand, disabled, mapping }) {
                 task={byId[id]}
                 index={i}
                 active={id === currentId}
+                // Removing the running task only hides it: the robot would keep driving it.
+                locked={id === currentId && stateMeta(missionState.state).tone === "live"}
                 step={missionState.current_step}
                 progress={missionState.progress || 0}
                 dragDisabled={id === currentId || disabled}

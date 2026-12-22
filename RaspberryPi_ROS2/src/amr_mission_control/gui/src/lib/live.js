@@ -85,15 +85,17 @@ export function scanToMap(msg, tf, ranges) {
  */
 export function detectDynamic(points, map, cluster = 0.3) {
   if (!points || !map) return [];
-  const margin = 0.15;
+  // Look 0.15 m round each hit in 0.05 m steps. Integer steps: adding 0.05
+  // to a float drifts past +0.15 and skipped the +x/+y edge of the window.
+  const STEP = 0.05, N = 3;
   const buckets = new Map();
   for (let i = 0; i < points.length; i += 2) {
     const x = points[i], y = points[i + 1];
     if (valueAt(map, x, y) !== 0) continue;
     let explained = false;
-    for (let dx = -margin; dx <= margin && !explained; dx += 0.05) {
-      for (let dy = -margin; dy <= margin; dy += 0.05) {
-        if (valueAt(map, x + dx, y + dy) !== 0) { explained = true; break; }
+    for (let ix = -N; ix <= N && !explained; ix++) {
+      for (let iy = -N; iy <= N; iy++) {
+        if (valueAt(map, x + ix * STEP, y + iy * STEP) !== 0) { explained = true; break; }
       }
     }
     if (explained) continue;

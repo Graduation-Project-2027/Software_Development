@@ -14,7 +14,7 @@ import {
 import { DEFAULT_STATE } from "./mission";
 import { PREVIEW_LOCATIONS } from "./previewFixture";
 import { laneRoute, smoothPolyline, DEFAULT_RADIUS } from "./lanes";
-import { detectDynamic } from "./live";
+import { createLive, detectDynamic } from "./live";
 import { RACK_SIDE } from "./geometry";
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -103,6 +103,13 @@ export class PreviewEngine {
     };
   }
 
+  /** Preview closed: a boot or stop still waiting on its timer must not
+   *  write the simulated map into the store the real robot now uses. */
+  dispose() {
+    this.live = createLive();
+    this.stack = { ...this.stack, state: "stopped" };
+  }
+
   snapshot() {
     return {
       online: this.online,
@@ -136,7 +143,7 @@ export class PreviewEngine {
 
   /* ── stack (launcher API) ───────────────────────────────────────── */
   async bootStack({ target, mode, map, rviz }, delay = 1400) {
-    this.stack = { state: "starting", target, mode, map: mode === "navigation" ? map : null, rviz: !!rviz, started: now(), lastExit: null };
+    const boot = this.stack = { state: "starting", target, mode, map: mode === "navigation" ? map : null, rviz: !!rviz, started: now(), lastExit: null };
     const sim = target === "sim" ? " sim:=true" : "";
     this.stackLog(mode === "navigation"
       ? `ros2 launch amr_navigation navigation.launch.py${sim} rviz:=false map_file:=…/maps/${map}`
@@ -144,11 +151,13 @@ export class PreviewEngine {
     this.stackLog(`ros2 launch amr_mission_control mission_control.launch.py${sim} start_gui:=false`, "stack");
     this.emit();
     await sleep(delay / 2);
+    if (this.stack !== boot) return; // stopped or relaunched meanwhile
     this.stackLog(mode === "navigation"
       ? "[slam_toolbox] Localization mode: deserialized pose graph."
       : "[slam_toolbox] Mapping mode: waiting for /scan_merged.", "stack");
     if (mode === "navigation") this.stackLog(`[map_server_static] Loaded ${map}.yaml, publishing /map_static.`, "stack");
     await sleep(delay / 2);
+    if (this.stack !== boot) return;
     if (mode === "navigation") this.stackLog("[lifecycle_manager_navigation] Managed nodes are active.", "stack");
     this.stackLog("[rosbridge_websocket] Rosbridge WebSocket server started on port 9090.", "stack");
 
@@ -384,7 +393,10 @@ export class PreviewEngine {
           this.say("Mission resumed.");
         }
         return;
-      case "stop": return this.halt("IDLE", "Mission stopped.");
+      case "stop":
+        // As on the robot: Stop never releases a latched emergency stop.
+        if (s.state === "ERROR") return this.halt("ERROR", "Mission stopped. The emergency stop is still latched.");
+        return this.halt("IDLE", "Mission stopped.");
       case "estop": return this.halt("ERROR", "EMERGENCY STOP ACTIVATED");
       case "estop_release":
         if (s.state === "ERROR") s.state = "IDLE";

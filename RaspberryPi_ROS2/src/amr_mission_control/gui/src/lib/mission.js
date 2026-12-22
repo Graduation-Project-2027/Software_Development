@@ -11,10 +11,13 @@ export const DEFAULT_STATE = {
   // Real robot only (null in simulation and preview):
   error: "", // why the state is ERROR: "estop" | "task"
   estop: false,
-  safety: null, // e-stop controller: { online, active, cause, button, power }
+  safety: null, // e-stop controller: { online, active, cause, button, power, relay_fault }
   battery: null, // drive board: { online, voltage, percent, low, error_left, error_right }
   lift: null, // lift controller: { online, state, fault, homed, height, at_target }
 };
+
+/** Before the robot has sent its first state: not "Idle", which would read as ready. */
+export const WAITING_STATE = { ...DEFAULT_STATE, state: "WAITING" };
 
 /** Merge a raw /mission_control/state payload over safe defaults. */
 export function normalizeState(data) {
@@ -36,6 +39,7 @@ export function normalizeState(data) {
 
 /** tone: idle | live | caution | fault | done */
 export const STATE_META = {
+  WAITING: { label: "No data", tone: "idle", hint: "Waiting for the robot's mission control" },
   IDLE: { label: "Idle", tone: "idle", hint: "Ready for a mission" },
   RUNNING: { label: "Running", tone: "live", hint: "Working through the queue" },
   PAUSED: { label: "Paused", tone: "caution", hint: "Resume to continue the task" },
@@ -66,6 +70,10 @@ export function isTaskFault(ms) {
 /** stateMeta, with ERROR told apart: failed task, pressed button, lost computer. */
 export function missionMeta(ms) {
   const meta = stateMeta(ms?.state);
+  const relayFault = "E-stop relay fault: it can only brake. Pull the battery plug and check the relay";
+  if (ms?.safety?.online && ms.safety.relay_fault) return { ...meta, tone: "fault", hint: relayFault };
+  // can_bridge holds the wheels at 0 rpm meanwhile (require_estop_controller).
+  if (ms?.safety && !ms.safety.online) return { label: "E-stop box silent", tone: "fault", hint: "The robot will not drive until its e-stop controller answers. Check the STM32 box and its cable" };
   if (ms?.state !== "ERROR") return meta;
   if (isTaskFault(ms)) return { label: "Task failed", tone: "fault", hint: "Check the event log, then clear the fault" };
   const s = ms.safety;

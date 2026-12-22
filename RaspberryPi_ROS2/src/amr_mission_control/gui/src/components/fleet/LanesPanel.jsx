@@ -1,4 +1,4 @@
-import { useState, memo } from "react";
+import { useEffect, useRef, useState, memo } from "react";
 import { Switch } from "radix-ui";
 import { Spline, Trash2, Download, Check, Undo2, X, RefreshCw, Repeat, MoveRight, ArrowLeftRight, Waypoints, Plus, Move, Compass } from "lucide-react";
 import { Button, IconButton, Slider, Menu, MenuTrigger, MenuContent, MenuItem, MenuLabel, ConfirmDialog, Kbd, Segmented } from "../ui";
@@ -52,14 +52,17 @@ function facing(site, lanes) {
 
 function SiteRow({ site, kind, lanes, onChange, onRemove, onMove, hover, onHover }) {
   const [name, setName] = useState(site.name);
+  // Follow a rename made elsewhere, or tabbing through would put the old name back.
+  useEffect(() => { setName(site.name); }, [site.name]);
+  const undo = useRef(false); // Escape: the blur it causes must not save
   const { faces, i, lane } = facing(site, lanes);
   const deg = Math.round(((site.yaw || 0) * 180) / Math.PI);
-  const commitName = () => { const n = name.trim(); if (n && n !== site.name) onChange({ name: n }); else setName(site.name); };
+  const commitName = () => { if (undo.current) { undo.current = false; return; } const n = name.trim(); if (n && n !== site.name) onChange({ name: n }); else setName(site.name); };
   return (
     <li className={cx("siterow", hover && "is-hovered")} onMouseEnter={() => onHover(site.id)} onMouseLeave={() => onHover(null)}>
       <span className={cx("glyph", site.state === "occupied" ? "glyph--occ" : "glyph--free", kind === "zone" && "glyph--zone")} />
       <input className="siterow__name" value={name} onChange={(e) => setName(e.target.value)} onBlur={commitName}
-        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setName(site.name); e.currentTarget.blur(); } }}
+        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { undo.current = true; setName(site.name); e.currentTarget.blur(); } }}
         aria-label={`Name of ${site.name}`} maxLength={12} />
       <span className="siterow__face">
         {lane ? <>faces <b>{lane.name || "a lane"}</b></> : faces.length ? <span className="tone--caution">not square to a lane · {deg}°</span> : "no lane in front"}

@@ -1,5 +1,6 @@
 import { Tabs } from "radix-ui";
 import { AnimatePresence, motion } from "motion/react";
+import PartBoundary from "./PartBoundary";
 
 export default function PanelTabs({ tabs, value, onValueChange, label }) {
   const current = tabs.some((t) => t.id === value) ? value : tabs[0].id;
@@ -23,7 +24,7 @@ export default function PanelTabs({ tabs, value, onValueChange, label }) {
           transition={{ duration: 0.12 }}
         >
           <Tabs.Content value={current} forceMount className="tabs__content">
-            {tabs.find((t) => t.id === current).render()}
+            <PartBoundary name="This panel">{tabs.find((t) => t.id === current).render()}</PartBoundary>
           </Tabs.Content>
         </motion.div>
       </AnimatePresence>

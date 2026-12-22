@@ -198,7 +198,7 @@ function MapSyncPanel({ fleet, onEdit, editing }) {
         title={`Remove ${confirm?.lib?.name} from the library?`}
         body="Robots keep their own copies. You can copy it back from any robot that has it."
         confirmLabel="Remove"
-        onConfirm={() => fleet.act((c) => c.removeMap(confirm.lib.name)).then(fleet.refreshMaps)}
+        onConfirm={() => fleet.act((c) => c.removeMap(confirm.lib.name)).then(fleet.refreshMaps).catch(fail("Map not removed"))}
       />
     </div>
   );

@@ -3,11 +3,13 @@ import { MotionConfig, AnimatePresence } from "motion/react";
 import { useMission, useMediaQuery, readPreviewFlag, writePreviewFlag } from "./hooks/useMission";
 import { useFleet } from "./hooks/useFleet";
 import PanelTabs from "./components/PanelTabs";
+import PartBoundary from "./components/PartBoundary";
 import FleetShell from "./components/fleet/FleetShell";
 import { useMapEditor } from "./hooks/useStack";
 import { useDrive } from "./hooks/useDrive";
 import { useStackPrefs } from "./lib/stackPrefs";
 import { connectLane } from "./lib/lanes";
+import { isTaskFault } from "./lib/mission";
 import TopBar from "./components/TopBar";
 import MapView from "./components/map/MapView";
 import TasksPanel from "./components/TasksPanel";
@@ -64,7 +66,9 @@ function Shell({ target, workspace, onWorkspace, consoleLabel, fleetPreview, rob
   lanesRef.current = m.missionState.locations.lanes;
 
   const { sendCommand } = m;
-  const drive = useDrive(sendCommand, disabled || !!editor);
+  // Latched e-stop (a failed task is not one: the robot may be driven clear).
+  const estopped = !!m.missionState.estop || (m.missionState.state === "ERROR" && !isTaskFault(m.missionState));
+  const drive = useDrive(sendCommand, disabled || !!editor || estopped);
 
   const revealMap = useCallback(() => {
     if (layout === "narrow") mapRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -138,13 +142,14 @@ function Shell({ target, workspace, onWorkspace, consoleLabel, fleetPreview, rob
     ),
   };
   const maps = { id: "maps", label: "Maps", render: () => <MapsPanel stack={m.stack} prefs={prefs} onEdit={editMap} editing={editor?.name} /> };
-  const robot = { id: "robot", label: "Robot", render: () => <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} /> };
+  const robot = { id: "robot", label: "Robot", render: () => <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} /> };
   const log = { id: "log", label: "Log", render: () => <EventLog entries={m.feedbackLog} collapsible={false} /> };
 
   const leftTabs = layout === "wide" ? [tasks, locations, maps] : layout === "medium" ? [tasks, locations, maps, robot] : [tasks, locations, maps, robot, log];
 
   const map = (
     <div className="stage__map" ref={mapRef}>
+      <PartBoundary name="The map" className="notice">
       <MapView
         missionState={ms}
         plan={m.plan}
@@ -190,6 +195,7 @@ function Shell({ target, workspace, onWorkspace, consoleLabel, fleetPreview, rob
           </>
         )}
       </MapView>
+      </PartBoundary>
     </div>
   );
 
@@ -215,6 +221,7 @@ function Shell({ target, workspace, onWorkspace, consoleLabel, fleetPreview, rob
         currentHost={target?.host}
         onPickRobot={onPickRobot}
         fleetLink={fleetLink}
+        estopped={estopped}
       />
       {layout === "narrow" ? (
         <>
@@ -234,7 +241,9 @@ function Shell({ target, workspace, onWorkspace, consoleLabel, fleetPreview, rob
           </main>
           {layout === "wide" && (
             <aside className="rail rail--right" aria-label="Robot">
-              <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} />
+              <PartBoundary name="The robot panel">
+                <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} />
+              </PartBoundary>
             </aside>
           )}
         </>

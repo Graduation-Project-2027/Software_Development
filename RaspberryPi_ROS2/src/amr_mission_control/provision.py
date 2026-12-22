@@ -50,7 +50,8 @@ SKIP_PATHS = {"src/amr_description/models/Distribution_Warehouse"}
 TEXT_EXT = {".py", ".sh", ".yaml", ".yml", ".xml", ".launch", ".txt", ".cfg", ".md", ".json", ".urdf",
             ".xacro", ".rviz", ".js", ".jsx", ".css", ".html", ".service", ".ini", ".toml", ".rules", ".conf", ""}
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
-HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+USER_RE = re.compile(r"\A[a-z_][a-z0-9_-]{0,31}\Z")  # Linux login names
+HOST_RE = re.compile(r"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")  # \Z: "$" accepts a trailing newline
 
 # Some Ubuntu Pi images ship with only noble + noble-security. Then a library
 # updated by security (liblz4-1, ...) has no matching -dev package and ROS
@@ -232,8 +233,14 @@ class Remote:
         """Run a shell command, streaming output to the job log. Returns
         (exit code, output)."""
         if sudo:
-            cmd = f"sudo -S -p '' bash -c {shlex.quote(cmd)}"
-            stdin = (self.password or "") + "\n" + (stdin or "")
+            # "sudo -S" reads the password line only when it asks for it. With NOPASSWD (our temporary
+            # rule, or cloud-init's) the line would reach the command instead: into the unit file
+            # written with "cat >", and into chpasswd.
+            if self.run("sudo -n true", quiet=True)[0] == 0:
+                cmd = f"sudo -n bash -c {shlex.quote(cmd)}"
+            else:
+                cmd = f"sudo -S -p '' bash -c {shlex.quote(cmd)}"
+                stdin = (self.password or "") + "\n" + (stdin or "")
         chan = self.ssh.get_transport().open_session()
         chan.set_combine_stderr(True)
         chan.exec_command(cmd)
@@ -341,6 +348,14 @@ def run_setup(job, host, user, password, opts, on_done):
     r = None
     sudoers = "/etc/sudoers.d/amr-provision"
     try:
+        # These go into root shell commands and chpasswd below: check them before touching the Pi.
+        if not USER_RE.match(user or ""):
+            raise ProvisionError(f"Invalid user name {user!r}.")
+        if not HOST_RE.match(opts.get("hostname") or ""):
+            raise ProvisionError(f"Invalid hostname {opts.get('hostname')!r}.")
+        if any(c in (opts.get("new_password") or "") for c in "\r\n"):
+            # chpasswd reads "user:password" lines: a newline would set a second account's password.
+            raise ProvisionError("The new password can't contain a line break.")
         r = Remote(host, user, password)
         facts = r.facts()
         if facts.get("sudo") != "yes":
@@ -351,7 +366,7 @@ def run_setup(job, host, user, password, opts, on_done):
         r.must(f"echo '{user} ALL=(ALL) NOPASSWD:ALL' > {sudoers} && chmod 440 {sudoers} && visudo -cf {sudoers}",
                job, "Temporary sudo for the installer", sudo=True, quiet=True)
 
-        hostname = opts["hostname"]
+        hostname = opts["hostname"]   # checked against HOST_RE above
         job.step("name", "now")
         r.must(APT_UPDATES, job, "Preparing apt (archives, no automatic upgrades)", sudo=True, timeout=900)
         # cloud-init (Ubuntu's Pi images) puts the first-boot name back on every boot unless told not to.
@@ -439,9 +454,11 @@ def run_setup(job, host, user, password, opts, on_done):
     finally:
         if r is not None:
             try:
-                r.run(f"rm -f {sudoers}", sudo=True, quiet=True)
-            except Exception:  # noqa: BLE001
-                pass
+                removed = r.run(f"rm -f {sudoers}", sudo=True, quiet=True)[0] == 0
+            except Exception:  # noqa: BLE001 - usually a lost connection
+                removed = False
+            if not removed:
+                job.log(f"Could not remove the temporary sudo rule. Delete {sudoers} on the robot.", "step")
             r.close()
 
 

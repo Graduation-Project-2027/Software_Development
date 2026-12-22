@@ -1,8 +1,9 @@
-import { useState, memo } from "react";
+import { useEffect, useState, memo } from "react";
 import { Play, Pause, Square, House, OctagonX, Server, ChevronRight, ChevronDown, FlaskConical, X, ShieldCheck, Boxes, Bot, Monitor } from "lucide-react";
 import { Button, Tip, ConfirmDialog, Sun, Menu, MenuTrigger, MenuContent, MenuItem, MenuLabel, MenuSeparator } from "./ui";
 import { missionMeta, isTaskFault } from "../lib/mission";
 import { cx } from "../lib/cx";
+import { useToast } from "../lib/toast";
 import { StackLamp } from "./StatusBar";
 import ThemeSwitch from "./ThemeSwitch";
 
@@ -121,8 +122,21 @@ function LinkStatus({ mode, status, url, onExitPreview }) {
   );
 }
 
-function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPreview, compact, stack, stackMode, onOpenSystem, workspace, onWorkspace, consoleLabel, robots, currentHost, onPickRobot, fleetLink }) {
+function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPreview, compact, stack, stackMode, onOpenSystem, workspace, onWorkspace, consoleLabel, robots, currentHost, onPickRobot, fleetLink, estopped }) {
   const [releaseOpen, setReleaseOpen] = useState(false);
+  const toast = useToast();
+  // An e-stop counts only once the robot reports it. If it doesn't (dead link,
+  // mission manager down), say so: the button on the robot is the way left.
+  const [asked, setAsked] = useState(false);
+  useEffect(() => {
+    if (!asked) return undefined;
+    if (estopped) { setAsked(false); return undefined; }
+    const t = setTimeout(() => {
+      setAsked(false);
+      toast({ title: "The robot didn't confirm the E-stop", body: "Press the E-stop button on the robot.", tone: "error", duration: 10000 });
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [asked, estopped, toast]);
   const state = missionState.state;
   const meta = missionMeta(missionState);
   const taskFault = isTaskFault(missionState);
@@ -137,7 +151,7 @@ function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPr
     { key: "start", label: "Start mission", icon: Play, variant: "primary", disabled: !navOk || state !== "IDLE", onClick: () => sendCommand({ action: "start" }) },
     { key: "pause", label: paused ? "Resume" : "Pause", icon: paused ? Play : Pause, disabled: !navOk || state === "IDLE" || state === "ERROR", onClick: () => sendCommand({ action: paused ? "resume" : "pause" }) },
     { key: "stop", label: "Stop", icon: Square, disabled: !navOk || state === "IDLE", onClick: () => sendCommand({ action: "stop" }) },
-    { key: "dock", label: "Return to dock", icon: House, disabled: !navOk, onClick: () => sendCommand({ action: "return_to_dock" }) },
+    { key: "dock", label: "Return to dock", icon: House, disabled: !navOk || state === "ERROR", onClick: () => sendCommand({ action: "return_to_dock" }) },
   ];
 
   return (
@@ -186,7 +200,7 @@ function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPr
 
       <Tip label={usable ? "Emergency stop: halts all motion immediately" : "Connect to the robot first"} side="bottom">
         <span className="tipwrap">
-          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => sendCommand({ action: "estop" })}>
+          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => { sendCommand({ action: "estop" }); setAsked(true); }}>
             E-stop
           </Button>
         </span>
