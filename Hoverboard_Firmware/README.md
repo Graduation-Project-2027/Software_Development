@@ -41,13 +41,13 @@ Table of Contents
 ---
 ## Hardware
  
-![mainboard_pinout](/docs/pictures/mainboard_pinout.png)
+![mainboard_pinout](docs/pictures/mainboard_pinout.png)
 
 The original Hardware supports two 4-pin cables that originally were connected to the two sideboards. They break out GND, 12/15V and USART2&3 of the Hoverboard mainboard. Both USART2&3 support UART, PWM, PPM, and iBUS input. Additionally, the USART2 can be used as 12bit ADC, while USART3 can be used for I2C. Note that while USART3 (right sideboard cable) is 5V tolerant, USART2 (left sideboard cable) is **not** 5V tolerant.
 
-Typically, the mainboard brain is an [STM32F103RCT6](/docs/literature/[10]_STM32F103xC_datasheet.pdf), however some mainboards feature a [GD32F103RCT6](/docs/literature/[11]_GD32F103xx-Datasheet-Rev-2.7.pdf) which is also supported by this firmware.
+Typically, the mainboard brain is an [STM32F103RCT6](docs/literature/[10]_STM32F103xC_datasheet.pdf), however some mainboards feature a [GD32F103RCT6](docs/literature/[11]_GD32F103xx-Datasheet-Rev-2.7.pdf) which is also supported by this firmware.
 
-For the reverse-engineered schematics of the mainboard, see [20150722_hoverboard_sch.pdf](/docs/20150722_hoverboard_sch.pdf)
+For the reverse-engineered schematics of the mainboard, see [20150722_hoverboard_sch.pdf](docs/20150722_hoverboard_sch.pdf)
 
  
 ---
@@ -83,7 +83,7 @@ In all FOC control modes, the controller features maximum motor speed and maximu
  - The Field Weakening is a linear interpolation from 0 to FIELD_WEAK_MAX or PHASE_ADV_MAX (depeding if FOC or SIN is selected, respectively)
  - The Field Weakening starts engaging at FIELD_WEAK_LO and reaches the maximum value at FIELD_WEAK_HI
  - The figure below shows different possible calibrations for Field Weakening / Phase Advance
- ![Field Weakening](/docs/pictures/FieldWeakening.png)
+ ![Field Weakening](docs/pictures/FieldWeakening.png)
  
  ⚠️ If you re-calibrate the Field Weakening please take all the safety measures! The motors can spin very fast!
  Power consumption will be highly increase and you can trigger the overvoltage protection of your BMS ⚠️
@@ -106,8 +106,8 @@ To explore the controller without a Matlab/Simulink installation click on the li
 ## Example Variants
 
 - **VARIANT_ADC**: The motors are controlled by two potentiometers connected to the Left sensor cable (long wired)
-- **VARIANT_USART**: The motors are controlled via serial protocol (e.g. on USART3 right sensor cable, the short wired cable). The commands can be sent from an Arduino. Check out the [hoverserial.ino](/Arduino/hoverserial) as an example sketch.
-- **VARIANT_CAN**: Differential drive AMR over CAN bus (on-chip bxCAN + external CAN transceiver, e.g. TJA1050, on PB8/PB9 or PA11/PA12). Both motors in speed mode with per-wheel rpm commands, hall-sensor odometry ticks, wheel speeds, motor currents, battery, temperature, status/heartbeat and an e-stop frame. Settings and frame layout: CAN SETTINGS section of [config.h](/Inc/config.h); machine-readable description for the host: [docs/hoverboard_can.dbc](/docs/hoverboard_can.dbc).
+- **VARIANT_USART**: The motors are controlled via serial protocol (e.g. on USART3 right sensor cable, the short wired cable). The commands can be sent from an Arduino. Check out the [hoverserial.ino](Arduino/hoverserial) as an example sketch.
+- **VARIANT_CAN**: Differential drive AMR over CAN bus (on-chip bxCAN + external CAN transceiver, e.g. TJA1050, on PB8/PB9 or PA11/PA12). Both motors in speed mode with per-wheel rpm commands, hall-sensor odometry ticks, wheel speeds, motor currents, battery, temperature, status/heartbeat and an e-stop frame. Settings and frame layout: CAN SETTINGS section of [config.h](Inc/config.h); machine-readable description for the host: [docs/hoverboard_can.dbc](docs/hoverboard_can.dbc).
 - **VARIANT_NUNCHUK**: Wii Nunchuk offers one hand control for throttle, braking and steering. This was one of the first input device used for electric armchairs or bottle crates.
 - **VARIANT_PPM**: RC remote control with PPM Sum signal.
 - **VARIANT_PWM**: RC remote control with PWM signal.

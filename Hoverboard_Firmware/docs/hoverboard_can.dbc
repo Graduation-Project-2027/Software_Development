@@ -21,6 +21,7 @@ BO_ 17 SAFETY_STATUS: 2 BODY
  SG_ estop_active : 0|1@1+ (1,0) [0|1] "" PI
  SG_ hoverboard_power : 1|1@1+ (1,0) [0|1] "" PI
  SG_ button_pressed : 2|1@1+ (1,0) [0|1] "" PI
+ SG_ relay_fault : 3|1@1+ (1,0) [0|1] "" PI
  SG_ estop_cause : 4|3@1+ (1,0) [0|7] "" PI
  SG_ heartbeat : 8|8@1+ (1,0) [0|255] "" PI
 
@@ -123,6 +124,7 @@ CM_ BO_ 16 "E-stop broadcast. 1 = stop (latched), 0 = release. Hoverboard: activ
 CM_ BO_ 17 "E-stop controller state, 10 Hz and immediately on change. BODY also trips the e-stop if no HB_CMD frame is seen for 500 ms (host watchdog).";
 CM_ SG_ 17 hoverboard_power "1 = relay closed, hoverboard board powered.";
 CM_ SG_ 17 button_pressed "Physical e-stop button currently pressed.";
+CM_ SG_ 17 relay_fault "1 = the relay was opened but the hoverboard board still sends motion frames 3 s later: the e-stop cannot cut its power.";
 CM_ SG_ 17 estop_cause "Cause of the active or last e-stop.";
 CM_ BO_ 32 "Stack light and buzzer request, 5 Hz. Ignored while the e-stop is latched (red blinks, 3 beeps on the trip). No frame for 1 s: green blinks (BODY alive, waiting for the Pi).";
 CM_ SG_ 32 light_mode "idle: green. moving: green + blinking amber. paused: amber. fault: red.";
@@ -151,7 +153,7 @@ CM_ SG_ 674 accel_reference "1 when this sample was used to correct tilt (total 
 CM_ SG_ 897 battery_percent "Estimated from Li-ion cell voltage under load (BAT_CELLS cells).";
 CM_ SG_ 897 err_left "BLDC controller error code: bit0 hall sensors not connected, bit1 hall sensor short circuit, bit2 motor not running (stall).";
 CM_ SG_ 897 err_right "BLDC controller error code: bit0 hall sensors not connected, bit1 hall sensor short circuit, bit2 motor not running (stall).";
-CM_ SG_ 897 safe_state "Any input timeout active: motors de-energized (OPEN_MODE).";
+CM_ SG_ 897 safe_state "Input timeout: motors de-energized (OPEN_MODE). Stays 0 while a latched e-stop keeps the wheels braked after the commands stopped.";
 CM_ SG_ 897 can_error_counter "max(TEC, REC) of the bxCAN controller. Rising values indicate bit timing / wiring problems.";
 CM_ SG_ 897 heartbeat "Increments by 1 per status frame.";
 VAL_ 17 estop_cause 0 "none" 1 "host_request" 2 "button" 3 "host_timeout" ;

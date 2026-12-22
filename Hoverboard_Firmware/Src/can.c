@@ -70,10 +70,8 @@ extern uint8_t  inIdx;
 extern int16_t  batVoltage;
 extern int16_t  batVoltageCalib;
 extern int16_t  board_temp_deg_c;
-extern uint8_t  timeoutFlgADC;
-extern uint8_t  timeoutFlgSerial;
 extern uint8_t  timeoutFlgCAN;
-extern volatile uint8_t  timeoutFlgGen;
+extern uint8_t  ctrlModReq;
 extern volatile uint32_t main_loop_counter;
 
 extern volatile int32_t  odomTicksL;           // hall step counters, updated in the 16 kHz motor ISR (bldc.c)
@@ -105,8 +103,8 @@ static void CAN_GPIO_Init(void) {
 
 #if CAN_PINS == 1
   __HAL_RCC_GPIOB_CLK_ENABLE();
-  // CAN_REMAP = 10: CAN_RX -> PB8, CAN_TX -> PB9. SWJ_CFG written as 000 (reset value, full SWD/JTAG kept)
-  AFIO->MAPR = (AFIO->MAPR & ~(AFIO_MAPR_CAN_REMAP | AFIO_MAPR_SWJ_CFG)) | AFIO_MAPR_CAN_REMAP_REMAP2;
+  // CAN_REMAP = 10: CAN_RX -> PB8, CAN_TX -> PB9. SWJ_CFG is write-only: write 111 (no effect) to keep the debug port setting
+  AFIO->MAPR = (AFIO->MAPR & ~AFIO_MAPR_CAN_REMAP) | AFIO_MAPR_SWJ_CFG | AFIO_MAPR_CAN_REMAP_REMAP2;
 
   GPIO_InitStruct.Pin   = GPIO_PIN_8;
   GPIO_InitStruct.Mode  = GPIO_MODE_INPUT;
@@ -120,8 +118,8 @@ static void CAN_GPIO_Init(void) {
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 #else
   __HAL_RCC_GPIOA_CLK_ENABLE();
-  // CAN_REMAP = 00: CAN_RX -> PA11, CAN_TX -> PA12
-  AFIO->MAPR = (AFIO->MAPR & ~(AFIO_MAPR_CAN_REMAP | AFIO_MAPR_SWJ_CFG));
+  // CAN_REMAP = 00: CAN_RX -> PA11, CAN_TX -> PA12. SWJ_CFG 111: no effect (see above)
+  AFIO->MAPR = (AFIO->MAPR & ~AFIO_MAPR_CAN_REMAP) | AFIO_MAPR_SWJ_CFG;
 
   GPIO_InitStruct.Pin   = GPIO_PIN_11;
   GPIO_InitStruct.Mode  = GPIO_MODE_INPUT;
@@ -278,7 +276,10 @@ void CAN_FeedbackTask(void) {
     CAN_Send(CAN_ID_ODOM, data, 8);
 
     // DC currents averaged over all motor ISR samples since the previous frame
+    // Read the three accumulators as one snapshot: the 16 kHz motor ISR updates them together
+    __disable_irq();
     uint32_t sumL = curL_DC_sum, sumR = curR_DC_sum, cnt = curDC_cnt;
+    __enable_irq();
     int32_t  n    = (int32_t)(cnt - cntPrev);
     int32_t  avgL = 0, avgR = 0;
     if (n > 0) {
@@ -303,7 +304,7 @@ void CAN_FeedbackTask(void) {
 
     if (enable && !rtY_Left.z_errCode && !rtY_Right.z_errCode) { status |= CAN_STATUS_ENABLED; }
     if (timeoutFlgCAN)                                         { status |= CAN_STATUS_CMD_TIMEOUT; }
-    if (timeoutFlgADC || timeoutFlgSerial || timeoutFlgGen)    { status |= CAN_STATUS_SAFE_STATE; }
+    if (ctrlModReq == OPEN_MODE)                               { status |= CAN_STATUS_SAFE_STATE; }  // not set while the e-stop keeps braking
     #ifdef CONTROL_CAN
     if (canEstop)                                              { status |= CAN_STATUS_ESTOP; }
     #endif

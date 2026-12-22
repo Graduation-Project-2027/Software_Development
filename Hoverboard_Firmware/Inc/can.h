@@ -27,7 +27,7 @@
 // Status bits of the CAN_ID_STATUS frame (byte 5)
 #define CAN_STATUS_ENABLED        0x01    // motors enabled
 #define CAN_STATUS_CMD_TIMEOUT    0x02    // no valid CAN command received within CAN_TIMEOUT
-#define CAN_STATUS_SAFE_STATE     0x04    // any input timeout active -> motors commanded to 0 (OPEN_MODE)
+#define CAN_STATUS_SAFE_STATE     0x04    // input timeout: motors de-energized (OPEN_MODE). Clear while a latched e-stop keeps braking
 #define CAN_STATUS_ESTOP          0x08    // e-stop active (latched until release frame)
 #define CAN_STATUS_AUX_INPUT      0x10    // dual-inputs: auxiliary input (index 1) is active
 #define CAN_STATUS_BAT_LOW        0x20    // battery below BAT_LVL1
