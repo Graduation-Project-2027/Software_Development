@@ -1,0 +1,74 @@
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/rtos.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/rtos.cpp
+@@ -51,6 +51,7 @@
+ volatile uint32_t maxGap_[TASK_COUNT] = {};   // longest gap the supervisor saw, ms
+ bool missed_[TASK_COUNT] = {};
+ bool tripped_ = false;
++char lastReset_[100] = "";   // for the "tasks" command: the USB terminal is rarely open at start-up
+ 
+ StaticTask_t idleTcb_;
+ StackType_t idleStack_[configMINIMAL_STACK_SIZE];
+@@ -183,25 +184,28 @@
+     const uint32_t value = v & 0xFFFF;
+     const char *task = value < TASK_COUNT ? SPECS[value].name : "?";
+     switch ((v >> 16) & 0xFF) {
+-        case REASON_MISS:   snprintf(msg, n, "Last reset: task %s missed its watchdog check-in", task); return true;
+-        case REASON_STACK:  snprintf(msg, n, "Last reset: stack overflow in task %s", task); return true;
++        case REASON_MISS:   snprintf(msg, n, "Last reset: task %s missed its watchdog check-in", task); break;
++        case REASON_STACK:  snprintf(msg, n, "Last reset: stack overflow in task %s", task); break;
+         case REASON_ASSERT: snprintf(msg, n, "Last reset: FreeRTOS assert (STM32FreeRTOSConfig.h configASSERT, line %lu)",
+-                                     (unsigned long)value); return true;
+-        case REASON_FAULT:  snprintf(msg, n, "Last reset: hard fault (CFSR 0x%04lX)", (unsigned long)value); return true;
++                                     (unsigned long)value); break;
++        case REASON_FAULT:  snprintf(msg, n, "Last reset: hard fault (CFSR 0x%04lX)", (unsigned long)value); break;
+         default:            return false;
+     }
++    snprintf(lastReset_, sizeof lastReset_, "%s", msg);
++    return true;
+ }
+ 
+ void printTasks(Reply reply) {
+-    const TickType_t now = xTaskGetTickCount();
+     reply("task        prio  state      stack  free  check-in  limit  worst  missed\r\n");
+     for (int i = 0; i < TASK_COUNT; i++) {
+         const Spec &s = SPECS[i];
+         if (!handle_[i]) continue;
++        const TickType_t last = lastCheckIn_[i];   // before the clock: the tasks keep running while this prints
++        const TickType_t age = xTaskGetTickCount() - last;
+         reply("%-10s  %4lu  %-9s  %5lu  %4lu  %5lu ms  %5lu  %5lu  %s\r\n", s.name,
+               (unsigned long)uxTaskPriorityGet(handle_[i]), stateName(eTaskGetState(handle_[i])),
+               (unsigned long)s.stackWords, (unsigned long)uxTaskGetStackHighWaterMark(handle_[i]),
+-              (unsigned long)(now - lastCheckIn_[i]), (unsigned long)s.deadlineMs, (unsigned long)maxGap_[i],
++              (unsigned long)age, (unsigned long)s.deadlineMs, (unsigned long)maxGap_[i],
+               missed_[i] ? "YES" : "no");
+     }
+     TaskHandle_t idle = xTaskGetIdleTaskHandle();
+@@ -210,6 +214,7 @@
+           (unsigned long)uxTaskGetStackHighWaterMark(idle));
+     reply("stack and free in words; worst = longest gap between check-ins the supervisor saw (it looks every %lu ms)\r\n",
+           (unsigned long)SUPERVISOR_PERIOD_MS);
++    if (lastReset_[0]) reply("%s\r\n", lastReset_);
+     if (tripped_) reply("A task missed its check-in: the IWDG is no longer reloaded and resets the MCU\r\n");
+ }
+ 
+--- a/STM32_CANbus_Embedded/Bluepill_IMU_Node/src/tasks.cpp
++++ b/STM32_CANbus_Embedded/Bluepill_IMU_Node/src/tasks.cpp
+@@ -159,15 +159,16 @@
+ }
+ 
+ void print(Reply reply) {
+-    const TickType_t now = xTaskGetTickCount();
+     reply("task        state    prio  stack free      period  check-in  worst  deadline  late\r\n");
+     for (uint8_t i = 0; i < COUNT; i++) {
+         const Spec &s = SPECS[i];
+         const Beat &b = beat_[i];
++        const TickType_t last = b.last;   // before the clock: the tasks keep running while this prints
++        const TickType_t age = xTaskGetTickCount() - last;
+         reply("%-11s %-8s %4lu  %4lu of %4u B  %4u ms  %5lu ms %4lu ms %5u ms  %lu\r\n", s.name,
+               stateName(eTaskGetState(handle_[i])), (unsigned long)uxTaskPriorityGet(handle_[i]),
+               (unsigned long)uxTaskGetStackHighWaterMark(handle_[i]) * 4, s.stackWords * 4, s.periodMs,
+-              (unsigned long)(now - b.last), (unsigned long)b.worst, s.deadlineMs, (unsigned long)b.misses);
++              (unsigned long)age, (unsigned long)b.worst, s.deadlineMs, (unsigned long)b.misses);
+     }
+     TaskHandle_t idle = xTaskGetIdleTaskHandle();
+     reply("%-11s %-8s %4lu  %4lu of %4u B\r\n", "IDLE", stateName(eTaskGetState(idle)), 0UL,

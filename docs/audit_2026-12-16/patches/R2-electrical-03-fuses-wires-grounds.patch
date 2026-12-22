@@ -1,0 +1,81 @@
+--- a/docs/wiring.md
++++ b/docs/wiring.md
+@@ -66,7 +66,12 @@
+ 
+ - Put the main fuse within a few centimetres of the battery positive. Use a fuse rated for at least
+   58 V DC (MIDI or ANL style). Ordinary automotive blade fuses are rated 32 V and can keep arcing
+-  at 42 V. 40 A suits the stock firmware limits (`I_DC_MAX` 17 A per motor).
++  at 42 V. 40 A suits the stock firmware limits (`I_DC_MAX` 17 A per motor, 34 A for both). With both
++  converters also at their limit the total can touch 42 A for a moment, which the fuse rides through.
++- Wire the main feed (battery, fuse, loop key, branch point) in 10 AWG (about 5.3 mm²) or thicker, so the
++  40 A fuse protects it.
++- Fit each converter's input fuse where its wire leaves the main feed, not at the converter.
++  Otherwise the thin wire in between is protected by the 40 A fuse only, and a short burns it.
+ - For the main disconnect I'd use an XT90-S anti-spark connector as a pull-out loop key. The
+   mainboard's bulk capacitors charge with a hard spark on a plain switch, and the XT90-S has the
+   precharge resistor built in.
+@@ -93,13 +98,13 @@
+ 
+ Two converters run from the battery, and every box makes its own 5 V from 12 V.
+ 
+-| Converter | Module | Input | Output | Feeds | Input fuse (58 V rated) |
++| Converter | Module | Input | Output | Feeds | Input fuse (58 V rated on the battery side) |
+ |---|---|---|---|---|---|
+ | Logic | 15 A adjustable, 10–55 V in | battery | 12.0 V | hoverboard end, then both RJ45 cables | 5 A |
+ | Lift | 15 A adjustable, 10–55 V in | battery | 12.0 V | Cytron driver and the two RS775 motors | 15 A |
+ | Pi box | 12 V to 5 V, 5 A continuous | 12 V from RJ45 | 5.1 V | Pi 5 and both lidars | 3 A blade fuse is fine at 12 V |
+-| STM32 box | small 12 V to 5 V (MP1584, mini-360) | 12 V from RJ45 | 5.0 V | Blackpill, MCP2515, TJA1050, relay drive, and the relay coil at the hoverboard end through pin 3 | |
+-| Hoverboard end | small 12 V to 5 V | 12 V | 5.0 V | both TJA1050s, Bluepill and IMU | |
++| STM32 box | small 12 V to 5 V (MP1584, mini-360) | 12 V from RJ45 | 5.0 V | Blackpill, MCP2515, TJA1050, relay drive, and the relay coil at the hoverboard end through pin 3 | 1 A at the STM32 jack |
++| Hoverboard end | small 12 V to 5 V | 12 V | 5.0 V | both TJA1050s, Bluepill and IMU | none planned yet, see section 11 |
+ 
+ Notes on the modules I could find locally:
+ 
+@@ -154,6 +159,18 @@
+ the two converter grounds and the battery negative together at one distribution point near the
+ mainboard, with thick wire, and run the lift converter's ground back to that point in thick wire too.
+ 
++The thin grounds are parallel paths, and some of the heavy current does use them:
++
++- The STM32 box is grounded twice: through RJ45 pins 4, 6 and 8, and through the Cytron's logic
++  ground to the lift converter's thick wire. With 1 m of 1.5 mm² (about 12 mΩ) against the cable
++  (about 40 mΩ with contacts), a fifth of the lift converter's input return, up to 1.5 A of 6.7 A,
++  comes back through the three RJ45 pins. That is within their rating. If the thick wire comes loose, all
++  6.7 A goes through them, 2.2 A per contact, and no fuse sees it. Use a crimped ring terminal, and
++  2.5 mm² or thicker if you can.
++- The wire from the jacks' ground to the mainboard's logic ground pad is parallel to the mainboard's
++  own battery negative lead, which carries up to 34 A. Keep that lead short and thick. If it comes
++  loose, the drive current returns through the thin wire and burns it.
++
+ ### Current budget (estimates, measure yours)
+ 
+ | Load | At 5 V | At 12 V, on the cable |
+@@ -207,7 +224,8 @@
+   That moves the relay line's reference by millivolts, which does not matter against a 5 V
+   signal.
+ - Sending 12 V instead of 5 V cuts the current by more than half. The Pi cable carries about 2 A,
+-  so 1 A on each of the two +12 V contacts, against a rating of about 1.5 A. The voltage lost in a metre of cable is
++  so 1 A on each of the two +12 V contacts, against a rating of about 1.5 A. If one of the two contacts
++  or wires fails, the other carries the full 2 A and nothing reports it, so check both for continuity. The voltage lost in a metre of cable is
+   around 0.2 V, which the box converter does not notice.
+ - The lift's power does not go through these cables.
+ 
+@@ -216,7 +234,8 @@
+ drive relay on. Pins 5 and 7 (+12 V)
+ are not joined between the jacks: each jack gets its 12 V from the logic converter through its own
+ fuse, 3 A for the Pi jack and 1 A for the STM32 jack, with pins 5 and 7 of that jack tied together
+-after the fuse (polyfuses or blade fuses, both fine at 12 V). If the two jacks' +12 V were joined,
++after the fuse (a blade fuse for the Pi jack; for the STM32 jack a polyfuse is fine too). A 3 A polyfuse only
++trips at around 5 to 6 A, which would be close to 3 A per contact. If the two jacks' +12 V were joined,
+ a short in one cable would bypass the other jack's fuse. The drive's
+ TJA1050 and the IMU node's TJA1050 tap pins 1 and 2 with short wires (under 30 cm). Pin 3 comes in from the
+ STM32 box and goes to the relay coil. In the Pi box, pin 3 is not connected.
+@@ -893,6 +912,8 @@
+   wires, the CAN stubs and the relay's two contact wires, and whether the magnetometer sits next to
+   the motor currents.
+ - Which Cytron driver, and how the two limit switches are placed (section 7).
++- A fuse for the hoverboard end's own 12 V to 5 V converter. Today only the logic converter's 5 A input
++  fuse is behind it. 1 A would do (it draws about 0.1 A).
+ - Lift motor current under load, and whether the 15 A lift converter has current limiting.
+ - Whether your 15 A modules regulate down to 30 V. Test one on a bench supply.
+ - The IMU node on a real Bluepill. Its firmware builds and the IMU code is proven on the Blackpill,

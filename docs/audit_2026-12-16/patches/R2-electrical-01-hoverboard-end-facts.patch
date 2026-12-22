@@ -1,0 +1,421 @@
+--- a/docs/wiring.md
++++ b/docs/wiring.md
+@@ -31,7 +31,7 @@
+   KEY --> LC["Logic converter<br/>36 to 12 V"]
+   KEY --> LFC["Lift converter<br/>36 to 12 V"]
+   KEY --> CHG["Charge port"]
+-  LC -->|"12 V"| HUB["HB PCB<br/>hub, no terminator"]
++  LC -->|"12 V"| HUB["Hoverboard end<br/>2 RJ45 jacks, no terminator"]
+   PI["Pi box<br/>Pi 5, 2 lidars<br/>120 Ω"] <-->|"RJ45: CAN, 12 V"| HUB
+   HUB <-->|"RJ45: CAN, 12 V, relay"| BODY["STM32 box<br/>Blackpill, lights<br/>120 Ω"]
+   HUB -->|"relay contact"| MB
+@@ -40,11 +40,16 @@
+   LFC -->|"12 V"| CY --> M["2 × RS775<br/>lift motors"]
+ ```
+ 
+-The HB PCB sits roughly in the middle of the robot and in the middle of the CAN bus. The Pi box
+-and the STM32 box are the two ends, so those two carry the 120 Ω terminators and the HB PCB does
+-not.
+-
+-The HB PCB is also the power hub. The logic converter next to it makes 12 V, and both cables carry
++"Hoverboard end" in this file means the hoverboard's original mainboard and the parts wired to it.
++There is no custom board there. (Older notes called it "HB PCB".) Its two RJ45 jacks are glued on
++and wired by hand. The relay, both TJA1050s and the Bluepill belong to this end electrically. Where
++each of them physically sits is not recorded yet, see section 11.
++
++The hoverboard end sits roughly in the middle of the robot and in the middle of the CAN bus. The Pi
++box and the STM32 box are the two ends, so those two carry the 120 Ω terminators and the hoverboard
++end does not.
++
++The hoverboard end is also the power hub. The logic converter there makes 12 V, and both cables carry
+ that 12 V out to the boxes, where a small converter makes the 5 V each box needs. The lift has its
+ own converter, so a stalled lift motor cannot drag down the rail the Pi runs on.
+ 
+@@ -79,7 +84,7 @@
+   LC --> FS["1 A fuse"] -->|"STM32 cable, pins 5, 7"| SB["STM32 box: 12 to 5 V, small"]
+   SB --> BL["Blackpill, MCP2515,<br/>TJA1050, relay drive"]
+   FS -.->|"12 V, V_LIGHT jumper"| LT["Stack light, buzzer<br/>under 0.5 A"]
+-  LC --> HB5["HB PCB: 12 to 5 V, small"]
++  LC --> HB5["Hoverboard end: 12 to 5 V, small"]
+   HB5 --> HBL["2 × TJA1050, Bluepill,<br/>MPU9250"]
+ ```
+ 
+@@ -87,11 +92,11 @@
+ 
+ | Converter | Module | Input | Output | Feeds | Input fuse (58 V rated) |
+ |---|---|---|---|---|---|
+-| Logic | 15 A adjustable, 10–55 V in | battery | 12.0 V | HB PCB, then both RJ45 cables | 5 A |
++| Logic | 15 A adjustable, 10–55 V in | battery | 12.0 V | hoverboard end, then both RJ45 cables | 5 A |
+ | Lift | 15 A adjustable, 10–55 V in | battery | 12.0 V | Cytron driver and the two RS775 motors | 15 A |
+ | Pi box | 12 V to 5 V, 5 A continuous | 12 V from RJ45 | 5.1 V | Pi 5 and both lidars | 3 A blade fuse is fine at 12 V |
+-| STM32 box | small 12 V to 5 V (MP1584, mini-360) | 12 V from RJ45 | 5.0 V | Blackpill, MCP2515, TJA1050, relay drive, and the relay coil on the HB PCB through pin 3 | |
+-| HB PCB | small 12 V to 5 V | 12 V | 5.0 V | both TJA1050s, Bluepill and IMU | |
++| STM32 box | small 12 V to 5 V (MP1584, mini-360) | 12 V from RJ45 | 5.0 V | Blackpill, MCP2515, TJA1050, relay drive, and the relay coil at the hoverboard end through pin 3 | |
++| Hoverboard end | small 12 V to 5 V | 12 V | 5.0 V | both TJA1050s, Bluepill and IMU | |
+ 
+ Notes on the modules I could find locally:
+ 
+@@ -102,7 +107,7 @@
+   36 V, so expect it to drop out halfway through a run. Only use it if you test it on a bench
+   supply at 31 V and it still regulates.
+ - The LM2596HVS (60 V in, 3 A on paper, about 2 A in practice without a heatsink) is too small
+-  for the logic rail, but it works as the 12 V to 5 V converter in the STM32 box or on the HB PCB
++  for the logic rail, but it works as the 12 V to 5 V converter in the STM32 box or at the hoverboard end
+   if you have one spare.
+ - With 12 V input, the usual 5 A modules (XL4005, XL4015, the sealed "12 V to 5 V 5 A" car
+   converters) are all usable for the Pi box. The input voltage limit that ruled them out on the
+@@ -123,7 +128,7 @@
+ 
+ The lift converter goes in or next to the STM32 box, close to the Cytron, and gets its battery
+ feed over its own pair of wires (1.5 mm² or thicker) with its own fuse. That keeps the heavy motor
+-current in a short loop between the converter and the driver. If the converter sat at the HB PCB
++current in a short loop between the converter and the driver. If the converter sat at the hoverboard end
+ instead, part of the motor's return current would come back through the thin ground wires of the
+ RJ45 cable, which is parallel to the heavy ground. Its input current from the battery is about a
+ third of the motor current, because of the 36 V to 12 V ratio.
+@@ -132,19 +137,19 @@
+ 
+ ```mermaid
+ flowchart LR
+-  BN["Battery −"] ==> STAR["Ground point<br/>near the HB PCB"]
++  BN["Battery −"] ==> STAR["Ground point<br/>near the mainboard"]
+   STAR ==> MBG["Mainboard"]
+   STAR ==> LCG["Logic converter −"]
+   STAR ==>|"1.5 mm² or thicker"| LFG["Lift converter −"]
+   LFG ==> CYG["Cytron power −"]
+-  STAR --- HG["HB PCB ground"]
++  STAR --- HG["Ground of the 2 jacks"]
+   HG ---|"RJ45 4, 6, 8"| PG["Pi box ground"]
+   HG ---|"RJ45 4, 6, 8"| BG["STM32 box ground"]
+ ```
+ 
+ There is one ground: battery negative. The hoverboard's logic ground is battery negative too. Bring
+ the two converter grounds and the battery negative together at one distribution point near the
+-HB PCB, with thick wire, and run the lift converter's ground back to that point in thick wire too.
++mainboard, with thick wire, and run the lift converter's ground back to that point in thick wire too.
+ 
+ ### Current budget (estimates, measure yours)
+ 
+@@ -156,13 +161,13 @@
+ | STM32 box: Blackpill, MCP2515, TJA1050, relay coil (about 70 mA, through pin 3) | 0.22 A | 0.1 A |
+ | Lights and buzzer, run from 12 V | | up to 0.5 A |
+ | NeoPixel bars, 40 pixels, own 5 V converter | up to 1.5 A (firmware cap) | about 0.7 A |
+-| HB PCB: 2 × TJA1050, Bluepill, IMU | 0.15 A | 0.1 A |
++| Hoverboard end: 2 × TJA1050, Bluepill, IMU | 0.15 A | 0.1 A |
+ | Logic converter total | | about 3.4 A (2.7 A without the NeoPixel bars), so about 1.3 A from the battery at 36 V and 1.5 A at 30 V |
+ 
+ The 5 A input fuse on the logic converter covers this with room for start-up surges. Watch the
+ 1 A fuse on the STM32 jack, though: the STM32 box, the stack light and the NeoPixel converter add up
+ to about 1.3 A if all three hang on that cable. Feed the NeoPixel converter from the logic converter
+-at the HB PCB through a fuse of its own (2 A), not from the STM32 cable.
++at the hoverboard end through a fuse of its own (2 A), not from the STM32 cable.
+ 
+ ## 3. Cables between the boxes
+ 
+@@ -203,14 +208,14 @@
+   around 0.2 V, which the box converter does not notice.
+ - The lift's power does not go through these cables.
+ 
+-On the HB PCB the two jacks are wired pin to pin on pins 1, 2, 4, 6 and 8. Pin 3 is not connected on
++At the hoverboard end the two jacks are wired pin to pin on pins 1, 2, 4, 6 and 8. Pin 3 is not connected on
+ the Pi jack: the Pi does not use it, and a damaged Pi cable could short 12 V onto it and hold the
+ drive relay on. Pins 5 and 7 (+12 V)
+ are not joined between the jacks: each jack gets its 12 V from the logic converter through its own
+ fuse, 3 A for the Pi jack and 1 A for the STM32 jack, with pins 5 and 7 of that jack tied together
+ after the fuse (polyfuses or blade fuses, both fine at 12 V). If the two jacks' +12 V were joined,
+ a short in one cable would bypass the other jack's fuse. The drive's
+-TJA1050 and the IMU node's TJA1050 tap pins 1 and 2 with short traces. Pin 3 comes in from the
++TJA1050 and the IMU node's TJA1050 tap pins 1 and 2 with short wires (under 30 cm). Pin 3 comes in from the
+ STM32 box and goes to the relay coil. In the Pi box, pin 3 is not connected.
+ 
+ ```mermaid
+@@ -234,7 +239,7 @@
+   LC["Logic converter 12 V"] --> FA["3 A fuse"] --> P57
+   LC --> FB["1 A fuse"] --> S57
+   P468 --- S468
+-  S468 --- G["HB PCB ground"]
++  S468 --- G["Hoverboard end ground"]
+ ```
+ 
+ ### Jack part and its LEDs
+@@ -243,7 +248,7 @@
+ and a yellow one on the left (pins 11, 12), seen looking into the opening. The polarity below comes
+ from the library symbol: check it on a real jack with a multimeter's diode mode before ordering.
+ 
+-| Pin | HB PCB jacks | Pi box, STM32 box |
++| Pin | Hoverboard end jacks | Pi box, STM32 box |
+ |---|---|---|
+ | 9 (green -) | not connected | GND |
+ | 10 (green +) | not connected | pins 5 and 7 through 2.2 kΩ |
+@@ -251,19 +256,18 @@
+ | 12 (yellow +) | not connected | the controller's own pin through 330 Ω: Pi GPIO17 (header pin 11), Blackpill PA9 |
+ | S1, S2 (shield) | not connected | GND |
+ 
+-The jacks on the hoverboard end are glued to the hoverboard mainboard and wired by hand, so each
+-cable's shield is grounded at its box end only. That one point is enough with shielded cable, and
+-with unshielded cable it grounds the box jack's shell. Put an insulating layer under the glued
++The cables are unshielded, so S1 and S2 only ground the metal shell of the box jack. The two jacks at
++the hoverboard end are glued to the mainboard and wired by hand, with S1 and S2 left open. Put an insulating layer under the glued
+ jacks: their metal shells must not touch the mainboard, which carries up to 42 V.
+ 
+ The LEDs are used in the two boxes only. Green means 12 V reaches the box. Yellow blinks while that box's controller receives CAN frames and goes
+ dark after 500 ms without any. Never drive an LED from CAN_H, CAN_L or a transceiver's RXD.
+ 
+-- Green off: no 12 V at the box. Check that jack's fuse on the HB PCB, then the cable's power wires.
++- Green off: no 12 V at the box. Check that jack's fuse at the hoverboard end, then the cable's power wires.
+ - Green on, yellow off: no CAN. Check pins 1 and 2, the terminators, the firmware.
+ 
+-If you ever add a third box, give it its own jack on the HB PCB only if the cable is short (under
+-30 cm, because the HB PCB is in the middle of the bus and this becomes a stub). Otherwise put two
++If you ever add a third box, give it its own jack at the hoverboard end only if the cable is short (under
++30 cm, because that end is in the middle of the bus and this becomes a stub). Otherwise put two
+ jacks in the new box and chain through it.
+ 
+ ## 4. CAN bus
+@@ -271,7 +275,7 @@
+ ```mermaid
+ flowchart LR
+   PI["Pi box<br/>MCP2515 16 MHz + TJA1050<br/>120 Ω fitted"]
+-  subgraph HUB["HB PCB, no terminator"]
++  subgraph HUB["Hoverboard end, no terminator"]
+     TD["Drive TJA1050<br/>to F103RC pins 61, 62"]
+     TI["IMU TJA1050<br/>to Bluepill PB8, PB9"]
+   end
+@@ -283,12 +287,12 @@
+ | Node | Controller | Transceiver | Terminator |
+ |---|---|---|---|
+ | Pi box | MCP2515 on SPI0 | TJA1050 | 120 Ω fitted |
+-| HB PCB, drive | bxCAN inside the STM32F103RC | TJA1050 | removed |
+-| HB PCB, IMU node | bxCAN inside the STM32F103C8 | TJA1050 | removed |
++| Hoverboard end, drive | bxCAN inside the STM32F103RC | TJA1050 | removed |
++| Hoverboard end, IMU node | bxCAN inside the STM32F103C8 | TJA1050 | removed |
+ | STM32 box | MCP2515 on SPI1 | TJA1050 | 120 Ω fitted |
+ 
+ Most TJA1050 modules have the 120 Ω resistor soldered on (often marked R2 or 121). Remove it from
+-both modules on the HB PCB. With the power off, a multimeter across CAN_H and CAN_L should read
++both modules at the hoverboard end. With the power off, a multimeter across CAN_H and CAN_L should read
+ about 60 Ω. 40 Ω means a third terminator is still fitted.
+ 
+ Bitrate depends on the crystal on your MCP2515 boards. Both of yours have 16 MHz crystals fitted,
+@@ -335,7 +339,7 @@
+ 
+ ```mermaid
+ flowchart LR
+-  J["RJ45 from HB PCB"] -->|"5, 7: 12 V"| BK["12 to 5 V, 5 A<br/>5.1 V"]
++  J["RJ45 from hoverboard end"] -->|"5, 7: 12 V"| BK["12 to 5 V, 5 A<br/>5.1 V"]
+   BK -->|"header 2, 4 and 6, 9"| PI5["Pi 5"]
+   J <-->|"1, 2: CAN"| T["TJA1050<br/>120 Ω"]
+   T <--> MCP["MCP2515<br/>16 MHz"]
+@@ -365,8 +369,8 @@
+ (MCP2562 with VIO at 3.3 V, SN65HVD230) and skip the divider. The TJA1050's TXD input accepts 3.3 V
+ logic (2.0 V minimum high), and a 16 MHz crystal is within the MCP2515's limit at 3.3 V.
+ 
+-The IMU used to sit on the Pi's I2C bus (pins 1, 3, 5, 14). It moves to the IMU node on the HB
+-PCB, which puts it near the middle of the robot and away from the Pi's own converter. Pins 3 and 5
++The IMU used to sit on the Pi's I2C bus (pins 1, 3, 5, 14). It moves to the IMU node at the
++hoverboard end, which puts it near the middle of the robot and away from the Pi's own converter. Pins 3 and 5
+ stay free for anything else on I2C.
+ 
+ Run once on the Pi, then reboot:
+@@ -396,7 +400,7 @@
+ 
+ ```mermaid
+ flowchart LR
+-  J["RJ45 from HB PCB"] -->|"5, 7: 12 V"| BK["12 to 5 V"]
++  J["RJ45 from hoverboard end"] -->|"5, 7: 12 V"| BK["12 to 5 V"]
+   BK -->|"5V pin"| BP["Blackpill F411"]
+   J <-->|"1, 2: CAN"| T["TJA1050<br/>120 Ω"]
+   T <--> MCP["MCP2515"]
+@@ -469,7 +473,7 @@
+   V5["+5 V"] -->|"10 kΩ pull-up"| PG
+   V5 --> PS["P-FET source"]
+   PS -.-> PD["P-FET drain"]
+-  PD -->|"RJ45 pin 3"| COIL["Relay coil<br/>on the HB PCB"]
++  PD -->|"RJ45 pin 3"| COIL["Relay coil at the<br/>hoverboard end"]
+ ```
+ 
+ PB12 cannot source a relay coil, and a 3.3 V pin cannot switch a 5 V high-side transistor off by
+@@ -530,7 +534,7 @@
+   PSU --> RR
+ ```
+ 
+-- Power: a 5 V converter of its own, 3 A, fed from the logic converter's 12 V at the HB PCB
++- Power: a 5 V converter of its own, 3 A, fed from the logic converter's 12 V at the hoverboard end
+   through its own 2 A fuse (section 2 explains why not from the STM32 cable), or from the battery.
+   Don't take it from the MCU boards or the Pi's 5 V. The firmware caps the estimated strip current at 1.5 A
+   (`LIGHTS_MAX_MA`), but a firmware bug or a stuck pixel can still draw more. Feed 5 V and GND into
+@@ -627,11 +631,14 @@
+ 6. `lift up`, `lift down`, then try it with a rack and tune `LIFT_MAX_DUTY`, `LIFT_MIN_DUTY` and
+    `LIFT_KP`.
+ 
+-## 8. Hoverboard mainboard, HB PCB and IMU node
++<a id="8-hoverboard-mainboard-hb-pcb-and-imu-node"></a>
++<a id="8-hoverboard-mainboard-and-the-hb-pcb"></a>
++
++## 8. Hoverboard mainboard and IMU node
+ 
+ ```mermaid
+ flowchart LR
+-  subgraph HBPCB["HB PCB"]
++  subgraph HBEND["Wired to the mainboard"]
+     BK["12 to 5 V"]
+     TD["Drive TJA1050"]
+     TI["IMU TJA1050"]
+@@ -656,10 +663,10 @@
+ |---|---|
+ | battery leads | battery, through the main fuse and disconnect |
+ | motor phases and hall connectors | hub motors, as stock. Robot's left wheel on the LEFT output |
+-| ON SWITCH connector (2 pins) | relay COM and NO on the HB PCB |
++| ON SWITCH connector (2 pins) | relay COM and NO |
+ | PB8, MCU pin 61 | TJA1050 RXD |
+ | PB9, MCU pin 62 | TJA1050 TXD |
+-| a logic ground pad | HB PCB ground |
++| a logic ground pad | ground of the two TJA1050s (RJ45 pins 4, 6, 8) |
+ | SWD pads (3V3, SWCLK, GND, SWDIO) | ST-Link, for flashing |
+ | right sensor-board connector | USART3 debug at 115200. Its red wire is 15 V |
+ 
+@@ -669,23 +676,23 @@
+ first attempt failed because CAN_H and CAN_L were swapped between the two transceivers. If
+ `canscan` on the Blackpill sees nothing at any bitrate, check that first.
+ 
+-The HB PCB holds the logic hub, the drive's transceiver, the e-stop relay and the IMU node:
+-
+-| HB PCB part | Wiring |
++The two jacks, the drive's transceiver, the e-stop relay and the IMU node connect like this:
++
++| Part at the hoverboard end | Wiring |
+ |---|---|
+-| 2 × RJ45 | pins 1, 2, 3, 4, 6, 8 wired jack to jack. Pins 5, 7 fed separately, see section 3 |
++| 2 × RJ45 | pins 1, 2, 4, 6, 8 wired jack to jack. Pin 3 only on the STM32 jack, not connected on the Pi jack. Pins 5, 7 fed separately, see section 3 |
+ | logic converter 12 V in | RJ45 pins 5 and 7 of each jack, through its own fuse: 3 A (Pi jack), 1 A (STM32 jack) |
+ | small 12 V to 5 V converter | from the 12 V; feeds both TJA1050s and the Bluepill 5V pin. Not the relay coil, see below |
+ | drive TJA1050 CANH, CANL | RJ45 pins 1, 2. Terminator removed |
+ | drive TJA1050 VCC | 5 V |
+ | RJ45 pins 4, 6, 8 | ground, joined to the mainboard's logic ground at one point |
+-| RJ45 pin 3 | relay coil +. Coil − to ground. Diode across the coil, cathode on pin 3 |
++| RJ45 pin 3 (STM32 jack) | relay coil +. Coil − to ground. Diode across the coil, cathode on pin 3 |
+ | relay COM, NO | the two pins of the ON SWITCH connector |
+ 
+ The TJA1050's 5 V RXD output can drive PB8 on the hoverboard directly, because that pin is 5 V
+-tolerant. Keep the RXD and TXD wires between the HB PCB and the mainboard short (under about
++tolerant. Keep the RXD and TXD wires between the transceiver and the MCU short (under about
+ 30 cm) and run them next to a ground wire: they carry the 1 Mbit/s logic signal, not the
+-differential bus. The relay coil runs from the STM32 box's 5 V through pin 3, not from the HB PCB's own
++differential bus. The relay coil runs from the STM32 box's 5 V through pin 3, not from the hoverboard end's own
+ 5 V, so it only closes while BODY is asking for it.
+ 
+ ### IMU node (Bluepill)
+@@ -698,13 +705,13 @@
+ 
+ A Bluepill with its own TJA1050 reads the IMU, runs the orientation filter, and sends the result
+ on CAN. Doing the filter there takes the work off the Pi and gives it a fixed sample rate that
+-doesn't depend on Linux scheduling. The node goes on the HB PCB because that is near the middle of
++doesn't depend on Linux scheduling. The node goes at the hoverboard end because that is near the middle of
+ the robot, where the IMU sees the least sideways acceleration from turning.
+ 
+ | Bluepill pin | Signal | Connects to |
+ |---|---|---|
+-| 5V | power | HB PCB 5 V |
+-| G | ground | HB PCB ground |
++| 5V | power | 5 V of the hoverboard end |
++| G | ground | ground of the hoverboard end |
+ | PB8 | CAN RX (remapped) | TJA1050 RXD. PB8 is 5 V tolerant |
+ | PB9 | CAN TX (remapped) | TJA1050 TXD |
+ | PB6 | I2C1 SCL | IMU SCL |
+@@ -856,7 +863,7 @@
+ 
+ 1. Battery disconnected. Check about 60 Ω across CAN_H/CAN_L with both cables plugged in, no
+    short from +12 V to ground on either RJ45, and continuity of pin 3 from the STM32 box jack to
+-   the HB PCB relay.
++   the relay.
+ 2. Set both 15 A converters to 12.0 V from a bench supply or the battery, with nothing connected
+    to their outputs. Set the Pi box converter to 5.1 V the same way, before the Pi is on it.
+ 3. Flash the hoverboard with a jumper on its ON SWITCH connector. Remove the jumper: the board
+@@ -877,6 +884,10 @@
+ 
+ ## 11. Still open
+ 
++- Where the e-stop relay, the two TJA1050s and the Bluepill physically sit at the hoverboard end: on
++  the mainboard, on a piece of perfboard, or in a housing. This decides the length of the RXD/TXD
++  wires, the CAN stubs and the relay's two contact wires, and whether the magnetometer sits next to
++  the motor currents.
+ - Which Cytron driver, and how the two limit switches are placed (section 7).
+ - Lift motor current under load, and whether the 15 A lift converter has current limiting.
+ - Whether your 15 A modules regulate down to 30 V. Test one on a bench supply.
+--- a/README.md
++++ b/README.md
+@@ -12,11 +12,11 @@
+ 
+ ```text
+ 36 V battery (10S) ─ 58 V fuse ─ XT90-S loop key ─┬─ hoverboard mainboard (drive, 2 hub motors)
+-                                                  ├─ 36 V → 12 V buck (logic, at the HB PCB)
++                                                  ├─ 36 V → 12 V buck (logic, at the hoverboard)
+                                                   └─ 36 V → 12 V buck (lift, 2 × RS775, at the STM32 box)
+ 
+-Pi box ══ RJ45 (CAN, 12 V) ══ HB PCB ══ RJ45 (CAN, 12 V, e-stop relay) ══ STM32 box
+-120 Ω                         no termination                               120 Ω
++Pi box ══ RJ45 (CAN, 12 V) ══ hoverboard ══ RJ45 (CAN, 12 V, e-stop relay) ══ STM32 box
++120 Ω                         no termination                                   120 Ω
+ ```
+ 
+ | Controller | Board | Role |
+@@ -24,15 +24,15 @@
+ | Robot computer | Raspberry Pi 5 (8 GB) | ROS 2, navigation, lidars, CAN over an MCP2515 |
+ | Body controller (BODY) | WeAct Blackpill STM32F411CEU6 | E-stop authority, lift, stack light, buzzer, NeoPixel bars, the IMU for now |
+ | Drive | Hoverboard mainboard, STM32F103RCT6 | Wheel motors over CAN |
+-| IMU node | Bluepill STM32F103C8T6 on the HB PCB | MPU9250 and its orientation filter, once the IMU moves off the Blackpill |
++| IMU node | Bluepill STM32F103C8T6 at the hoverboard end | MPU9250 and its orientation filter, once the IMU moves off the Blackpill |
+ 
+ ## What is in this repository
+ 
+ | Path | Contents |
+ |---|---|
+-| [docs/wiring.md](docs/wiring.md) | **The wiring reference.** Power, cables, CAN, every controller's pinout, lift, mainboard and HB PCB, safety chain, first power-up, open items |
++| [docs/wiring.md](docs/wiring.md) | **The wiring reference.** Power, cables, CAN, every controller's pinout, lift, mainboard and IMU node, safety chain, first power-up, open items |
+ | [bom/](bom/README.md) | Parts list derived from the wiring reference |
+-| [pcb/](pcb/README.md) | The three custom boards (HB PCB, Pi box, STM32 box): what each must carry, and where their design files go |
++| [pcb/](pcb/README.md) | The two boxes (Pi box, STM32 box) and the hand wiring at the hoverboard: what each must carry, and where their design files go |
+ | [notes/measurements.md](notes/measurements.md) | Values to measure on the bench, and the firmware setting each one feeds |
+ | [notes/decisions.md](notes/decisions.md) | Why the design is the way it is, one entry per decision |
+ | [references/](references/README.md) | Board schematics and pinouts (hoverboard mainboard, Blackpill) |
+--- a/notes/decisions.md
++++ b/notes/decisions.md
+@@ -5,10 +5,10 @@
+ 
+ | # | Decision | Why | Section |
+ |---|---|---|---|
+-| 1 | The e-stop relay switches the hoverboard's **ON SWITCH** connector, not the battery line | On the mainboard the battery feeds the motor bridges permanently, and the button only enables the gate-drive and MCU supply. A small signal relay switching about 1 mA kills the drive; no 40 A contactor is needed. Needs `POWER_SWITCH_EXTERNAL` in the firmware | [§8](../docs/wiring.md#8-hoverboard-mainboard-hb-pcb-and-imu-node) |
++| 1 | The e-stop relay switches the hoverboard's **ON SWITCH** connector, not the battery line | On the mainboard the battery feeds the motor bridges permanently, and the button only enables the gate-drive and MCU supply. A small signal relay switching about 1 mA kills the drive; no 40 A contactor is needed. Needs `POWER_SWITCH_EXTERNAL` in the firmware | [§8](../docs/wiring.md#8-hoverboard-mainboard-and-imu-node) |
+ | 2 | One RJ45 pinout for both inter-box cables: CAN, e-stop relay line, +12 V and GND | Cables are interchangeable. CAN has its own pair; the relay line is paired with GND so a crushed cable drops the relay; each power pair carries +12 V and its return, so the current loop is small. The cost: an accidental Ethernet plug puts 12 V on the port, so the jacks are labelled | [§3](../docs/wiring.md#3-cables-between-the-boxes) |
+-| 3 | The HB PCB is the hub in the middle; the relay line runs only from the STM32 box to the HB PCB relay | Unplugging or cutting the STM32 cable opens the relay and stops the drive. Cutting the Pi cable silences the Pi, and BODY trips after 500 ms | [§3](../docs/wiring.md#3-cables-between-the-boxes) |
+-| 4 | 120 Ω terminators in the Pi box and the STM32 box, none on the HB PCB | Those two are the ends of the bus; the HB PCB sits in the middle | [§4](../docs/wiring.md#4-can-bus) |
++| 3 | The hoverboard end is the hub in the middle; the relay line runs only from the STM32 box to the relay there | Unplugging or cutting the STM32 cable opens the relay and stops the drive. Cutting the Pi cable silences the Pi, and BODY trips after 500 ms | [§3](../docs/wiring.md#3-cables-between-the-boxes) |
++| 4 | 120 Ω terminators in the Pi box and the STM32 box, none at the hoverboard end | Those two are the ends of the bus; the hoverboard sits in the middle | [§4](../docs/wiring.md#4-can-bus) |
+ | 5 | Wide SJW and explicit bit timing on the Pi and the Blackpill | The hoverboard MCU has no crystal; its RC oscillator can be about 2 % off | [§4](../docs/wiring.md#4-can-bus) |
+ | 6 | Converters and fuses on the battery rated 58 to 60 V or more | A full 10S pack is 42 V and regenerative braking pushes it higher. LM2596 (40 V) and XL4005/XL4015 modules are out on the battery, and 32 V blade fuses can keep arcing. On the 12 V side they are fine | [§2](../docs/wiring.md#2-power) |
+ | 7 | XT90-S anti-spark loop key as the main disconnect | Built-in precharge resistor; the mainboard's bulk capacitors spark hard on a plain switch | [§2](../docs/wiring.md#2-power) |
+--- a/notes/measurements.md
++++ b/notes/measurements.md
+@@ -13,7 +13,7 @@
+ | Crystal on the STM32 box MCP2515 | 16.000 MHz (or 8.000) | | | | as above. Every node (Pi, BODY, drive, IMU node) must end up on the same bitrate | ☐ |
+ | CAN_H to CAN_L, power off | about 60 Ω | | | | Wrong value: a terminator is missing or extra ([§4](../docs/wiring.md#4-can-bus)) | ☐ |
+ | +12 V (pins 5, 7) to GND on each RJ45 | no short | | | | ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 1) | ☐ |
+-| Pin 3 continuity, STM32 box jack to HB PCB relay | continuous | | | | ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 1) | ☐ |
++| Pin 3 continuity, STM32 box jack to the e-stop relay | continuous | | | | ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 1) | ☐ |
+ | Hoverboard latch test: jumper off, board switches off within ~1 s | switches off | | | | If it stays on, note the board revision here and stop ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 3) | ☐ |
+ 
+ ## Power
+--- a/references/README.md
++++ b/references/README.md
+@@ -5,9 +5,9 @@
+ 
+ | File | What it is | Used in |
+ |---|---|---|
+-| [hoverboard/20150722_hoverboard_sch.pdf](hoverboard/20150722_hoverboard_sch.pdf) | Reverse-engineered hoverboard mainboard schematic, 2015 board. Sheets 11 and 12 show the power latch that the e-stop relay replaces | [wiring.md §8](../docs/wiring.md#8-hoverboard-mainboard-and-the-hb-pcb) |
++| [hoverboard/20150722_hoverboard_sch.pdf](hoverboard/20150722_hoverboard_sch.pdf) | Reverse-engineered hoverboard mainboard schematic, 2015 board. Sheets 11 and 12 show the power latch that the e-stop relay replaces | [wiring.md §8](../docs/wiring.md#8-hoverboard-mainboard-and-imu-node) |
+ | [hoverboard/20190620_at32_hover_sch.pdf](hoverboard/20190620_at32_hover_sch.pdf) | Schematic of the later AT32-based mainboard, for comparison if your board differs | [wiring.md §11](../docs/wiring.md#11-still-open) |
+-| [hoverboard/mainboard_pinout.png](hoverboard/mainboard_pinout.png) | Mainboard connectors and pads (motors, halls, sideboards, SWD, ON SWITCH) | [wiring.md §8](../docs/wiring.md#8-hoverboard-mainboard-and-the-hb-pcb) |
++| [hoverboard/mainboard_pinout.png](hoverboard/mainboard_pinout.png) | Mainboard connectors and pads (motors, halls, sideboards, SWD, ON SWITCH) | [wiring.md §8](../docs/wiring.md#8-hoverboard-mainboard-and-imu-node) |
+ | [blackpill/Blackpill_Pinout.jpg](blackpill/Blackpill_Pinout.jpg) | WeAct Blackpill STM32F411CEU6 pinout | [wiring.md §6](../docs/wiring.md#6-body-controller-blackpill-stm32f411ceu6) |
+ 
+ Sources: the hoverboard files ship with

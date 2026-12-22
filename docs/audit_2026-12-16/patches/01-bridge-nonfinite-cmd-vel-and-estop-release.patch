@@ -1,0 +1,73 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -297,8 +297,16 @@
+ 
+     # ── ROS callbacks ────────────────────────────────────────────────
+     def _on_cmd_vel(self, msg):
++        v, wz = msg.linear.x, msg.angular.z
++        if not (math.isfinite(v) and math.isfinite(wz)):
++            # A NaN or inf would crash the control timer (int() of it) or reach the wheels.
++            # Treat it as a stop command and say so.
++            self.get_logger().error(
++                f"Ignoring cmd_vel with a non-finite value (linear.x={v}, angular.z={wz}): stopping",
++                throttle_duration_sec=2.0)
++            v, wz = 0.0, 0.0
+         with self._lock:
+-            self._cmd = (msg.linear.x, msg.angular.z)
++            self._cmd = (v, wz)
+             self._cmd_time = time.monotonic()
+ 
+     def _on_indicator(self, msg):
+@@ -332,7 +340,8 @@
+     def _on_estop(self, request, response):
+         now = time.monotonic()
+         with self._lock:
+-            self._estop_requested = request.data
++            if request.data:
++                self._estop_requested = True   # stop at once, even if the CAN send below fails
+             button = self._safety_online(now) and self._safety.button_pressed
+         if not request.data and button:
+             response.success = False
+@@ -340,6 +349,11 @@
+             self.get_logger().warning(response.message)
+             return response
+         response.success = self._send(hb.ESTOP_ID, hb.encode_estop(request.data))
++        if response.success and not request.data:
++            # Only a release that went out clears our own request; a refused or failed one
++            # leaves the wheels at 0.
++            with self._lock:
++                self._estop_requested = False
+         if not response.success:
+             response.message = "CAN send failed"
+         elif request.data:
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
+@@ -175,8 +175,10 @@
+ 
+ 
+ def encode_cmd(rpm_left, rpm_right):
+-    """HB_CMD payload. Values are rpm in the firmware's SPD_MODE."""
+-    clamp = lambda v: max(INT16_MIN, min(INT16_MAX, int(round(v))))
++    """HB_CMD payload. Values are rpm in the firmware's SPD_MODE. A value that is not a finite
++    number (NaN, inf) is sent as 0: stop, rather than raise inside the control loop."""
++    def clamp(v):
++        return max(INT16_MIN, min(INT16_MAX, int(round(v)))) if math.isfinite(v) else 0
+     return _CMD.pack(clamp(rpm_left), clamp(rpm_right))
+ 
+ 
+--- a/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
+@@ -34,6 +34,13 @@
+     assert hb.encode_estop(False) == b"\x00"
+ 
+ 
++def test_wheel_command_never_raises_on_bad_numbers():
++    # A NaN or inf used to raise inside the bridge's control timer and kill the node.
++    assert hb.encode_cmd(float("nan"), 10) == struct.pack("<hh", 0, 10)
++    assert hb.encode_cmd(float("inf"), float("-inf")) == struct.pack("<hh", 0, 0)
++    assert hb.encode_cmd(1e9, -1e9) == struct.pack("<hh", hb.INT16_MAX, hb.INT16_MIN)
++
++
+ def test_body_cmd_payload_rejects_unknown_values():
+     # Bytes 0-1 stay what older BODY firmware reads (it ignores the rest of the frame).
+     assert hb.encode_body_cmd(hb.LIGHT_MOVING, hb.BUZZER_SLOW)[:2] == b"\x01\x01"

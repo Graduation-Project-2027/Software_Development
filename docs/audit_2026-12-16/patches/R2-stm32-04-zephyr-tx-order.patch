@@ -1,0 +1,66 @@
+diff --git a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/can_link.orig.cpp b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.cpp
+index 01b0789..78894d2 100644
+--- a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/can_link.orig.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.cpp
+@@ -15,9 +15,14 @@ bool filtersAdded_ = false;
+ bool started_ = false;
+ Timing timing_ = {};
+ atomic_t txErrors_ = ATOMIC_INIT(0);
++// Frames handed to the driver and not yet reported done. send() allows one at a time: the MCP2515
++// driver gives every frame the same priority, so with two buffers loaded the chip sends the higher
++// buffer first and an ESTOP=1 followed by ESTOP=0 could leave in the wrong order.
++atomic_t inFlight_ = ATOMIC_INIT(0);
+ 
+ void txDone(const struct device *, int error, void *) {
+     if (error != 0) atomic_inc(&txErrors_);
++    if (atomic_dec(&inFlight_) <= 0) atomic_set(&inFlight_, 0);
+ }
+ 
+ bool addFilters() {
+@@ -61,9 +66,10 @@ bool timingFor(uint32_t bitrate, Timing &t) {
+ Result begin(uint32_t bitrate, Mode mode) {
+     if (!deviceReady()) return Result::NOT_READY;
+     if (started_) {
+-        (void)can_stop(dev_);
++        (void)can_stop(dev_);   // reports every pending frame as failed
+         started_ = false;
+     }
++    atomic_set(&inFlight_, 0);
+     struct can_timing z = {};
+     if (can_calc_timing(dev_, &z, bitrate, 875) < 0 || can_set_timing(dev_, &z) != 0) return Result::BAD_BITRATE;
+     const can_mode_t m = mode == Mode::LOOPBACK ? CAN_MODE_LOOPBACK : mode == Mode::LISTEN_ONLY ? CAN_MODE_LISTENONLY
+@@ -79,14 +85,18 @@ Result begin(uint32_t bitrate, Mode mode) {
+ const Timing &timing() { return timing_; }
+ 
+ bool send(const CanFrame &f) {
+-    if (!started_) return false;
++    if (!started_ || atomic_get(&inFlight_) > 0) return false;
+     struct can_frame z = {};
+     z.id = f.id;
+     z.dlc = can_bytes_to_dlc(f.len > 8 ? 8 : f.len);
+     z.flags = (f.ext ? CAN_FRAME_IDE : 0) | (f.rtr ? CAN_FRAME_RTR : 0);
+     memcpy(z.data, f.data, 8);
+-    // With a callback the call does not wait: -EAGAIN means every transmit buffer is busy.
+-    return can_send(dev_, &z, K_NO_WAIT, txDone, nullptr) == 0;
++    // With a callback the call does not wait. Counted before the call: the driver thread can report the
++    // frame done before can_send() returns.
++    atomic_inc(&inFlight_);
++    if (can_send(dev_, &z, K_NO_WAIT, txDone, nullptr) == 0) return true;
++    atomic_dec(&inFlight_);
++    return false;
+ }
+ 
+ bool receive(CanFrame &f) {
+diff --git a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/can_link.orig.h b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.h
+index f4ad7da..bdc99bb 100644
+--- a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/can_link.orig.h
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.h
+@@ -41,7 +41,7 @@ bool timingFor(uint32_t bitrate, Timing &t);
+ const Timing &timing();      // of the last successful begin()
+ uint32_t crystalHz();        // from the devicetree (osc-freq)
+ 
+-bool send(const CanFrame &f);   // false: all transmit buffers busy, or not started
++bool send(const CanFrame &f);   // false: the previous frame has not left yet (retry), or not started
+ bool receive(CanFrame &f);      // false: nothing received
+ State state(uint8_t &tec, uint8_t &rec);
+ uint32_t takeTxErrors();        // transmissions that failed since the last call (any thread)

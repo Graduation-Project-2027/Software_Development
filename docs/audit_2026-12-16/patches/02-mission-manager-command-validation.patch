@@ -1,0 +1,157 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -59,6 +59,7 @@
+ from tf2_ros import Buffer, TransformListener
+ 
+ from amr_mission_control import indication
++from amr_mission_control.command_values import BadCommand, number
+ 
+ 
+ def _quaternion_to_yaw(x, y, z, w):
+@@ -81,6 +82,11 @@
+     COMPLETED = "COMPLETED"
+ 
+ 
++# States in which the mission drives the wheels through Nav2 or its own moves.
++DRIVING_STATES = (MissionState.RUNNING, MissionState.NAVIGATING, MissionState.LIFTING,
++                  MissionState.DROPPING, MissionState.RETURNING)
++
++
+ class MissionManagerNode(Node):
+     def __init__(self):
+         super().__init__("mission_manager")
+@@ -513,7 +519,19 @@
+         except json.JSONDecodeError:
+             self._log("ERROR: Invalid JSON command received.")
+             return
++        if not isinstance(cmd, dict):
++            self._log("ERROR: A command must be a JSON object.")
++            return
++        try:
++            self._dispatch(cmd)
++        except BadCommand as e:
++            self._log(f"ERROR: Rejected '{cmd.get('action', '')}' command: {e}.")
++        except (TypeError, ValueError, KeyError, AttributeError) as e:
++            # A malformed command must never take the mission manager down with it.
++            self.get_logger().error(f"Malformed '{cmd.get('action', '')}' command ignored: {e!r}")
++            self._log(f"ERROR: Malformed '{cmd.get('action', '')}' command ignored.")
+ 
++    def _dispatch(self, cmd):
+         action = cmd.get("action", "")
+         if action == "fleet_heartbeat":  # several per second; not logged
+             self._handle_fleet_heartbeat(cmd)
+@@ -884,9 +902,15 @@
+         self._log(f"Lanes updated: {len(cleaned)} polyline(s).")
+ 
+     def _handle_teleop(self, cmd):
++        lx = number(cmd, "lx", 0.0, lo=-1.0, hi=1.0)
++        az = number(cmd, "az", 0.0, lo=-1.0, hi=1.0)
++        if self._state in DRIVING_STATES and (lx or az):
++            # Nav2 owns /cmd_vel during a mission; a joystick would fight it.
++            self.get_logger().warning(
++                f"Teleop ignored while the mission is {self._state.value}: pause or stop it first",
++                throttle_duration_sec=2.0)
++            return
+         twist = Twist()
+-        lx = float(cmd.get("lx", 0.0))
+-        az = float(cmd.get("az", 0.0))
+         # Scale by speed multiplier (GUI sends ±1 relative values)
+         # The speed values from the GUI are already in the 0.4 range,
+         # so we scale by multiplier / 0.4.  Sideways (ly) is ignored: diff drive.
+@@ -964,8 +988,7 @@
+         return not (self._cancel_requested or self._paused)
+ 
+     def _handle_set_speed(self, cmd):
+-        speed = float(cmd.get("speed", 0.4))
+-        speed = max(0.1, min(1.0, speed))
++        speed = number(cmd, "speed", 0.4, lo=0.1, hi=1.0)
+         self._speed_multiplier = speed
+         self._set_nav_max_speed(speed)
+         self._log(f"Max speed set to {speed:.2f} m/s")
+@@ -987,7 +1010,8 @@
+ 
+     def _handle_lift(self, cmd):
+         # The GUI sends 1.0 for "up": never command past the lift's travel.
+-        height = max(0.0, min(self.p_lift_height, float(cmd.get("height", 0.0))))
++        # number() rejects NaN: min(lift_height, nan) would have meant "all the way up".
++        height = number(cmd, "height", 0.0, lo=0.0, hi=self.p_lift_height)
+         msg = Float64()
+         msg.data = height
+         self._lift_pub.publish(msg)
+@@ -1003,9 +1027,9 @@
+ 
+     def _handle_navigate_to(self, cmd):
+         """Direct click-to-navigate from the map."""
+-        x = float(cmd.get("x", 0.0))
+-        y = float(cmd.get("y", 0.0))
+-        yaw = float(cmd.get("yaw", 0.0))
++        x = number(cmd, "x")
++        y = number(cmd, "y")
++        yaw = number(cmd, "yaw", 0.0)
+         task = {
+             "id": str(uuid.uuid4())[:8],
+             "type": "navigate",
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/command_values.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/command_values.py
+@@ -0,0 +1,31 @@
++"""Checked numbers out of GUI / fleet JSON commands (no ROS imports, so it can be tested anywhere).
++
++json.loads accepts NaN and Infinity, and a field can be missing, null or a string. Every number
++that ends up in a motion, lift or Nav2 command goes through number(), which raises BadCommand
++instead of letting a NaN through (min()/max() do not catch NaN: min(0.5, nan) is 0.5).
++"""
++import math
++
++
++class BadCommand(ValueError):
++    pass
++
++
++def number(cmd, key, default=None, lo=None, hi=None):
++    """cmd[key] as a finite float, clamped to [lo, hi]. Missing -> default (if given)."""
++    value = cmd.get(key, default)
++    if value is None:
++        raise BadCommand(f"'{key}' is missing")
++    if isinstance(value, bool):
++        raise BadCommand(f"'{key}' must be a number, not {value!r}")
++    try:
++        value = float(value)
++    except (TypeError, ValueError):
++        raise BadCommand(f"'{key}' must be a number, not {value!r}") from None
++    if not math.isfinite(value):
++        raise BadCommand(f"'{key}' must be a finite number, not {value}")
++    if lo is not None:
++        value = max(lo, value)
++    if hi is not None:
++        value = min(hi, value)
++    return value
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_command_values.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_command_values.py
+@@ -0,0 +1,27 @@
++"""Number checks for GUI commands (amr_mission_control/command_values.py). Runs without ROS."""
++import os
++import sys
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "amr_mission_control"))
++
++from command_values import BadCommand, number  # noqa: E402
++
++
++def test_plain_numbers_and_clamping():
++    assert number({"lx": 0.5}, "lx") == 0.5
++    assert number({"lx": "0.25"}, "lx") == 0.25
++    assert number({"lx": 7}, "lx", lo=-1.0, hi=1.0) == 1.0
++    assert number({}, "lx", 0.0) == 0.0
++
++
++@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), None, "fast", [1], True])
++def test_rejects_what_min_max_would_let_through(bad):
++    with pytest.raises(BadCommand):
++        number({"height": bad}, "height", 0.0, lo=0.0, hi=0.05)
++
++
++def test_missing_without_default():
++    with pytest.raises(BadCommand):
++        number({}, "x")

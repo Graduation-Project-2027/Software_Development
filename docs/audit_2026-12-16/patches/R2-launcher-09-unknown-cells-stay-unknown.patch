@@ -1,0 +1,16 @@
+diff --git a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+index 068bdda..a9c6ea2 100644
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -628,7 +628,10 @@ def _save_map(name, overwrite):
+     steps = [
+         ("pose graph", ["ros2", "service", "call", "/slam_toolbox/serialize_map",
+                         "slam_toolbox/srv/SerializePoseGraph", f"{{filename: '{base}'}}"]),
+-        ("image", ["ros2", "run", "nav2_map_server", "map_saver_cli", "-f", base, "--fmt", "pgm"] + ros_args),
++        # --free: the saver writes unknown cells as grey 205, which reads back as 0.196. With its default
++        # threshold (0.25) they would load as free floor, and Nav2 would plan through unseen space.
++        ("image", ["ros2", "run", "nav2_map_server", "map_saver_cli", "-f", base, "--fmt", "pgm",
++                   "--free", "0.196"] + ros_args),
+     ]
+     if overwrite and os.path.exists(_map_path(name, ".orig.pgm")):
+         os.remove(_map_path(name, ".orig.pgm"))

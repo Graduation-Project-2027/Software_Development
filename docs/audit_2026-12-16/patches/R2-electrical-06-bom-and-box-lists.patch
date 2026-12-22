@@ -1,0 +1,175 @@
+--- a/pcb/README.md
++++ b/pcb/README.md
+@@ -1,44 +1,57 @@
+-# Custom boards
++# Boxes and hand wiring
+ 
+-Three small boards connect the bought modules. None has been drawn yet; this page is the
+-requirement list for each, taken from [../docs/wiring.md](../docs/wiring.md).
++Two boxes (Pi box and STM32 box) connect the bought modules, plus hand wiring at the hoverboard. No
++board has been drawn yet. This page lists what each must carry, taken from
++[../docs/wiring.md](../docs/wiring.md), which wins if the two ever disagree.
+ 
+-Put each board's KiCad project in its own folder here (`hb-pcb/`, `pi-box/`, `stm32-box/`), and
++Put each board's KiCad project in its own folder here (`pi-box/`, `stm32-box/`), and
+ export a PDF of the schematic next to it so it can be read without KiCad. Fabrication files go into
+ a dated zip under `<board>/fab/`.
+ 
+-## HB PCB (at the hoverboard mainboard)
++RJ45 power pins are the same everywhere: +12 V on pins 5 and 7, ground on 4, 6 and 8.
+ 
+-Wiring: [§8](../docs/wiring.md#8-hoverboard-mainboard-and-the-hb-pcb).
++## Hoverboard end (no custom board)
+ 
+-- RJ45 jack, cable pinout as in [§3](../docs/wiring.md#3-cables-between-the-boxes).
+-- TJA1050 CAN transceiver with a 120 Ω terminator. CANH/CANL to RJ45 pins 1 and 2, VCC from
+-  pins 4 and 5.
+-- RXD and TXD wires to the mainboard MCU pins 61 (PB8) and 62 (PB9).
+-- E-stop relay (5 V signal relay), coil from RJ45 pin 3 to GND, flyback diode with its cathode on
+-  pin 3. Contact (COM, NO) to the mainboard's ON SWITCH connector.
+-- Ground: RJ45 pins 6, 7 and 8, joined to the mainboard's logic ground at one point.
++Wiring: [§3](../docs/wiring.md#3-cables-between-the-boxes) and
++[§8](../docs/wiring.md#8-hoverboard-mainboard-and-imu-node).
++
++This is the hoverboard's original mainboard with parts wired to it by hand. Where the relay, the
++transceivers and the Bluepill sit is still open
++([§11](../docs/wiring.md#11-still-open)).
++
++- Two RJ45 jacks glued to the mainboard on an insulating layer. Pins 1, 2, 4, 6, 8 joined jack to
++  jack. LED and shield pins not connected.
++- +12 V to pins 5 and 7 of each jack through its own fuse: 3 A (Pi jack), 1 A (STM32 jack). Never
++  join the two jacks' +12 V.
++- Pin 3 on the STM32 jack only: e-stop relay coil (5 V) to GND, flyback diode with its cathode on
++  pin 3. Contact (COM, NO) to the mainboard's ON SWITCH connector. Pin 3 of the Pi jack stays open.
++- Two TJA1050s (drive and IMU node), 120 Ω terminators removed, VCC from a small 12 V to 5 V
++  converter.
++- RXD and TXD of the drive's TJA1050 to mainboard MCU pins 61 (PB8) and 62 (PB9).
++- Bluepill and MPU9250, once the IMU moves off the Blackpill.
+ 
+ ## Pi box
+ 
+ Wiring: [§3](../docs/wiring.md#3-cables-between-the-boxes) and
+ [§5](../docs/wiring.md#5-raspberry-pi-5).
+ 
+-- Two RJ45 jacks wired pin to pin; pin 3 passes straight through without touching the Pi.
+-- 5 V converter output into pins 4 and 5 of each jack through a 0.75 A polyfuse.
+-- MCP2515 module on SPI0 (CE0, INT on GPIO25), its CAN pins tapped onto pins 1 and 2 with a short
+-  stub. No terminator.
+-- 3.3 V level shifting for the MCP2515's SO and INT outputs.
+-- Pi 5 power through header pins 2/4 and 6/9, 20 AWG or thicker.
+-- MPU9250 on I2C1, mounted flat, x forward.
++- One RJ45 jack. Pin 3 not connected. S1 and S2 to GND.
++- 12 V to 5 V converter, 5 A continuous, set to 5.1 V, input from pins 5 and 7. Output to header pins
++  2/4 and 6/9, 20 AWG or thicker.
++- MCP2515 (3.3 V) on SPI0 (CE0, INT on GPIO25) and TJA1050 (5 V), with 2.2 kΩ / 3.3 kΩ divider from
++  RXD to RXCAN. 120 Ω terminator fitted.
++- Jack LEDs: green from +12 V through 2.2 kΩ, yellow from GPIO17 through 330 Ω.
+ 
+ ## STM32 box
+ 
+ Wiring: [§6](../docs/wiring.md#6-body-controller-blackpill-stm32f411ceu6) and
+ [§7](../docs/wiring.md#7-lift).
+ 
+-- RJ45 jack; Blackpill powered from pins 4 and 5 through its 5V pin.
+-- MCP2515 module on SPI1 with its 120 Ω terminator fitted.
++- One RJ45 jack. S1 and S2 to GND. Small 12 V to 5 V converter from pins 5 and 7, feeding the
++  Blackpill's 5V pin.
++- MCP2515 (3.3 V) on SPI1 and TJA1050 (5 V), with the same RXD divider. INT to PB0 (the Zephyr build
++  needs it). 120 Ω terminator fitted.
++- Jack LEDs: green from +12 V through 2.2 kΩ, yellow from PA9 through 330 Ω.
+ - Relay drive: PB12 → 1 kΩ → NPN (or PC817) → P-MOSFET high side to RJ45 pin 3, with 10 kΩ
+   pull-down on PB12 and 10 kΩ pull-up on the P-FET gate.
+ - E-stop button and two limit-switch inputs (NC to GND), each with 4.7 kΩ to 3.3 V and 100 nF to
+--- a/bom/parts.csv
++++ b/bom/parts.csv
+@@ -1,41 +1,49 @@
+-id,subsystem,part,specification,qty,location,status,wiring_section,notes
+-P01,Power,Battery,"10S Li-ion hoverboard pack with BMS, 36 V nominal, 42 V full",1,Chassis,specified,2,Drive stops at 33.7 V (BAT_DEAD)
+-P02,Power,Main fuse,"Rated 58 V DC or more, MIDI or ANL style, 40 A",1,At battery positive,specified,2,No automotive blade fuses (32 V)
+-P03,Power,Main disconnect,XT90-S anti-spark connector as a pull-out loop key,1,Battery feed,specified,2,Do not pull while moving
+-P04,Power,5 V buck converter,"Input 60 V or more, output 5.1 V, 8 A or more",1,Power distribution,specified,2,Feeds Pi 5 header pins 2 and 4
+-P05,Power,12 V buck converter,"Input 60 V or more, output 12 V, current from lift measurement",1,Power distribution,to choose,7,Size after measuring lift running current
+-P06,Power,Converter input fuses,One per converter,2,Converter inputs,to choose,2,
+-P07,Power,Lift rail fuse,On the Cytron power input,1,12 V rail,to choose,7,
+-P08,Power,Ground distribution point,Bus bar or terminal block at battery negative,1,Power distribution,specified,2,Thick wire
+-P09,Power,Pi supply wire,20 AWG or thicker,1,Pi box,specified,2,
+-P10,Cabling,RJ45 jack,Panel or PCB mount,4,"Pi box x2, STM32 box x1, HB PCB x1",specified,3,
+-P11,Cabling,Cat5e patch cable,"Straight-through, T568B, colour not used for networking",2,Between boxes,specified,3,Label the jacks
+-P12,Cabling,Polyfuse,0.75 A,2,"Pi box, 5 V to each jack",specified,3,
+-P13,CAN,MCP2515 CAN module,MCP2515 + TJA1050; check crystal (16 or 8 MHz),2,"Pi box, STM32 box",specified,4,Remove the 120 ohm terminator on the Pi box module
+-P14,CAN,TJA1050 transceiver,With 120 ohm terminator,1,HB PCB,specified,4,
+-P15,CAN,3.3 V level shifting,For MCP2515 SO and INT into the Pi,1,Pi box,to choose,5,Same arrangement as the ROV control PCB
+-P16,Controllers,Raspberry Pi 5,8 GB,1,Pi box,specified,5,
+-P17,Controllers,WeAct Blackpill,STM32F411CEU6,1,STM32 box,specified,6,
+-P18,Controllers,Hoverboard mainboard,STM32F103RCT6 (or GD32F103RCT6),1,Chassis,specified,8,Check latch circuit against the 2015 schematic
+-P19,Sensors,IMU,MPU9250 on I2C1,1,Pi box,specified,5,"Flat, x forward, away from motors and the buck inductor"
+-P20,Sensors,Lidar,RPLidar A1M8 with CP2102 adapter,2,Front and rear,specified,5,
+-P21,Drive,Hub motors,Hoverboard hub motors with hall sensors,2,Chassis,specified,8,
+-P22,Safety,E-stop relay,"SRD-05VDC or similar 5 V signal relay, 70 ohm coil",1,HB PCB,specified,8,Contact on the ON SWITCH connector
+-P23,Safety,Relay flyback diode,1N4148 or 1N4007,1,HB PCB,specified,8,Cathode on RJ45 pin 3
+-P24,Safety,E-stop button,"Normally closed; two NC contacts if a hardwired stop is wanted",1,STM32 box,to choose,9,
+-P25,Safety,Relay drive NPN,NPN transistor or PC817 optocoupler,1,STM32 box,specified,6,
+-P26,Safety,Relay drive P-MOSFET,"P-channel, source on +5 V",1,STM32 box,specified,6,
+-P27,Safety,Resistor 1 kohm,PB12 to NPN base,1,STM32 box,specified,6,
+-P28,Safety,Resistor 10 kohm,PB12 pull-down and P-FET gate pull-up,2,STM32 box,specified,6,Make the relay drive fail safe
+-P29,Inputs,Resistor 4.7 kohm,Pull-up to 3.3 V on e-stop and limit inputs,3,STM32 box,specified,6,
+-P30,Inputs,Capacitor 100 nF,Filter on e-stop and limit inputs,3,STM32 box,specified,6,
+-P31,Lift,Lift motor,RS775SH 12 V gearmotor with quadrature encoder,2,Lift,specified,7,
+-P32,Lift,Motor driver,Cytron with PWM and DIR inputs (dual-channel such as MDD10A preferred),1,STM32 box,to choose,7,Sets LIFT_SINGLE_CHANNEL
+-P33,Lift,Limit switch,Normally closed,2,Lift,to choose,7,Placement sets LIFT_LIMITS
+-P34,Lift,Encoder cable,Shielded if longer than about 30 cm,2,Lift,specified,7,
+-P35,Indicators,Stack light,"Red, amber, green; common anode; 5 V or 12 V",1,Chassis,to choose,6,Set the V_LIGHT jumper to match
+-P36,Indicators,Buzzer,"5 V or 12 V, with a diode if magnetic",1,STM32 box,to choose,6,
+-P37,Indicators,Logic-level N-MOSFET,"AO3400, IRLZ44N or 2N7000",4,STM32 box,specified,6,"Red, amber, green, buzzer"
+-P38,Indicators,Resistor 100 ohm,Gate series,4,STM32 box,specified,6,
+-P39,Indicators,Resistor 10 kohm,Gate to ground,4,STM32 box,specified,6,
+-P40,Tools,ST-Link,SWD programmer,1,Bench,specified,8,For the hoverboard and the Blackpill
++id,subsystem,part,specification,qty,location,status,wiring_section,notes
++P01,Power,Battery,"10S Li-ion hoverboard pack with BMS, 36 V nominal, 42 V full",1,Chassis,specified,2,Drive stops at 33.7 V (BAT_DEAD)
++P02,Power,Main fuse,"Rated 58 V DC or more, MIDI or ANL style, 40 A",1,At battery positive,specified,2,No automotive blade fuses (32 V)
++P03,Power,Main disconnect,XT90-S anti-spark connector as a pull-out loop key,1,Battery feed,specified,2,Do not pull while moving
++P04,Power,Pi box 5 V converter,"12 V in, 5.1 V out, 5 A continuous",1,Pi box,specified,2,Feeds Pi 5 header pins 2 and 4
++P05,Power,Lift converter,"15 A adjustable module, 10-55 V in, set to 12.0 V",1,STM32 box or next to it,specified,2,Check it regulates at 30 V and has short-circuit protection
++P06,Power,Converter input fuses,"58 V DC or more: 5 A (logic), 15 A (lift)",2,Where each branch leaves the main feed,specified,2,
++P07,Power,Lift rail fuse,On the Cytron power input,1,12 V rail,to choose,7,Not in the wiring reference: the 15 A input fuse is the only lift fuse there
++P08,Power,Ground distribution point,Bus bar or terminal block at battery negative,1,Power distribution,specified,2,Thick wire
++P09,Power,Pi supply wire,20 AWG or thicker,1,Pi box,specified,2,
++P10,Cabling,RJ45 jack,"Amphenol RJHSE-5381, shielded, LEDs, no magnetics",4,"Pi box x1, STM32 box x1, hoverboard end x2",specified,3,Hoverboard end jacks are glued to the mainboard on an insulating layer; LEDs and shield not connected there
++P11,Cabling,Cat 6 patch cable,"Unshielded, straight-through, T568B, pure copper, colour not used for networking",2,Between boxes,specified,3,"Label the jacks: 12 V, not Ethernet"
++P12,Cabling,RJ45 jack fuses,"3 A blade (Pi jack), 1 A blade or polyfuse (STM32 jack)",2,Hoverboard end,specified,3,"One per jack, before pins 5 and 7"
++P13,CAN,MCP2515 CAN module,"MCP2515 + TJA1050, 16 MHz crystal, 120 ohm terminator fitted",2,"Pi box, STM32 box",specified,4,"MCP2515 on 3.3 V, TJA1050 on 5 V (cut trace)"
++P14,CAN,TJA1050 transceiver,120 ohm terminator removed,2,Hoverboard end,specified,4,"One for the drive, one for the IMU node"
++P15,CAN,RXD divider,"2.2 kohm in series, 3.3 kohm to ground",2,"Pi box, STM32 box",specified,5,TJA1050 RXD to MCP2515 RXCAN only
++P16,Controllers,Raspberry Pi 5,8 GB,1,Pi box,specified,5,
++P17,Controllers,WeAct Blackpill,STM32F411CEU6,1,STM32 box,specified,6,
++P18,Controllers,Hoverboard mainboard,STM32F103RCT6 (or GD32F103RCT6),1,Chassis,specified,8,Check latch circuit against the 2015 schematic
++P19,Sensors,IMU,"MPU9250 (I2C3 on the Blackpill for now, I2C1 on the Bluepill later)",1,"STM32 box for now, then hoverboard end",specified,8,"Flat, x forward, away from motors and converter inductors"
++P20,Sensors,Lidar,RPLidar A1M8 with CP2102 adapter,2,Front and rear,specified,5,
++P21,Drive,Hub motors,Hoverboard hub motors with hall sensors,2,Chassis,specified,8,
++P22,Safety,E-stop relay,"SRD-05VDC or similar, 5 V coil (70 ohm), contact rated 60 V DC or more",1,Hoverboard end,specified,8,Contact on the ON SWITCH connector
++P23,Safety,Relay flyback diode,1N4148 or 1N4007,1,Hoverboard end,specified,8,Cathode on RJ45 pin 3
++P24,Safety,E-stop button,Normally closed; two NC contacts if a hardwired stop is wanted,1,STM32 box,to choose,9,
++P25,Safety,Relay drive NPN,NPN transistor or PC817 optocoupler,1,STM32 box,specified,6,
++P26,Safety,Relay drive P-MOSFET,"P-channel, source on +5 V",1,STM32 box,specified,6,
++P27,Safety,Resistor 1 kohm,PB12 to NPN base,1,STM32 box,specified,6,
++P28,Safety,Resistor 10 kohm,PB12 pull-down and P-FET gate pull-up,2,STM32 box,specified,6,Make the relay drive fail safe
++P29,Inputs,Resistor 4.7 kohm,Pull-up to 3.3 V on e-stop and limit inputs,3,STM32 box,specified,6,
++P30,Inputs,Capacitor 100 nF,Filter on e-stop and limit inputs,3,STM32 box,specified,6,
++P31,Lift,Lift motor,RS775SH 12 V gearmotor with quadrature encoder,2,Lift,specified,7,
++P32,Lift,Motor driver,Cytron with PWM and DIR inputs (dual-channel such as MDD10A preferred),1,STM32 box,to choose,7,Sets LIFT_SINGLE_CHANNEL
++P33,Lift,Limit switch,Normally closed,2,Lift,to choose,7,Placement sets LIFT_LIMITS
++P34,Lift,Encoder cable,Shielded if longer than about 30 cm,2,Lift,specified,7,
++P35,Indicators,Stack light,"Red, amber, green; common anode; 5 V or 12 V",1,Chassis,to choose,6,Set the V_LIGHT jumper to match
++P36,Indicators,Buzzer,"5 V or 12 V, with a diode if magnetic",1,STM32 box,to choose,6,
++P37,Indicators,Logic-level N-MOSFET,"AO3400, IRLZ44N or 2N7000",4,STM32 box,specified,6,"Red, amber, green, buzzer"
++P38,Indicators,Resistor 100 ohm,Gate series,4,STM32 box,specified,6,
++P39,Indicators,Resistor 10 kohm,Gate to ground,4,STM32 box,specified,6,
++P40,Tools,ST-Link,SWD programmer,1,Bench,specified,8,For the hoverboard and the Blackpill
++P41,Power,Logic converter,"15 A adjustable module, 10-55 V in, set to 12.0 V",1,Hoverboard end,specified,2,Feeds both RJ45 jacks. Check it regulates at 30 V
++P42,Power,Small 12 V to 5 V converter,"MP1584, mini-360 or similar",2,"STM32 box, hoverboard end",specified,2,
++P43,Controllers,Bluepill,STM32F103C8T6,1,Hoverboard end,specified,8,IMU node. 128 KB chip needed for the lights with FreeRTOS
++P44,Indicators,Jack LED resistors,"2.2 kohm (green), 330 ohm (yellow)",2 of each,"Pi box, STM32 box",specified,3,
++P45,Indicators,NeoPixel bar,"WS2812B, 8 pixels",5,"Body x4, inside x1",specified,6,
++P46,Indicators,NeoPixel 5 V converter,"12 V in, 5 V, 3 A, with its own 2 A input fuse",1,Hoverboard end or near the bars,to choose,6,
++P47,Indicators,NeoPixel level shifter,"74AHCT125 or 74HCT245, 330 ohm series, 10 kohm pull-down",1,Next to the board that drives the bars,to choose,6,
++P48,Indicators,NeoPixel capacitor,1000 uF across 5 V and GND,1,First bar,specified,6,

@@ -1,0 +1,38 @@
+--- a/STM32_CANbus_Embedded/Libraries/amr_imu/src/imu_hw.cpp
++++ b/STM32_CANbus_Embedded/Libraries/amr_imu/src/imu_hw.cpp
+@@ -280,11 +280,11 @@
+     }
+ }
+ 
+-void lost() {
++void lost(const char *why) {
+     info_.present = false;
+     info_.gyroCalibrated = false;
+     count_ = 0;
+-    event("IMU stopped answering on " IMU_BUS_NAME ". Looking for it again every 2 s");
++    event(why);
+     releaseBus(true);
+ }
+ 
+@@ -368,11 +368,20 @@
+     uint8_t b[14];   // accel x, y, z, temperature, gyro x, y, z (big-endian)
+     if (!readRegs(MPU_ADDR, ACCEL_XOUT_H, b, sizeof b)) {
+         info_.errors++;
+-        if (++fails_ >= FAILS_BEFORE_LOST) lost();
++        if (++fails_ >= FAILS_BEFORE_LOST) lost("IMU stopped answering on " IMU_BUS_NAME ". Looking for it again every 2 s");
+         return;
+     }
+     fails_ = 0;
+     info_.samples++;
++    // A dip on the sensor's own supply resets it between two reads. It keeps answering, but with its
++    // default ranges (+-250 deg/s, +-2 g), and every rate and acceleration would be twice the real one.
++    if (info_.samples % IMU_RATE_HZ == 0) {
++        uint8_t cfg[3];   // GYRO_CONFIG, ACCEL_CONFIG, ACCEL_CONFIG2; bits 3-4 are the range
++        if (readRegs(MPU_ADDR, GYRO_CONFIG, cfg, sizeof cfg) && ((cfg[0] & 0x18) != 0x08 || (cfg[1] & 0x18) != 0x08)) {
++            lost("IMU lost its settings (a dip on its 3.3 V supply?). Setting it up again");
++            return;
++        }
++    }
+     // Chip axes to robot axes, as mounted (IMU_MOUNT_* in config.h).
+     const bool flip = IMU_MOUNT_UPSIDE_DOWN != 0;
+     info_.accel = imu::mountToRobot({be16(&b[0]) * ACCEL_SCALE, be16(&b[2]) * ACCEL_SCALE, be16(&b[4]) * ACCEL_SCALE},

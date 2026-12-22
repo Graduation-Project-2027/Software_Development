@@ -1,0 +1,256 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -82,6 +82,8 @@
+ 
+ BEACON_LOST = 4.0          # s without a beacon before a robot reads as lost
+ HEARTBEAT_TTL = 2.0        # s a robot keeps driving without hearing from us
++SEND_TIMEOUT = 0.5         # s one robot's full socket may delay a send (well under the TTL)
++LINK_SILENCE = 8.0         # s without a byte from rosbridge (pings included) before relinking
+ TICK = 0.2                 # traffic controller period
+ LOOKAHEAD_T = 5.0          # s of path a driving robot claims ...
+ LOOKAHEAD_MIN, LOOKAHEAD_MAX = 1.2, 4.0   # ... clamped to these metres
+@@ -143,11 +145,26 @@
+             raise ConnectionError("rosbridge refused the WebSocket upgrade")
+         self.buf = head.split(b"\r\n\r\n", 1)[1]
+         self.send_lock = threading.Lock()
+-        self.sock.settimeout(None)
++        # Never block for good: a robot that drops off the Wi-Fi leaves the socket open, and
++        # a blocked send here would stop traffic control and E-stop for every other robot.
++        self.sock.settimeout(SEND_TIMEOUT)
++        self.aborted = False
+ 
+     def _read(self, n):
++        quiet = 0
+         while len(self.buf) < n:
+-            chunk = self.sock.recv(65536)
++            try:
++                chunk = self.sock.recv(65536)
++            except socket.timeout:
++                if self.aborted:   # Windows does not wake a reader on shutdown
++                    raise ConnectionError("link ended")
++                quiet += 1
++                if quiet * SEND_TIMEOUT >= LINK_SILENCE:
++                    raise ConnectionError("no data from the robot")
++                if quiet * SEND_TIMEOUT >= LINK_SILENCE / 2:
++                    self._frame(0x9, b"")   # ping: an idle but healthy rosbridge answers
++                continue
++            quiet = 0
+             if not chunk:
+                 raise ConnectionError("rosbridge closed")
+             self.buf += chunk
+@@ -194,6 +211,14 @@
+                 parts.append(data)
+                 if b0 & 0x80:
+                     return json.loads(b"".join(parts))
++
++    def abort(self):
++        """End the connection from another thread: the reader notices and closes it."""
++        self.aborted = True
++        try:
++            self.sock.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
+ 
+     def close(self):
+         try:
+@@ -294,11 +319,12 @@
+         self.connected = False
+         self.error = None
+         self.stopped = False
++        self._tx = threading.Lock()   # orders the detach after every heartbeat
+ 
+     def run(self):
+         backoff = 1.0
+         while not self.stopped:
+-            r = self.robot
++            r, up = self.robot, False
+             try:
+                 self.ws = WebSocket(r.host, r.info.get("rosbridge", 9090))
+                 for topic, typ, throttle in (
+@@ -310,6 +336,7 @@
+                 self.ws.send({"op": "advertise", "topic": "/mission_control/command", "type": "std_msgs/msg/String"})
+                 self.ws.send({"op": "advertise", "topic": "/fleet/peers", "type": "sensor_msgs/msg/PointCloud2"})
+                 self.connected, self.error, backoff = True, None, 1.0
++                up = True   # connected goes false on a failed send, before the error gets here
+                 event(f"{r.label}: linked over rosbridge.", r.machine)
+                 while not self.stopped:
+                     msg = self.ws.recv()
+@@ -320,7 +347,7 @@
+                         # reconnects on network errors).
+                         self.error = f"skipped a malformed message ({e!r})"
+             except (OSError, ConnectionError, ValueError) as e:
+-                if self.connected:
++                if up and not self.stopped:
+                     event(f"{r.label}: rosbridge link lost ({e}).", r.machine, "warn")
+                 self.error = "rosbridge not reachable; is the robot's stack running?" \
+                     if isinstance(e, OSError) else str(e)
+@@ -328,13 +355,24 @@
+                 self.connected = False
+                 if self.ws:
+                     self.ws.close()
++            if self.stopped:
++                break
+             time.sleep(backoff)
+             backoff = min(backoff * 2, 8.0)
+ 
+     def stop(self):
+         self.stopped = True
+         if self.ws:
+-            self.ws.close()
++            self.ws.abort()
++
++    def detach(self):
++        """Tell the robot it left the fleet, as the last message on this link. A heartbeat
++        after it would manage the robot again, and it would then hold forever."""
++        with self._tx:
++            ok = self._send("/mission_control/command", {"data": json.dumps({"action": "fleet_detach"})})
++            self.stopped = True
++        self.stop()
++        return ok
+ 
+     def _on(self, msg):
+         if not isinstance(msg, dict) or msg.get("op") != "publish":
+@@ -367,12 +405,20 @@
+                     r.log.append(fb)
+ 
+     def publish(self, topic, msg):
+-        if not self.connected or not self.ws:
++        with self._tx:
++            return self._send(topic, msg)
++
++    def _send(self, topic, msg):
++        ws = self.ws
++        if self.stopped or not self.connected or not ws:
+             return False
+         try:
+-            self.ws.send({"op": "publish", "topic": topic, "msg": msg})
++            ws.send({"op": "publish", "topic": topic, "msg": msg})
+             return True
+         except OSError:
++            # Part of a frame may be out, so the stream is unusable: drop it and relink.
++            self.connected = False
++            ws.abort()
+             return False
+ 
+     def command(self, cmd):
+@@ -516,7 +562,7 @@
+         for r in robots:
+             # Under the lock: release/forget clear .adopted and .link under it too,
+             # so a robot just released never gets a fresh link here.
+-            if r.adopted and r.host and r.link is None:
++            if r.adopted and r.host and (r.link is None or not r.link.is_alive()):
+                 r.link = RosLink(r)
+                 r.link.start()
+     for r in robots:
+@@ -1036,17 +1082,25 @@
+             if r.hold and r not in bots:
+                 r.hold = None
+         _traffic.update(conflicts=conflicts, updated=now)
+-    for r in bots:
+-        rt = (r.hold or {}).get("retreat")
+-        beat = {"action": "fleet_heartbeat", "manager": MANAGER, "ttl": HEARTBEAT_TTL,
+-                "hold": bool(r.hold),
+-                "by": _robots[r.hold["by"]].label if r.hold else "",
+-                "reason": r.hold["reason"] if r.hold else ""}
+-        if rt:
+-            beat.update(retreat=[[round(x, 3), round(y, 3)] for x, y in rt["path"]], retreat_id=rt["id"],
+-                        retreat_into=({k: rt["into"][k] for k in ("x", "y", "yaw")} if rt["into"] else None))
+-        r.link.command(beat)
+-        _publish_peers(r, [b for b in bots if b is not r and _map_of(b) == _map_of(r)])
++        # Built under the lock (a release or forget may clear a robot at any time), sent
++        # without it, every heartbeat before the larger peer clouds.
++        out = [(r.link, _heartbeat(r),
++                _peers_msg(r, [b for b in bots if b is not r and _map_of(b) == _map_of(r)])) for r in bots]
++    for link, beat, _ in out:
++        link.command(beat)
++    for link, _, peers in out:
++        link.publish("/fleet/peers", peers)
++
++
++def _heartbeat(r):
++    hold = r.hold or {}
++    by, rt = _robots.get(hold.get("by")), hold.get("retreat")
++    beat = {"action": "fleet_heartbeat", "manager": MANAGER, "ttl": HEARTBEAT_TTL,
++            "hold": bool(hold), "by": by.label if by else "", "reason": hold.get("reason", "")}
++    if rt:
++        beat.update(retreat=[[round(x, 3), round(y, 3)] for x, y in rt["path"]], retreat_id=rt["id"],
++                    retreat_into=({k: rt["into"][k] for k in ("x", "y", "yaw")} if rt["into"] else None))
++    return beat
+ 
+ 
+ def _footprint_points(pose, half_l, half_w, step=0.1):
+@@ -1064,12 +1118,10 @@
+ FAN = [(13.0 * math.cos(2 * math.pi * k / 720), 13.0 * math.sin(2 * math.pi * k / 720)) for k in range(720)]
+ 
+ 
+-def _publish_peers(r, peers):
++def _peers_msg(r, peers):
+     """Other robots' footprints (padded 0.1 m) in r's base_footprint frame,
+     plus a ring of far points that only clears stale marks."""
+     me = _pose(r)
+-    if not me:
+-        return
+     c, s = math.cos(-me[2]), math.sin(-me[2])
+     pts = []
+     for p in peers:
+@@ -1081,13 +1133,13 @@
+             pts.append((c * dx - s * dy, s * dx + c * dy, 0.1))
+     pts.extend((fx, fy, 0.1) for fx, fy in FAN)
+     data = b"".join(struct.pack("<fff", *p) for p in pts)
+-    r.link.publish("/fleet/peers", {
++    return {
+         "header": {"stamp": {"sec": 0, "nanosec": 0}, "frame_id": "base_footprint"},
+         "height": 1, "width": len(pts),
+         "fields": [{"name": n, "offset": o, "datatype": 7, "count": 1} for n, o in (("x", 0), ("y", 4), ("z", 8))],
+         "is_bigendian": False, "point_step": 12, "row_step": 12 * len(pts),
+         "data": base64.b64encode(data).decode(), "is_dense": True,
+-    })
++    }
+ 
+ 
+ def _traffic_loop():
+@@ -1554,9 +1606,9 @@
+                     if action == "forget":
+                         _robots.pop(r.machine, None)
+                         _manual_hosts.difference_update({h for h in _manual_hosts if h.split(":")[0] == r.host})
+-                if link:
+-                    link.command({"action": "fleet_detach"})
+-                    link.stop()
++                if link and not link.detach():
++                    event(f"{r.label} could not be told it left the fleet. If it holds position, "
++                          "restart its stack.", r.machine, "warn")
+                 _save_registry()
+                 event(f"{r.label} removed from the fleet.", r.machine)
+                 return self._json(200, {"ok": True})
+@@ -1603,18 +1655,26 @@
+                 if not r.adopted:
+                     raise ApiError(409, "Add the robot to the fleet first.")
+                 cmd = self._body()
+-                if not r.link or not r.link.command(cmd):
++                linked, link = r.linked(), r.link
++                if not link or not link.command(cmd):
+                     raise ApiError(409, f"{r.label} has no rosbridge link; start its stack first.")
++                if not linked:
++                    raise ApiError(409, f"{r.label} is not answering; the command may not have reached it.")
+                 return self._json(200, {"ok": True})
+             raise ApiError(404, "Not found.")
+ 
+         if method == "POST" and rest == ["command"]:
+             cmd = self._body()
++            with _L:
++                targets = [(r.linked(), r) for r in _robots.values() if r.adopted and r.link]
++            # Answering robots first and without the lock: a dead link must not delay an E-stop
++            # for the others. A silent robot is tried too, but not reported as reached.
++            targets.sort(key=lambda t: not t[0])
+             sent = []
+-            with _L:
+-                for r in _robots.values():
+-                    if r.adopted and r.link and r.link.command(cmd):
+-                        sent.append(r.machine)
++            for linked, r in targets:
++                link = r.link
++                if link and link.command(cmd) and linked:
++                    sent.append(r.machine)
+             event(f"Fleet command '{cmd.get('action')}' sent to {len(sent)} robot(s).",
+                   tone="fault" if cmd.get("action") == "estop" else "info")
+             return self._json(200, {"ok": True, "sent": sent})

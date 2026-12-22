@@ -1,0 +1,19 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -506,12 +506,14 @@
+             self._startup_checked = True
+             # The controller trips its host watchdog whenever this bridge is not running.
+             # Starting the stack is the operator's deliberate act, so clear that latch;
+-            # a button or a requested e-stop stays latched.
+-            if (self.release_host_timeout and safety.estop_active
++            # a button or a requested e-stop (ours included) stays latched.
++            if (self.release_host_timeout and safety.estop_active and not estop_requested
+                     and safety.cause == hb.CAUSE_HOST_TIMEOUT and not safety.button_pressed):
+                 if self._send(hb.ESTOP_ID, hb.encode_estop(False)):
+                     self.get_logger().info(
+                         "Controller was latched by its host watchdog (stack was not running): released")
++                else:
++                    self._startup_checked = False   # CAN send failed: try again on the next status
+ 
+         if not safety_online:
+             self.get_logger().warning(

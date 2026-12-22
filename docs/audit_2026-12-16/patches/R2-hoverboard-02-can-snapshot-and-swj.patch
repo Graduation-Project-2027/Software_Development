@@ -1,0 +1,35 @@
+--- a/Hoverboard_Firmware/Src/can.c
++++ b/Hoverboard_Firmware/Src/can.c
+@@ -103,8 +103,8 @@
+ 
+ #if CAN_PINS == 1
+   __HAL_RCC_GPIOB_CLK_ENABLE();
+-  // CAN_REMAP = 10: CAN_RX -> PB8, CAN_TX -> PB9. SWJ_CFG written as 000 (reset value, full SWD/JTAG kept)
+-  AFIO->MAPR = (AFIO->MAPR & ~(AFIO_MAPR_CAN_REMAP | AFIO_MAPR_SWJ_CFG)) | AFIO_MAPR_CAN_REMAP_REMAP2;
++  // CAN_REMAP = 10: CAN_RX -> PB8, CAN_TX -> PB9. SWJ_CFG is write-only: write 111 (no effect) to keep the debug port setting
++  AFIO->MAPR = (AFIO->MAPR & ~AFIO_MAPR_CAN_REMAP) | AFIO_MAPR_SWJ_CFG | AFIO_MAPR_CAN_REMAP_REMAP2;
+ 
+   GPIO_InitStruct.Pin   = GPIO_PIN_8;
+   GPIO_InitStruct.Mode  = GPIO_MODE_INPUT;
+@@ -118,8 +118,8 @@
+   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+ #else
+   __HAL_RCC_GPIOA_CLK_ENABLE();
+-  // CAN_REMAP = 00: CAN_RX -> PA11, CAN_TX -> PA12
+-  AFIO->MAPR = (AFIO->MAPR & ~(AFIO_MAPR_CAN_REMAP | AFIO_MAPR_SWJ_CFG));
++  // CAN_REMAP = 00: CAN_RX -> PA11, CAN_TX -> PA12. SWJ_CFG 111: no effect (see above)
++  AFIO->MAPR = (AFIO->MAPR & ~AFIO_MAPR_CAN_REMAP) | AFIO_MAPR_SWJ_CFG;
+ 
+   GPIO_InitStruct.Pin   = GPIO_PIN_11;
+   GPIO_InitStruct.Mode  = GPIO_MODE_INPUT;
+@@ -276,7 +276,10 @@
+     CAN_Send(CAN_ID_ODOM, data, 8);
+ 
+     // DC currents averaged over all motor ISR samples since the previous frame
++    // Read the three accumulators as one snapshot: the 16 kHz motor ISR updates them together
++    __disable_irq();
+     uint32_t sumL = curL_DC_sum, sumR = curR_DC_sum, cnt = curDC_cnt;
++    __enable_irq();
+     int32_t  n    = (int32_t)(cnt - cntPrev);
+     int32_t  avgL = 0, avgR = 0;
+     if (n > 0) {

@@ -1,0 +1,90 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useROS.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useROS.js
+@@ -15,6 +15,9 @@
+ export const WS_URL = `ws://${window.location.hostname || "localhost"}:9090`;
+ export const rosUrl = (host, port = 9090) => `ws://${host}:${port}`;
+ const BACKOFF = [1, 2, 3, 5, 8];
++// The mission manager publishes its state at 5 Hz. When the Wi-Fi drops, the
++// browser keeps the socket "open" for minutes; this much silence means it's gone.
++const STATE_LOST_MS = 5000;
+ 
+ const GRID = "nav_msgs/msg/OccupancyGrid";
+ const SCAN = "sensor_msgs/msg/LaserScan";
+@@ -101,9 +104,11 @@
+   const [ros, setRos] = useState(null);
+   const cmdPubRef = useRef(null);
+   const failuresRef = useRef(0);
++  const silentRef = useRef(false); // the last link went silent: only a new state message counts as connected
+ 
+   useEffect(() => {
+     if (!enabled) {
++      silentRef.current = false;
+       setStatus("off");
+       setRetryAt(null);
+       return undefined;
+@@ -111,6 +116,9 @@
+     let disposed = false;
+     let retryTimer = null;
+     let planClear = null;
++    let watchdog = null;
++    let lastState = 0;
++    let lost = false;
+     let conn;
+ 
+     // Only the first attempt reads as "connecting"; retries stay "offline"
+@@ -135,20 +143,29 @@
+     }
+ 
+     conn.on("connection", () => {
+-      if (disposed) return;
++      // roslib opens the socket asynchronously, so close() may have run before
++      // there was one to close; without this the old link stays open.
++      if (disposed) { conn.close(); return; }
+       failuresRef.current = 0;
+-      setStatus("connected");
++      if (!silentRef.current) setStatus("connected");
+       setRetryAt(null);
+       setRos(conn);
+     });
+-    conn.on("close", () => {
++    const onLost = () => {
+       if (disposed) return;
++      lost = true;
+       setStatus("offline");
+       setRos(null);
+       cmdPubRef.current = null;
+       live?.reset();
+       scheduleRetry();
+-    });
++    };
++    conn.on("close", onLost);
++    watchdog = setInterval(() => {
++      if (lost || !lastState || performance.now() - lastState < STATE_LOST_MS) return;
++      silentRef.current = true;
++      onLost();
++    }, 1000);
+     conn.on("error", () => {
+       if (disposed) return;
+       setStatus("offline");
+@@ -156,6 +173,9 @@
+ 
+     const stateTopic = new ROSLIB.Topic({ ros: conn, name: "/mission_control/state", messageType: "std_msgs/msg/String" });
+     stateTopic.subscribe((msg) => {
++      if (disposed || lost) return;
++      lastState = performance.now();
++      if (silentRef.current) { silentRef.current = false; setStatus("connected"); }
+       try { setMissionState(normalizeState(JSON.parse(msg.data))); } catch { /* malformed frame */ }
+     });
+ 
+@@ -183,8 +203,11 @@
+       disposed = true;
+       clearTimeout(retryTimer);
+       clearTimeout(planClear);
++      clearInterval(watchdog);
+       cmdPubRef.current = null;
+       setRos(null);
++      setPlan([]); // the timer that would have cleared it is gone
++      live?.reset();
+       try {
+         stateTopic.unsubscribe();
+         feedbackTopic.unsubscribe();

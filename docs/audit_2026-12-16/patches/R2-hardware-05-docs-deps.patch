@@ -1,0 +1,61 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -5,8 +5,8 @@
+     hub motors of the differential drive on the centre axle;
+   * STM32F411 body controller: e-stop authority (its relay switches the hoverboard
+     board's power), stack light and buzzer. The lift frames belong in this node too;
+-  * IMU frames 0x2A0-0x2A3 (MPU9250, orientation filtered on the microcontroller). The body
+-    controller sends them for now; a separate IMU node will send the same frames later.
++  * IMU frames 0x2A0-0x2A3 (MPU9250, orientation filtered on the microcontroller), sent by the
++    body controller or the Bluepill IMU node: the same frames either way, only one may send them.
+ 
+ Subscribes:  cmd_vel            geometry_msgs/Twist (linear.x, angular.z; linear.y is ignored)
+              indicator          amr_interfaces/Indicator (stack light, buzzer and NeoPixel lights request)
+@@ -20,6 +20,7 @@
+              imu/mag            sensor_msgs/MagneticField (calibrated in the firmware) [T]
+ Services:    estop              std_srvs/SetBool (true = latch e-stop, false = request release)
+              lift/home          std_srvs/Trigger (home the lift on its limit switches; clears a lift fault)
++             imu/calibrate_gyro std_srvs/Trigger (IMU_CMD: measure the gyro bias again, robot still)
+ """
+ 
+ import math
+@@ -281,7 +282,8 @@
+             log.warning("No IMU frames (0x2A0-0x2A3) on the bus: /imu/data is not published. "
+                         "Type 'imu' in the body controller console")
+         elif state == "lost":
+-            log.warning(f"IMU frames stopped ({self.imu.samples} samples so far)")
++            log.warning(f"IMU frames stopped ({self.imu.samples} samples so far, "
++                        f"{self.imu.skipped} incomplete sets, {self.imu.gaps} gaps)")
+         elif state == "calibrating":
+             log.info("IMU found, measuring its gyro bias: keep the robot still")
+         else:
+--- a/RaspberryPi_ROS2/src/amr_hardware/package.xml
++++ b/RaspberryPi_ROS2/src/amr_hardware/package.xml
+@@ -13,6 +13,8 @@
+   <exec_depend>geometry_msgs</exec_depend>
+   <exec_depend>nav_msgs</exec_depend>
+   <exec_depend>sensor_msgs</exec_depend>
++  <exec_depend>std_msgs</exec_depend>
++  <exec_depend>builtin_interfaces</exec_depend>
+   <exec_depend>std_srvs</exec_depend>
+   <exec_depend>amr_interfaces</exec_depend>
+   <exec_depend>python3-can</exec_depend>
+--- a/RaspberryPi_ROS2/src/amr_hardware/config/hardware.yaml
++++ b/RaspberryPi_ROS2/src/amr_hardware/config/hardware.yaml
+@@ -24,7 +24,7 @@
+     flip_x_axis: false
+ 
+ # ── CAN bridge: hoverboard drive board, STM32F411 body controller (e-stop, lights, buzzer, lift)
+-# and the IMU. The MPU9250 is read and filtered on a microcontroller (the body controller for now)
++# and the IMU. The MPU9250 is read and filtered on a microcontroller (body controller or Bluepill node)
+ # and arrives as frames 0x2A0-0x2A3; its gyro bias, magnetometer calibration and axes are set in
+ # that firmware's config.h, not here.
+ can_bridge:
+@@ -46,6 +46,6 @@
+     release_host_timeout_on_start: true   # clear the controller's host-watchdog latch when the stack starts
+                                           # (a pressed button or a requested e-stop always stays latched)
+     rate: 50.0                     # [Hz] wheel commands + odometry
+-    status_rate: 10.0              # [Hz] hoverboard/status and estop/status
++    status_rate: 10.0              # [Hz] hoverboard/status, estop/status and lift/status
+     odom_frame: odom
+     base_frame: base_footprint

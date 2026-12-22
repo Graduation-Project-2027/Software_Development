@@ -1,0 +1,22 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -60,6 +60,7 @@
+ import re
+ import socket
+ import struct
++import sys
+ import threading
+ import time
+ import urllib.error
+@@ -124,7 +125,10 @@
+ def event(text, robot=None, tone="info"):
+     with _L:
+         _events.append({"t": time.time(), "robot": robot, "text": text, "tone": tone})
+-    print(f"[fleet] {text}", flush=True)
++    # Output redirected on Windows is cp1252: an arrow or a robot's name would raise here, in
++    # the middle of a traffic tick or after a task was already sent.
++    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
++    print(f"[fleet] {text}".encode(enc, "replace").decode(enc), flush=True)
+ 
+ 
+ # ── Checking what robots send ─────────────────────────────────────────

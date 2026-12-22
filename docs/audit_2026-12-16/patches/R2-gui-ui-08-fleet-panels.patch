@@ -1,0 +1,207 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetTopBar.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetTopBar.jsx
+@@ -40,12 +40,16 @@
+   const paused = linked.filter((r) => r.mission?.state === "PAUSED").length;
+   const usable = fleet.status === "online" && linked.length > 0;
+   const toast = useToast();
++  // The e-stop stays live while any robot is in the fleet, even if polling just
++  // failed or a robot isn't reporting: the manager sends to every link it has.
++  const running = robots.filter((r) => r.linked || r.stack?.running);
+   // Say how many robots got it: an e-stop that reached only some must not look done.
+   const send = (cmd) => fleet.act((c) => c.commandAll(cmd))
+     .then((res) => {
+       const n = res?.sent?.length ?? 0;
+-      if (n < linked.length) {
+-        toast({ title: `${cmd.action === "estop" ? "E-stop" : "Command"} reached ${n} of ${linked.length} robots`,
++      const want = (cmd.action !== "estop" ? linked : running.length ? running : robots).length;
++      if (n < want) {
++        toast({ title: `${cmd.action === "estop" ? "E-stop" : "Command"} reached ${n} of ${want} robots`,
+           body: "Stop the others from their consoles or on the robot.", tone: "error" });
+       } else if (cmd.action === "estop") toast({ title: `E-stop sent to ${n} robot${n === 1 ? "" : "s"}` });
+     })
+@@ -96,9 +100,9 @@
+         ))}
+       </div>
+ 
+-      <Tip label={usable ? "Emergency stop every robot in the fleet" : why} side="bottom">
++      <Tip label={robots.length ? "Emergency stop every robot in the fleet" : "No robot in the fleet"} side="bottom">
+         <span className="tipwrap">
+-          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => send({ action: "estop" })}>
++          <Button className="estop" variant="danger" icon={OctagonX} disabled={!robots.length} onClick={() => send({ action: "estop" })}>
+             {compact ? "E-stop" : "E-stop all"}
+           </Button>
+         </span>
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/RobotInspector.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/RobotInspector.jsx
+@@ -3,7 +3,7 @@
+ import { Button, Slider, Tip, ConfirmDialog, Sun, Select } from "../ui";
+ import { RobotGlyph } from "./common";
+ import { robotLine, robotState, robotTone } from "../../lib/fleetStatus";
+-import { stateMeta, taskTitle, taskKind } from "../../lib/mission";
++import { stateMeta, taskTitle, taskKind, isTaskFault } from "../../lib/mission";
+ import { ROBOT_ID_RE, ROBOT_ID_HINT } from "../../lib/fleetClient";
+ import { fmt, rad2deg } from "../../lib/geometry";
+ import { useToast } from "../../lib/toast";
+@@ -37,7 +37,7 @@
+     const body = {};
+     changed.forEach((k) => {
+       body[k] = k === "domain_id" ? (form[k] === "" || form[k] == null ? null : Number(form[k]))
+-        : k === "priority" ? Number(form[k]) : k === "max_speed" ? Number(form[k]) : form[k];
++        : k === "priority" ? Math.max(-9, Math.min(9, Math.round(Number(form[k]) || 0))) : k === "max_speed" ? Number(form[k]) : form[k];
+     });
+     setBusy(true);
+     setError(null);
+@@ -79,7 +79,7 @@
+         <label className="field">
+           <span className="field__label">Traffic priority</span>
+           <input className="input num" type="number" min={-9} max={9} step={1} value={form.priority ?? 0}
+-            onChange={(e) => set("priority")(e.target.value === "" ? 0 : Math.max(-9, Math.min(9, Math.round(+e.target.value))))} />
++            onChange={(e) => set("priority")(e.target.value)} />
+         </label>
+         <label className="field">
+           <span className="field__label">ROS domain</span>
+@@ -156,7 +156,7 @@
+ 
+ function RobotInspector({ robot, robots, fleet, onLocate, follow, onFollow, onOpenConsole, onSetup, onDeploy }) {
+   const toast = useToast();
+-  const [confirm, setConfirm] = useState(null);
++  const [confirm, setConfirm] = useState(null); // { kind, key }: the robot it was asked about
+   if (!robot) {
+     return (
+       <div className="panel">
+@@ -171,6 +171,9 @@
+   const send = (cmd) => fleet.act((c) => c.command(robot.key, cmd)).catch((e) => toast({ title: "Command not sent", body: e.message, tone: "error" }));
+   const paused = m.state === "PAUSED";
+   const faulted = m.state === "ERROR";
++  const taskFault = isTaskFault(m);
++  const ask = (kind) => setConfirm({ kind, key: robot.key });
++  const asking = (kind) => confirm?.kind === kind && confirm.key === robot.key;
+   const pose = m.pose;
+ 
+   if (!robot.adopted) {
+@@ -243,30 +246,31 @@
+           <Button icon={House} size="sm" variant="secondary" disabled={!linked || faulted} onClick={() => send({ action: "return_to_dock" })}>Dock</Button>
+         </div>
+         <div className="ractions__row">
+-          {faulted ? (
+-            <Button icon={ShieldCheck} size="sm" variant="secondary" onClick={() => setConfirm("release")}>Release E-stop</Button>
+-          ) : (
+-            <Tip label={linked ? `Emergency stop ${robot.label} only` : "No rosbridge link"}>
+-              <span className="tipwrap"><Button icon={OctagonX} size="sm" variant="danger-quiet" disabled={!linked} onClick={() => send({ action: "estop" })}>E-stop {robot.label}</Button></span>
+-            </Tip>
++          {faulted && (
++            <Button icon={ShieldCheck} size="sm" variant="secondary" disabled={!linked}
++              onClick={() => (taskFault ? send({ action: "estop_release" }) : ask("release"))}>{taskFault ? "Clear fault" : "Release E-stop"}</Button>
+           )}
++          {/* Kept in a fault too: after a failed task the robot can still be driven. */}
++          <Tip label={linked ? `Emergency stop ${robot.label} only` : "No rosbridge link"}>
++            <span className="tipwrap"><Button icon={OctagonX} size="sm" variant="danger-quiet" disabled={!linked} onClick={() => send({ action: "estop" })}>E-stop {robot.label}</Button></span>
++          </Tip>
+         </div>
+       </section>
+ 
+       <Settings robot={robot} robots={robots} fleet={fleet} />
+ 
+       <section className="danger-zone">
+-        {robot.stack?.running && <Button icon={Power} size="sm" variant="ghost" onClick={() => setConfirm("stop-stack")}>Stop stack</Button>}
++        {robot.stack?.running && <Button icon={Power} size="sm" variant="ghost" onClick={() => ask("stop-stack")}>Stop stack</Button>}
+         <Tip label={robot.stack?.running ? "Stop the stack first: deploying restarts the launcher" : "Upload this workspace to the robot, build it and restart its launcher"}>
+           <span className="tipwrap">
+-            <Button icon={PackageOpen} size="sm" variant="ghost" disabled={robot.stack?.running} onClick={() => setConfirm("deploy")}>Deploy code</Button>
++            <Button icon={PackageOpen} size="sm" variant="ghost" disabled={robot.stack?.running} onClick={() => ask("deploy")}>Deploy code</Button>
+           </span>
+         </Tip>
+-        <Button icon={LogOut} size="sm" variant="ghost" onClick={() => setConfirm("release-fleet")}>Remove from fleet</Button>
++        <Button icon={LogOut} size="sm" variant="ghost" onClick={() => ask("release-fleet")}>Remove from fleet</Button>
+       </section>
+ 
+       <ConfirmDialog
+-        open={confirm === "release"}
++        open={asking("release")}
+         onOpenChange={(o) => !o && setConfirm(null)}
+         tone="primary"
+         title={`Release ${robot.label}'s emergency stop?`}
+@@ -275,7 +279,7 @@
+         onConfirm={() => send({ action: "estop_release" })}
+       />
+       <ConfirmDialog
+-        open={confirm === "deploy"}
++        open={asking("deploy")}
+         onOpenChange={(o) => !o && setConfirm(null)}
+         tone="primary"
+         title={`Deploy the code to ${robot.label}?`}
+@@ -284,7 +288,7 @@
+         onConfirm={() => onDeploy?.(robot)}
+       />
+       <ConfirmDialog
+-        open={confirm === "stop-stack"}
++        open={asking("stop-stack")}
+         onOpenChange={(o) => !o && setConfirm(null)}
+         title={`Stop ${robot.label}'s stack?`}
+         body="Navigation, the mission manager and rosbridge shut down on the robot. Any running task is cancelled."
+@@ -292,12 +296,13 @@
+         onConfirm={() => fleet.act((c) => c.stopStack(robot.key)).catch((e) => toast({ title: "Stack not stopped", body: e.message, tone: "error" }))}
+       />
+       <ConfirmDialog
+-        open={confirm === "release-fleet"}
++        open={asking("release-fleet")}
+         onOpenChange={(o) => !o && setConfirm(null)}
+         title={`Remove ${robot.label} from the fleet?`}
+         body="The laptop stops managing it: no traffic holds, no shared layout, and the other robots stop seeing it on /fleet/peers. It keeps its settings and can be added again."
+         confirmLabel="Remove"
+-        onConfirm={() => fleet.act((c) => c.release(robot.key)).then(() => toast({ title: `${robot.label} left the fleet` }))}
++        onConfirm={() => fleet.act((c) => c.release(robot.key)).then(() => toast({ title: `${robot.label} left the fleet` }))
++          .catch((e) => toast({ title: "Not removed", body: e.message, tone: "error" }))}
+       />
+     </div>
+   );
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/MapSyncPanel.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/MapSyncPanel.jsx
+@@ -198,7 +198,7 @@
+         title={`Remove ${confirm?.lib?.name} from the library?`}
+         body="Robots keep their own copies. You can copy it back from any robot that has it."
+         confirmLabel="Remove"
+-        onConfirm={() => fleet.act((c) => c.removeMap(confirm.lib.name)).then(fleet.refreshMaps)}
++        onConfirm={() => fleet.act((c) => c.removeMap(confirm.lib.name)).then(fleet.refreshMaps).catch(fail("Map not removed"))}
+       />
+     </div>
+   );
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/LanesPanel.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/LanesPanel.jsx
+@@ -1,4 +1,4 @@
+-import { useState, memo } from "react";
++import { useEffect, useRef, useState, memo } from "react";
+ import { Switch } from "radix-ui";
+ import { Spline, Trash2, Download, Check, Undo2, X, RefreshCw, Repeat, MoveRight, ArrowLeftRight, Waypoints, Plus, Move, Compass } from "lucide-react";
+ import { Button, IconButton, Slider, Menu, MenuTrigger, MenuContent, MenuItem, MenuLabel, ConfirmDialog, Kbd, Segmented } from "../ui";
+@@ -52,14 +52,17 @@
+ 
+ function SiteRow({ site, kind, lanes, onChange, onRemove, onMove, hover, onHover }) {
+   const [name, setName] = useState(site.name);
++  // Follow a rename made elsewhere, or tabbing through would put the old name back.
++  useEffect(() => { setName(site.name); }, [site.name]);
++  const undo = useRef(false); // Escape: the blur it causes must not save
+   const { faces, i, lane } = facing(site, lanes);
+   const deg = Math.round(((site.yaw || 0) * 180) / Math.PI);
+-  const commitName = () => { const n = name.trim(); if (n && n !== site.name) onChange({ name: n }); else setName(site.name); };
++  const commitName = () => { if (undo.current) { undo.current = false; return; } const n = name.trim(); if (n && n !== site.name) onChange({ name: n }); else setName(site.name); };
+   return (
+     <li className={cx("siterow", hover && "is-hovered")} onMouseEnter={() => onHover(site.id)} onMouseLeave={() => onHover(null)}>
+       <span className={cx("glyph", site.state === "occupied" ? "glyph--occ" : "glyph--free", kind === "zone" && "glyph--zone")} />
+       <input className="siterow__name" value={name} onChange={(e) => setName(e.target.value)} onBlur={commitName}
+-        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setName(site.name); e.currentTarget.blur(); } }}
++        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { undo.current = true; setName(site.name); e.currentTarget.blur(); } }}
+         aria-label={`Name of ${site.name}`} maxLength={12} />
+       <span className="siterow__face">
+         {lane ? <>faces <b>{lane.name || "a lane"}</b></> : faces.length ? <span className="tone--caution">not square to a lane · {deg}°</span> : "no lane in front"}
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetShell.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetShell.jsx
+@@ -363,7 +363,7 @@
+     const onKey = (e) => {
+       if (e.target.closest?.("input, textarea, select")) return;
+       if (e.key === "Escape") endDraw();
+-      else if (e.key === "Enter") finishDraw(false);
++      else if (e.key === "Enter") { if (!e.target.closest?.("button, a")) finishDraw(false); } // Enter on Cancel must cancel
+       else if (e.key === "Backspace") { e.preventDefault(); undoPoint(); }
+     };
+     window.addEventListener("keydown", onKey);

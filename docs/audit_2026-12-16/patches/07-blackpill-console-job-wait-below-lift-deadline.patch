@@ -1,0 +1,14 @@
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/console.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/console.cpp
+@@ -111,8 +111,10 @@
+     }
+     if (ringPut(s, n)) return;
+     if (canWait && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && !rtos::isTask(rtos::SAFETY)) {
++        // A job runs inside another task (lift has a 50 ms deadline): never wait anywhere near it.
++        const uint32_t limit = waitMs < 20 ? waitMs : 20;
+         const uint32_t t0 = millis();
+-        while (millis() - t0 < waitMs) {
++        while (millis() - t0 < limit) {
+             vTaskDelay(1);
+             if (ringPut(s, n)) return;
+         }

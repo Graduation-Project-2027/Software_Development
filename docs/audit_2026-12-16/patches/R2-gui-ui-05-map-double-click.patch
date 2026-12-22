@@ -1,0 +1,32 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/map/MapView.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/map/MapView.jsx
+@@ -61,6 +61,7 @@
+   const pointers = useRef(new Map());
+   const gesture = useRef(null);
+   const space = useRef(false);
++  const placedAt = useRef(-Infinity); // when a click last finished a pick or a lane
+   const scaleBarRef = useRef(null);
+   const scaleLabelRef = useRef(null);
+   const coordRef = useRef(null);
+@@ -399,6 +400,7 @@
+       const dx = p.px - g.start.px, dy = p.py - g.start.py;
+       const yaw = Math.hypot(dx, dy) > 10 ? Math.atan2(-dy, dx) : 0;
+       pickArrow.current = null;
++      placedAt.current = performance.now();
+       pick?.onPick({ x: g.start.x, y: g.start.y, yaw });
+       return;
+     }
+@@ -422,8 +424,11 @@
+ 
+   const canSend = !offline && !editor && stackMode !== "mapping";
+   const onDoubleClick = (e) => {
+-    if (laneDraft) { onFinishLane?.(); return; }
+-    if (pick || !canSend) return;
++    if (laneDraft) { placedAt.current = performance.now(); onFinishLane?.(); return; }
++    // An e-stopped or failed robot would only queue the drive and run it later.
++    if (pick || !canSend || missionState.state === "ERROR") return;
++    // The second click of a pick or a lane's last point must not send the robot there.
++    if (performance.now() - placedAt.current < 1000) return;
+     const p = toWorld(e.clientX, e.clientY);
+     sendCommand({ action: "navigate_to", x: p.x, y: p.y, yaw: 0, name: `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})` });
+   };

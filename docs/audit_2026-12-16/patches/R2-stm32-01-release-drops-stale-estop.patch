@@ -1,0 +1,32 @@
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.cpp
+@@ -63,6 +63,9 @@
+     if (!active_) return true;
+     active_ = false;
+     still_ = false;
++    // An ESTOP=1 still waiting for the CAN controller (or for room in the queue) is stale now: sent after
++    // the release it would latch the hoverboard again while this node reports released.
++    broadcast_ = -1;
+     // Re-arm the host watchdog on the next HB_CMD, so a release sent without the bridge running
+     // (e.g. cansend) does not trip again immediately.
+     hostArmed_ = false;
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/test_host/safety_host_test.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/test_host/safety_host_test.cpp
+@@ -177,6 +177,17 @@
+         CHECK(s.hostArmed());
+     }
+     {
++        std::puts("a release drops an ESTOP=1 broadcast that never went out (CAN down)");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        run(s, 0, 100, true, false, 0);          // button: trip, broadcast pending, never acknowledged
++        CHECK(s.pendingBroadcast() == 1);
++        run(s, 100, 200, false, false, 0);       // button let go
++        CHECK(s.release(200));
++        CHECK(s.pendingBroadcast() == -1);
++    }
++    {
+         std::puts("BOOT_LATCHED: starts latched with the relay open");
+         Safety::Config c = CFG;
+         c.bootLatched = true;

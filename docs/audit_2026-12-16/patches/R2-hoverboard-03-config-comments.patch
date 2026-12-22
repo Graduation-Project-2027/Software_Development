@@ -1,0 +1,21 @@
+--- a/Hoverboard_Firmware/Inc/config.h
++++ b/Hoverboard_Firmware/Inc/config.h
+@@ -721,7 +721,8 @@
+  *   15V sensor-cable wire) and share GND with the board. 3.3V parts (SN65HVD230, TCAN1051V) also work.
+  *   Termination: 120 Ohm only at the two physical ends of the bus. Most TJA1050 modules have one on board: remove it on middle nodes.
+  * Clock: the board has no crystal (internal HSI RC). The bit timing tolerates ~2 % deviation against crystal-clocked nodes,
+- *   so 1 Mbit/s works with short buses. If the status frame CAN error counter rises (e.g. board very hot), lower CAN_BITRATE on all nodes.
++ *   so 1 Mbit/s works with short buses. The HSI drifts towards that limit when the board gets very hot. A lower CAN_BITRATE
++ *   does not widen the clock tolerance (same 16-quanta bit layout, it is a ratio); it only helps with long cables.
+  *
+  * Frames (standard 11-bit IDs, little-endian, CANopen-like ID layout, n = CAN_NODE_ID). Sign convention: + = robot forward.
+  *   RX CAN_ID_ESTOP  0x010     DLC>=1  u8 estop: 1 = stop (active braking to 0 rpm, latched), 0 = release. Broadcast to all nodes
+@@ -729,7 +730,7 @@
+  *   TX CAN_ID_ODOM   0x180+n   DLC 8   i32 ticksL, i32 ticksR   hall steps, 6 per electrical rev (~90 per wheel rev), wrap around
+  *   TX CAN_ID_MOTION 0x280+n   DLC 8   i16 rpmL, i16 rpmR [rpm], i16 currL, i16 currR [A*100] (DC link, averaged over the period)
+  *   TX CAN_ID_STATUS 0x380+n   DLC 8   u16 batV [V*100], u8 bat [%], i8 temp [degC], u8 err (bits0-3 LEFT, bits4-7 RIGHT),
+- *                                      u8 status, u8 canErr (transmit error counter), u8 heartbeat (+1 per frame)
++ *                                      u8 status, u8 canErr (max of TEC and REC), u8 heartbeat (+1 per frame)
+  *     status bits: 0 motors enabled, 1 CAN command timeout, 2 safe state (motors de-energized, OPEN_MODE), 3 e-stop active,
+  *                  4 auxiliary input active, 5 battery low (BAT_LVL1), 6 board temperature >= TEMP_WARNING
+ */

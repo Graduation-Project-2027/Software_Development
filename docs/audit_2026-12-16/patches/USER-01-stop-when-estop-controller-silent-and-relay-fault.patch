@@ -1,0 +1,807 @@
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/include/protocol.h
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/include/protocol.h
+@@ -77,9 +77,9 @@
+ }
+ 
+ // SAFETY_STATUS byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed,
+-// bits 4-6 cause. Byte 1: heartbeat counter.
+-inline uint8_t statusByte0(bool active, bool power, bool button, uint8_t cause) {
+-    return (active ? 0x01 : 0) | (power ? 0x02 : 0) | (button ? 0x04 : 0) | ((cause & 0x07) << 4);
++// bit3 relay fault (opened, but the hoverboard keeps running), bits 4-6 cause. Byte 1: heartbeat counter.
++inline uint8_t statusByte0(bool active, bool power, bool button, uint8_t cause, bool relayFault) {
++    return (active ? 0x01 : 0) | (power ? 0x02 : 0) | (button ? 0x04 : 0) | (relayFault ? 0x08 : 0) | ((cause & 0x07) << 4);
+ }
+ 
+ inline int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.cpp
+@@ -16,9 +16,10 @@
+     event_(buf);
+ }
+ 
+-void Safety::setPower(bool on, const char *why) {
++void Safety::setPower(bool on, const char *why, uint32_t now) {
+     if (power_ == on) return;
+     power_ = on;
++    if (!on) openedAt_ = now;
+     changed_ = true;
+     emit(on ? "Relay closed: hoverboard powered (%s)" : "Relay opened: hoverboard unpowered (%s)", why);
+ }
+@@ -28,6 +29,7 @@
+     rawSince_ = now;
+     hostArmed_ = cfg_.armOnBoot;
+     lastHost_ = now;
++    openedAt_ = now;
+     if (button_) {
+         active_ = true;
+         cause_ = proto::CAUSE_BUTTON;
+@@ -38,7 +40,7 @@
+         cause_ = proto::CAUSE_NONE;
+         emit("Start-up latched (BOOT_LATCHED): waiting for a release from the Pi");
+     } else {
+-        setPower(true, "start-up");
++        setPower(true, "start-up", now);
+     }
+     changed_ = true;
+ }
+@@ -72,7 +74,7 @@
+     lastHost_ = now;
+     changed_ = true;
+     emit("E-stop released");
+-    setPower(true, "release");
++    setPower(true, "release", now);
+     return true;
+ }
+ 
+@@ -132,19 +134,33 @@
+         still_ = still;
+         const uint32_t braking = now - brakeStart_;
+         if (still_ && now - stillSince_ >= cfg_.stopHoldMs) {
+-            setPower(false, "wheels stopped");
++            setPower(false, "wheels stopped", now);
+         } else if (!fresh && braking >= cfg_.motionTimeoutMs) {
+-            setPower(false, "no motion feedback from the hoverboard");
++            setPower(false, "no motion feedback from the hoverboard", now);
+         } else if (braking >= cfg_.brakeTimeoutMs) {
+-            setPower(false, "brake timeout");
++            setPower(false, "brake timeout", now);
+         }
+ 
+-        // The hoverboard must be latched while the relay is still closed.
+-        if (power_ && hbStatusFresh(now) && !hbEstop_ && now - lastResend_ >= cfg_.resendMs) {
+-            lastResend_ = now;
+-            broadcast_ = 1;
++    }
++
++    if (!power_ && motionSeen_) {
++        const bool running = motionFresh(now);
++        if (!relayFault_ && running && now - openedAt_ >= RELAY_FAULT_MS) {
++            relayFault_ = true;
++            changed_ = true;
++            emit("RELAY FAULT: the relay is open but the hoverboard still runs. Pull the battery plug");
++        } else if (relayFault_ && now - lastMotion_ >= HB_OFF_MS) {
++            relayFault_ = false;
++            changed_ = true;
++            emit("Relay fault cleared: the hoverboard switched off");
+         }
+     }
++
++    // The hoverboard must be latched as long as it has power: relay still closed, or open without effect.
++    if (active_ && (power_ || relayFault_) && hbStatusFresh(now) && !hbEstop_ && now - lastResend_ >= cfg_.resendMs) {
++        lastResend_ = now;
++        broadcast_ = 1;
++    }
+ }
+ 
+-uint8_t Safety::statusByte0() const { return proto::statusByte0(active_, power_, button_, cause_); }
++uint8_t Safety::statusByte0() const { return proto::statusByte0(active_, power_, button_, cause_, relayFault_); }
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.h
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/safety.h
+@@ -5,6 +5,9 @@
+  *         A local trip (button, host timeout, console) is broadcast as ESTOP=1.
+  * Brake : the relay stays closed while the hoverboard brakes; it opens once the wheels are stopped,
+  *         when the board stops reporting motion, or after BRAKE_TIMEOUT_MS.
++ * Fault : motion frames RELAY_FAULT_MS after the relay opened mean it did not cut the power (welded contact,
++ *         +12 V on the relay line). Reported until the hoverboard is seen to switch off; ESTOP=1 is
++ *         repeated meanwhile, because braking is then the only stop left.
+  * Release: only on ESTOP=0 and never while the button is pressed; the relay closes again.
+  */
+ #pragma once
+@@ -18,6 +21,8 @@
+                  hbStatusTimeoutMs, resendMs;
+         bool armOnBoot, bootLatched;
+     };
++    // The hoverboard runs on for a moment from its own capacitors after the relay opens.
++    static constexpr uint32_t RELAY_FAULT_MS = 3000, HB_OFF_MS = 1000;
+     using EventFn = void (*)(const char *msg);
+ 
+     explicit Safety(const Config &cfg) : cfg_(cfg) {}
+@@ -40,6 +45,7 @@
+     bool relayClosed() const { return power_; }
+     bool active() const { return active_; }
+     bool buttonPressed() const { return button_; }
++    bool relayFault() const { return relayFault_; }
+     uint8_t cause() const { return cause_; }
+     bool hostArmed() const { return hostArmed_; }
+     uint32_t hostAge(uint32_t now) const { return hostSeen_ ? now - lastHost_ : UINT32_MAX; }
+@@ -56,7 +62,7 @@
+     void ackBroadcast() { broadcast_ = -1; }
+ 
+ private:
+-    void setPower(bool on, const char *why);
++    void setPower(bool on, const char *why, uint32_t now);
+     void emit(const char *fmt, ...);
+ 
+     Config cfg_;
+@@ -65,6 +71,8 @@
+     bool active_ = false, power_ = false, button_ = false, buttonRaw_ = false;
+     uint8_t cause_ = 0;
+     uint32_t rawSince_ = 0;
++    bool relayFault_ = false;
++    uint32_t openedAt_ = 0;
+ 
+     bool hostArmed_ = false, hostSeen_ = false;
+     uint32_t lastHost_ = 0;
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/test_host/safety_host_test.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/test_host/safety_host_test.cpp
+@@ -1,205 +1,243 @@
+-// Host test of the e-stop logic (src/safety.cpp), no hardware needed. From the project folder:
+-//   g++ -std=c++17 -Iinclude -Isrc test_host/safety_host_test.cpp src/safety.cpp -o safety_test && ./safety_test
+-// (any host compiler: g++, clang++, or "python -m ziglang c++" after "pip install ziglang")
+-#include <cstdio>
+-#include <cstdlib>
+-
+-#include "protocol.h"
+-#include "safety.h"
+-
+-static int failures = 0;
+-#define CHECK(cond)                                                       \
+-    do {                                                                  \
+-        if (!(cond)) {                                                    \
+-            std::printf("  FAIL line %d: %s\n", __LINE__, #cond);         \
+-            failures++;                                                   \
+-        }                                                                 \
+-    } while (0)
+-
+-static const Safety::Config CFG = {500, 20, 5, 150, 1500, 200, 300, 100, false, false};
+-
+-static void quiet(const char *) {}
+-
+-// Runs update() every ms from `from` to `to` (exclusive), feeding HB_CMD and motion at 50 Hz if asked.
+-static void run(Safety &s, uint32_t from, uint32_t to, bool button, bool host, int rpm, bool motion = true) {
+-    for (uint32_t t = from; t < to; t++) {
+-        if (host && t % 20 == 0) s.onHostCommand(t);
+-        if (motion && t % 20 == 0) s.onMotion(rpm, rpm, t);
+-        s.update(t, button);
+-    }
+-}
+-
+-int main() {
+-    {
+-        std::puts("boot: relay closes, nothing latched");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        CHECK(s.relayClosed());
+-        CHECK(!s.active());
+-        CHECK(s.pendingBroadcast() == -1);
+-        CHECK(s.statusByte0() == 0x02);
+-    }
+-    {
+-        std::puts("boot with the button pressed: latched, relay open, ESTOP=1 broadcast");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, true);
+-        CHECK(!s.relayClosed());
+-        CHECK(s.active());
+-        CHECK(s.cause() == proto::CAUSE_BUTTON);
+-        CHECK(s.pendingBroadcast() == 1);
+-        CHECK(s.statusByte0() == (0x01 | 0x04 | (2 << 4)));
+-    }
+-    {
+-        std::puts("button: debounced, latches, brakes, then cuts power once the wheels stop");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        run(s, 0, 1000, false, true, 80);
+-        run(s, 1000, 1010, true, true, 80);     // 10 ms glitch: ignored
+-        run(s, 1010, 1100, false, true, 80);
+-        CHECK(!s.active());
+-        run(s, 1100, 1125, true, true, 80);     // held 25 ms: latched
+-        CHECK(s.active());
+-        CHECK(s.cause() == proto::CAUSE_BUTTON);
+-        CHECK(s.pendingBroadcast() == 1);
+-        s.ackBroadcast();
+-        CHECK(s.relayClosed());                 // still braking with power
+-        run(s, 1125, 1400, true, true, 40);     // wheels still turning
+-        CHECK(s.relayClosed());
+-        run(s, 1400, 1540, true, true, 0);      // stopped, but not for 150 ms yet
+-        CHECK(s.relayClosed());
+-        run(s, 1540, 1600, true, true, 0);
+-        CHECK(!s.relayClosed());
+-        std::puts("release refused while the button is pressed");
+-        CHECK(!s.release(1600));
+-        s.onEstopFrame(false, 1601);
+-        CHECK(s.active());
+-        std::puts("button let go: still latched until the Pi releases");
+-        run(s, 1601, 1700, false, true, 0, false);
+-        CHECK(s.active());
+-        CHECK(!s.buttonPressed());
+-        s.onEstopFrame(false, 1700);
+-        CHECK(!s.active());
+-        CHECK(s.relayClosed());
+-        CHECK(s.cause() == proto::CAUSE_BUTTON);  // last cause kept
+-    }
+-    {
+-        std::puts("brake timeout opens the relay even if the wheels keep turning");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        s.onEstopFrame(true, 100);
+-        CHECK(s.cause() == proto::CAUSE_HOST_REQUEST);
+-        CHECK(s.pendingBroadcast() == -1);      // the Pi already broadcast it
+-        run(s, 100, 1599, false, true, 60);
+-        CHECK(s.relayClosed());
+-        run(s, 1599, 1601, false, true, 60);
+-        CHECK(!s.relayClosed());
+-    }
+-    {
+-        std::puts("no motion feedback: relay opens after MOTION_TIMEOUT_MS");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        s.onEstopFrame(true, 100);
+-        run(s, 100, 299, false, true, 0, false);
+-        CHECK(s.relayClosed());
+-        run(s, 299, 301, false, true, 0, false);
+-        CHECK(!s.relayClosed());
+-    }
+-    {
+-        std::puts("host watchdog: arms on the first HB_CMD, trips after 500 ms of silence, broadcasts");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        run(s, 0, 2000, false, false, 0);       // never armed: no trip
+-        CHECK(!s.active());
+-        CHECK(!s.hostArmed());
+-        run(s, 2000, 3000, false, true, 0);
+-        CHECK(s.hostArmed());
+-        run(s, 3000, 3480, false, false, 0);    // last HB_CMD at 2980
+-        CHECK(!s.active());
+-        run(s, 3480, 3482, false, false, 0);
+-        CHECK(s.active());
+-        CHECK(s.cause() == proto::CAUSE_HOST_TIMEOUT);
+-        CHECK(s.pendingBroadcast() == 1);
+-        s.ackBroadcast();
+-        std::puts("host back: stays latched until released; a release without HB_CMD does not re-trip");
+-        run(s, 3482, 4000, false, true, 0);
+-        CHECK(s.active());
+-        s.onEstopFrame(false, 4000);
+-        CHECK(!s.active());
+-        run(s, 4001, 6000, false, false, 0);
+-        CHECK(!s.active());
+-    }
+-    {
+-        std::puts("re-send ESTOP=1 while the hoverboard reports it is not latched, stop once it is");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        run(s, 0, 100, false, true, 50);
+-        s.trip(proto::CAUSE_HOST_REQUEST, true, 100);
+-        s.ackBroadcast();
+-        s.onHoverboardStatus(false, 100);
+-        run(s, 100, 101, false, true, 50);
+-        CHECK(s.pendingBroadcast() == 1);
+-        s.ackBroadcast();
+-        run(s, 101, 150, false, true, 50);
+-        CHECK(s.pendingBroadcast() == -1);      // rate limited
+-        s.onHoverboardStatus(true, 150);
+-        run(s, 150, 400, false, true, 50);
+-        CHECK(s.pendingBroadcast() == -1);
+-    }
+-    {
+-        std::puts("the first cause is kept when a second one arrives");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        s.onEstopFrame(true, 10);
+-        run(s, 10, 100, true, true, 0);
+-        CHECK(s.cause() == proto::CAUSE_HOST_REQUEST);
+-        CHECK(s.buttonPressed());
+-    }
+-    {
+-        std::puts("millis() wrap-around");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        const uint32_t t0 = 0xFFFFFF00u;
+-        s.begin(t0, false);
+-        for (uint32_t i = 0; i < 400; i++) {
+-            const uint32_t t = t0 + i;
+-            if (i % 20 == 0) s.onHostCommand(t);
+-            s.update(t, false);
+-        }
+-        CHECK(!s.active());
+-        CHECK(s.hostArmed());
+-    }
+-    {
+-        std::puts("a release drops an ESTOP=1 broadcast that never went out (CAN down)");
+-        Safety s(CFG);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        run(s, 0, 100, true, false, 0);          // button: trip, broadcast pending, never acknowledged
+-        CHECK(s.pendingBroadcast() == 1);
+-        run(s, 100, 200, false, false, 0);       // button let go
+-        CHECK(s.release(200));
+-        CHECK(s.pendingBroadcast() == -1);
+-    }
+-    {
+-        std::puts("BOOT_LATCHED: starts latched with the relay open");
+-        Safety::Config c = CFG;
+-        c.bootLatched = true;
+-        Safety s(c);
+-        s.setEventHandler(quiet);
+-        s.begin(0, false);
+-        CHECK(s.active());
+-        CHECK(!s.relayClosed());
+-        s.onEstopFrame(false, 50);
+-        CHECK(s.relayClosed());
+-    }
+-
+-    std::printf(failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", failures);
+-    return failures ? 1 : 0;
+-}
++// Host test of the e-stop logic (src/safety.cpp), no hardware needed. From the project folder:
++//   g++ -std=c++17 -Iinclude -Isrc test_host/safety_host_test.cpp src/safety.cpp -o safety_test && ./safety_test
++// (any host compiler: g++, clang++, or "python -m ziglang c++" after "pip install ziglang")
++#include <cstdio>
++#include <cstdlib>
++
++#include "protocol.h"
++#include "safety.h"
++
++static int failures = 0;
++#define CHECK(cond)                                                       \
++    do {                                                                  \
++        if (!(cond)) {                                                    \
++            std::printf("  FAIL line %d: %s\n", __LINE__, #cond);         \
++            failures++;                                                   \
++        }                                                                 \
++    } while (0)
++
++static const Safety::Config CFG = {500, 20, 5, 150, 1500, 200, 300, 100, false, false};
++
++static void quiet(const char *) {}
++
++// Runs update() every ms from `from` to `to` (exclusive), feeding HB_CMD and motion at 50 Hz if asked.
++static void run(Safety &s, uint32_t from, uint32_t to, bool button, bool host, int rpm, bool motion = true) {
++    for (uint32_t t = from; t < to; t++) {
++        if (host && t % 20 == 0) s.onHostCommand(t);
++        if (motion && t % 20 == 0) s.onMotion(rpm, rpm, t);
++        s.update(t, button);
++    }
++}
++
++int main() {
++    {
++        std::puts("boot: relay closes, nothing latched");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        CHECK(s.relayClosed());
++        CHECK(!s.active());
++        CHECK(s.pendingBroadcast() == -1);
++        CHECK(s.statusByte0() == 0x02);
++    }
++    {
++        std::puts("boot with the button pressed: latched, relay open, ESTOP=1 broadcast");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, true);
++        CHECK(!s.relayClosed());
++        CHECK(s.active());
++        CHECK(s.cause() == proto::CAUSE_BUTTON);
++        CHECK(s.pendingBroadcast() == 1);
++        CHECK(s.statusByte0() == (0x01 | 0x04 | (2 << 4)));
++    }
++    {
++        std::puts("button: debounced, latches, brakes, then cuts power once the wheels stop");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        run(s, 0, 1000, false, true, 80);
++        run(s, 1000, 1010, true, true, 80);     // 10 ms glitch: ignored
++        run(s, 1010, 1100, false, true, 80);
++        CHECK(!s.active());
++        run(s, 1100, 1125, true, true, 80);     // held 25 ms: latched
++        CHECK(s.active());
++        CHECK(s.cause() == proto::CAUSE_BUTTON);
++        CHECK(s.pendingBroadcast() == 1);
++        s.ackBroadcast();
++        CHECK(s.relayClosed());                 // still braking with power
++        run(s, 1125, 1400, true, true, 40);     // wheels still turning
++        CHECK(s.relayClosed());
++        run(s, 1400, 1540, true, true, 0);      // stopped, but not for 150 ms yet
++        CHECK(s.relayClosed());
++        run(s, 1540, 1600, true, true, 0);
++        CHECK(!s.relayClosed());
++        std::puts("release refused while the button is pressed");
++        CHECK(!s.release(1600));
++        s.onEstopFrame(false, 1601);
++        CHECK(s.active());
++        std::puts("button let go: still latched until the Pi releases");
++        run(s, 1601, 1700, false, true, 0, false);
++        CHECK(s.active());
++        CHECK(!s.buttonPressed());
++        s.onEstopFrame(false, 1700);
++        CHECK(!s.active());
++        CHECK(s.relayClosed());
++        CHECK(s.cause() == proto::CAUSE_BUTTON);  // last cause kept
++    }
++    {
++        std::puts("brake timeout opens the relay even if the wheels keep turning");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        s.onEstopFrame(true, 100);
++        CHECK(s.cause() == proto::CAUSE_HOST_REQUEST);
++        CHECK(s.pendingBroadcast() == -1);      // the Pi already broadcast it
++        run(s, 100, 1599, false, true, 60);
++        CHECK(s.relayClosed());
++        run(s, 1599, 1601, false, true, 60);
++        CHECK(!s.relayClosed());
++    }
++    {
++        std::puts("no motion feedback: relay opens after MOTION_TIMEOUT_MS");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        s.onEstopFrame(true, 100);
++        run(s, 100, 299, false, true, 0, false);
++        CHECK(s.relayClosed());
++        run(s, 299, 301, false, true, 0, false);
++        CHECK(!s.relayClosed());
++    }
++    {
++        std::puts("host watchdog: arms on the first HB_CMD, trips after 500 ms of silence, broadcasts");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        run(s, 0, 2000, false, false, 0);       // never armed: no trip
++        CHECK(!s.active());
++        CHECK(!s.hostArmed());
++        run(s, 2000, 3000, false, true, 0);
++        CHECK(s.hostArmed());
++        run(s, 3000, 3480, false, false, 0);    // last HB_CMD at 2980
++        CHECK(!s.active());
++        run(s, 3480, 3482, false, false, 0);
++        CHECK(s.active());
++        CHECK(s.cause() == proto::CAUSE_HOST_TIMEOUT);
++        CHECK(s.pendingBroadcast() == 1);
++        s.ackBroadcast();
++        std::puts("host back: stays latched until released; a release without HB_CMD does not re-trip");
++        run(s, 3482, 4000, false, true, 0);
++        CHECK(s.active());
++        s.onEstopFrame(false, 4000);
++        CHECK(!s.active());
++        run(s, 4001, 6000, false, false, 0);
++        CHECK(!s.active());
++    }
++    {
++        std::puts("re-send ESTOP=1 while the hoverboard reports it is not latched, stop once it is");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        run(s, 0, 100, false, true, 50);
++        s.trip(proto::CAUSE_HOST_REQUEST, true, 100);
++        s.ackBroadcast();
++        s.onHoverboardStatus(false, 100);
++        run(s, 100, 101, false, true, 50);
++        CHECK(s.pendingBroadcast() == 1);
++        s.ackBroadcast();
++        run(s, 101, 150, false, true, 50);
++        CHECK(s.pendingBroadcast() == -1);      // rate limited
++        s.onHoverboardStatus(true, 150);
++        run(s, 150, 400, false, true, 50);
++        CHECK(s.pendingBroadcast() == -1);
++    }
++    {
++        std::puts("the first cause is kept when a second one arrives");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        s.onEstopFrame(true, 10);
++        run(s, 10, 100, true, true, 0);
++        CHECK(s.cause() == proto::CAUSE_HOST_REQUEST);
++        CHECK(s.buttonPressed());
++    }
++    {
++        std::puts("millis() wrap-around");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        const uint32_t t0 = 0xFFFFFF00u;
++        s.begin(t0, false);
++        for (uint32_t i = 0; i < 400; i++) {
++            const uint32_t t = t0 + i;
++            if (i % 20 == 0) s.onHostCommand(t);
++            s.update(t, false);
++        }
++        CHECK(!s.active());
++        CHECK(s.hostArmed());
++    }
++    {
++        std::puts("a release drops an ESTOP=1 broadcast that never went out (CAN down)");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        run(s, 0, 100, true, false, 0);          // button: trip, broadcast pending, never acknowledged
++        CHECK(s.pendingBroadcast() == 1);
++        run(s, 100, 200, false, false, 0);       // button let go
++        CHECK(s.release(200));
++        CHECK(s.pendingBroadcast() == -1);
++    }
++    {
++        std::puts("relay fault: opened, but the hoverboard keeps sending motion frames");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        s.trip(proto::CAUSE_HOST_REQUEST, true, 0);
++        s.ackBroadcast();
++        uint32_t t = 0;
++        auto go = [&](uint32_t until, bool board, bool latched) {
++            for (; t < until; t++) {
++                if (board && t % 20 == 0) { s.onMotion(0, 0, t); s.onHoverboardStatus(latched, t); }
++                s.update(t, false);
++            }
++        };
++        go(1000, true, true);
++        CHECK(!s.relayClosed());
++        CHECK(!s.relayFault());                  // capacitors: not a fault yet
++        go(4000, true, true);
++        CHECK(s.relayFault());
++        CHECK(s.statusByte0() & 0x08);
++        CHECK(s.pendingBroadcast() == -1);
++        go(4300, true, false);                   // it lost the latch: brake it again although the relay is open
++        CHECK(s.pendingBroadcast() == 1);
++        s.release(t);
++        CHECK(s.relayFault());                   // a release does not hide the fault
++        s.trip(proto::CAUSE_HOST_REQUEST, true, t);
++        go(9000, false, true);
++        CHECK(!s.relayClosed());
++        CHECK(!s.relayFault());                  // seen switching off: cleared
++    }
++    {
++        std::puts("no relay fault when the hoverboard switches off normally or was never there");
++        Safety s(CFG);
++        s.setEventHandler(quiet);
++        s.begin(0, true);
++        run(s, 0, 10000, true, false, 0, false);
++        CHECK(!s.relayFault());
++    }
++    {
++        std::puts("BOOT_LATCHED: starts latched with the relay open");
++        Safety::Config c = CFG;
++        c.bootLatched = true;
++        Safety s(c);
++        s.setEventHandler(quiet);
++        s.begin(0, false);
++        CHECK(s.active());
++        CHECK(!s.relayClosed());
++        s.onEstopFrame(false, 50);
++        CHECK(s.relayClosed());
++    }
++
++    std::printf(failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", failures);
++    return failures ? 1 : 0;
++}
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/main.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/main.cpp
+@@ -122,7 +122,7 @@
+     v.hbEstop = safety.hbEstop();
+     v.wheelsStill = v.motionFresh && safety.rpmLeft() == 0 && safety.rpmRight() == 0;
+     v.cause = safety.cause();
+-    v.status0 = proto::statusByte0(v.active, v.relayClosed, v.buttonPressed, v.cause);
++    v.status0 = proto::statusByte0(v.active, v.relayClosed, v.buttonPressed, v.cause, safety.relayFault());
+     v.rpmLeft = safety.rpmLeft();
+     v.rpmRight = safety.rpmRight();
+     v.hostAge = safety.hostAge(now);
+--- a/Hoverboard_Firmware/docs/hoverboard_can.dbc
++++ b/Hoverboard_Firmware/docs/hoverboard_can.dbc
+@@ -21,6 +21,7 @@
+  SG_ estop_active : 0|1@1+ (1,0) [0|1] "" PI
+  SG_ hoverboard_power : 1|1@1+ (1,0) [0|1] "" PI
+  SG_ button_pressed : 2|1@1+ (1,0) [0|1] "" PI
++ SG_ relay_fault : 3|1@1+ (1,0) [0|1] "" PI
+  SG_ estop_cause : 4|3@1+ (1,0) [0|7] "" PI
+  SG_ heartbeat : 8|8@1+ (1,0) [0|255] "" PI
+ 
+@@ -123,6 +124,7 @@
+ CM_ BO_ 17 "E-stop controller state, 10 Hz and immediately on change. BODY also trips the e-stop if no HB_CMD frame is seen for 500 ms (host watchdog).";
+ CM_ SG_ 17 hoverboard_power "1 = relay closed, hoverboard board powered.";
+ CM_ SG_ 17 button_pressed "Physical e-stop button currently pressed.";
++CM_ SG_ 17 relay_fault "1 = the relay was opened but the hoverboard board still sends motion frames 3 s later: the e-stop cannot cut its power.";
+ CM_ SG_ 17 estop_cause "Cause of the active or last e-stop.";
+ CM_ BO_ 32 "Stack light and buzzer request, 5 Hz. Ignored while the e-stop is latched (red blinks, 3 beeps on the trip). No frame for 1 s: green blinks (BODY alive, waiting for the Pi).";
+ CM_ SG_ 32 light_mode "idle: green. moving: green + blinking amber. paused: amber. fault: red.";
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
+@@ -138,6 +138,7 @@
+     button_pressed: bool
+     cause: int
+     heartbeat: int
++    relay_fault: bool = False
+ 
+ 
+ @dataclass
+@@ -252,9 +253,16 @@
+         button_pressed=bool(flags & 0x04),
+         cause=(flags >> 4) & 0x07,
+         heartbeat=heartbeat,
++        relay_fault=bool(flags & 0x08),
+     )
+ 
+ 
++def wheels_blocked(online, estop_active, requested, required=True):
++    """True when the wheels must get 0 rpm: an e-stop is active or requested, or the e-stop controller
++    is silent. Without it the button and the relay are out of action, so nothing could stop the robot."""
++    return bool(requested or (estop_active if online else required))
++
++
+ @dataclass
+ class ImuSample:
+     orientation: tuple       # (w, x, y, z)
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -114,6 +114,7 @@
+         self.feedback_timeout = param("feedback_timeout", 0.25)
+         self.indicator_timeout = param("indicator_timeout", 1.0)
+         self.travel_buzzer = param("travel_buzzer", False)
++        self.require_controller = param("require_estop_controller", True)
+         self.release_host_timeout = param("release_host_timeout_on_start", True)
+         self.odom_frame = param("odom_frame", "odom")
+         self.base_frame = param("base_frame", "base_footprint")
+@@ -381,10 +382,12 @@
+         now = time.monotonic()
+         b = self.board
+         with self._lock:
+-            safety_stop = self._safety_online(now) and self._safety.estop_active
++            online = self._safety_online(now)
++            blocked = hb.wheels_blocked(online, online and self._safety.estop_active,
++                                        self._estop_requested, self.require_controller)
+             fresh = now - self._cmd_time < self.cmd_timeout
+             # While e-stopped the wheels get 0 rpm, so release never resumes a stale command.
+-            v, wz = self._cmd if fresh and not (self._estop_requested or safety_stop) else (0.0, 0.0)
++            v, wz = self._cmd if fresh and not blocked else (0.0, 0.0)
+             ticks = b.ticks if self._fresh(b.ticks_time, now, self.feedback_timeout) else None
+             ticks_time = b.ticks_time
+             # A board that stopped reporting (power cut) must not leave its last speed in /odom.
+@@ -502,6 +505,7 @@
+             msg.button_pressed = safety.button_pressed
+             msg.cause = safety.cause
+             msg.heartbeat = safety.heartbeat
++            msg.relay_fault = safety.relay_fault
+         self.safety_pub.publish(msg)
+ 
+         if safety_online and not self._startup_checked:
+@@ -520,7 +524,15 @@
+         if not safety_online:
+             self.get_logger().warning(
+                 "No status from the e-stop controller (STM32F411, frame 0x011): "
+-                "only the hoverboard's own e-stop is available", throttle_duration_sec=30.0)
++                + ("the wheels stay at 0 rpm until it answers (require_estop_controller)"
++                   if self.require_controller else
++                   "DRIVING WITHOUT IT, the e-stop button does nothing (require_estop_controller: false)"),
++                throttle_duration_sec=30.0 if self.require_controller else 5.0)
++        elif safety.relay_fault:
++            self.get_logger().error(
++                "E-STOP RELAY FAULT: the relay was opened but the hoverboard keeps running. The e-stop can only "
++                "brake, not cut the power. Pull the battery plug and check the relay and RJ45 pin 3",
++                throttle_duration_sec=5.0)
+         estop = (safety.estop_active if safety_online else estop_requested)
+         if estop != self._estop_logged:
+             if estop:
+--- a/RaspberryPi_ROS2/src/amr_hardware/config/hardware.yaml
++++ b/RaspberryPi_ROS2/src/amr_hardware/config/hardware.yaml
+@@ -42,6 +42,8 @@
+     status_timeout: 0.5            # [s] without a status frame -> board reported offline
+     feedback_timeout: 0.25         # [s] without odometry/motion frames -> twist 0, odometry re-baselined
+     indicator_timeout: 1.0         # [s] without an /indicator message -> stack light back to idle
++    require_estop_controller: true # 0 rpm while the e-stop controller (STM32 box) is silent. false only for
++                                   # bench tests with the wheels off the ground: the button does nothing then
+     travel_buzzer: false           # true: one short beep per second whenever the wheels are commanded
+     release_host_timeout_on_start: true   # clear the controller's host-watchdog latch when the stack starts
+                                           # (a pressed button or a requested e-stop always stays latched)
+--- a/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
+@@ -89,6 +89,24 @@
+     assert s.hoverboard_power and not s.estop_active and s.cause == hb.CAUSE_NONE
+ 
+ 
++def test_relay_fault_is_bit_3_and_does_not_disturb_the_cause():
++    s = hb.decode_safety_status(bytes([0x01 | 0x08 | (hb.CAUSE_HOST_TIMEOUT << 4), 1]))
++    assert s.relay_fault and s.estop_active and s.cause == hb.CAUSE_HOST_TIMEOUT
++    assert not hb.decode_safety_status(bytes([0x77, 1])).relay_fault
++
++
++@pytest.mark.parametrize("online,active,requested,required,blocked", [
++    (True, False, False, True, False),    # normal driving
++    (True, True, False, True, True),      # e-stop latched
++    (True, False, True, True, True),      # e-stop requested, not confirmed yet
++    (False, False, False, True, True),    # controller silent or never seen
++    (False, False, False, False, False),  # bench setting
++    (False, False, True, False, True),    # bench setting still honours an e-stop request
++])
++def test_wheels_blocked(online, active, requested, required, blocked):
++    assert hb.wheels_blocked(online, active, requested, required) is blocked
++
++
+ def test_short_frames_raise_struct_error():
+     with pytest.raises(struct.error):
+         hb.decode_status(b"\x00\x01")
+@@ -207,10 +225,10 @@
+ 
+     raw = db.encode_message("SAFETY_STATUS", {
+         "estop_active": 1, "hoverboard_power": 0, "button_pressed": 1,
+-        "estop_cause": "button", "heartbeat": 17})
++        "relay_fault": 1, "estop_cause": "button", "heartbeat": 17})
+     safety = hb.decode_safety_status(raw)
+     assert safety.estop_active and safety.button_pressed and not safety.hoverboard_power
+-    assert safety.cause == hb.CAUSE_BUTTON and safety.heartbeat == 17
++    assert safety.relay_fault and safety.cause == hb.CAUSE_BUTTON and safety.heartbeat == 17
+ 
+ 
+ def test_lift_cmd_payload():
+--- a/RaspberryPi_ROS2/src/amr_interfaces/msg/SafetyStatus.msg
++++ b/RaspberryPi_ROS2/src/amr_interfaces/msg/SafetyStatus.msg
+@@ -11,5 +11,6 @@
+ bool estop_active              # latched e-stop
+ bool hoverboard_power          # relay closed, hoverboard board powered
+ bool button_pressed            # physical button currently pressed (blocks release)
++bool relay_fault               # relay opened but the hoverboard still runs: the e-stop cannot cut its power
+ uint8 cause                    # CAUSE_* of the active (or last) e-stop
+ uint8 heartbeat                # increments by one per frame
+--- a/RaspberryPi_ROS2/docs/hardware.md
++++ b/RaspberryPi_ROS2/docs/hardware.md
+@@ -129,14 +129,16 @@
+ 3. **Release** only on `ESTOP = 0` from the Pi, and **never while the button is pressed**. It then
+    closes the relay; the hoverboard reboots and its tick counters restart at 0 (the bridge
+    re-baselines its odometry).
+-4. Report its state in `SAFETY_STATUS` (0x011) at 10 Hz and immediately on change.
++4. Report a relay fault if the hoverboard still sends motion frames 3 s after the relay opened, and keep
++   repeating `ESTOP=1`: braking is then the only stop left.
++5. Report its state in `SAFETY_STATUS` (0x011) at 10 Hz and immediately on change.
+ 
+ Protocol (from [hoverboard_can.dbc](../../Hoverboard_Firmware/docs/hoverboard_can.dbc), little-endian, n = hoverboard node id):
+ 
+ | ID | Direction | Content | Rate |
+ |---|---|---|---|
+ | 0x010 | Pi (or BODY button) → all | e-stop: `u8` 1 = latch, 0 = release | on request |
+-| 0x011 | BODY → Pi | byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed, bits 4-6 cause (0 none, 1 host request, 2 button, 3 host timeout); byte 1: heartbeat | 10 Hz + on change |
++| 0x011 | BODY → Pi | byte 0: bit0 e-stop active, bit1 hoverboard power (relay closed), bit2 button pressed, bit3 relay fault (opened, but the hoverboard still runs 3 s later), bits 4-6 cause (0 none, 1 host request, 2 button, 3 host timeout); byte 1: heartbeat | 10 Hz + on change |
+ | 0x200+n | Pi → board | `i16` left rpm, `i16` right rpm | 50 Hz (bridge) |
+ | 0x180+n | board → Pi | `i32` left/right hall ticks (~90 per wheel revolution) | 50 Hz |
+ | 0x280+n | board → Pi | `i16` left/right rpm, `i16` left/right current [A×100] | 50 Hz |
+--- a/RaspberryPi_ROS2/docs/ros_interfaces.md
++++ b/RaspberryPi_ROS2/docs/ros_interfaces.md
+@@ -140,8 +140,8 @@
+ ## `amr_interfaces/msg/SafetyStatus`
+ 
+ State of the STM32F411 e-stop controller at 10 Hz. Fields: `header`, `online` (status frames
+-received), `estop_active`, `hoverboard_power` (relay closed), `button_pressed`, `cause`
+-(`CAUSE_NONE`, `CAUSE_HOST_REQUEST`, `CAUSE_BUTTON`, `CAUSE_HOST_TIMEOUT`), `heartbeat`.
++received), `estop_active`, `hoverboard_power` (relay closed), `button_pressed`, `relay_fault`
++(relay opened but the hoverboard still runs), `cause` (`CAUSE_NONE`, `CAUSE_HOST_REQUEST`, `CAUSE_BUTTON`, `CAUSE_HOST_TIMEOUT`), `heartbeat`.
+ See [SafetyStatus.msg](../src/amr_interfaces/msg/SafetyStatus.msg).
+ 
+ ## Parameter files
+--- a/RaspberryPi_ROS2/docs/troubleshooting.md
++++ b/RaspberryPi_ROS2/docs/troubleshooting.md
+@@ -6,7 +6,8 @@
+ |---|---|
+ | `can_bridge`: *Cannot open the CAN interface* | `can0` is missing or down: `ip -details link show can0`, bring it up ([hardware.md](hardware.md#2-can-bus)). |
+ | *No status from the hoverboard (CAN id 1)* | Board unpowered (relay open? check `/estop/status`), power latch not bypassed, wrong `CAN_NODE_ID` vs `board_id`, bitrate mismatch, missing termination or swapped CAN_H/CAN_L. `candump can0` must show 0x181/0x281/0x381 frames. |
+-| *No status from the e-stop controller* | STM32F411 missing, unpowered or not sending 0x011. Only the hoverboard's own e-stop (braking, no power cut) is available. |
++| *No status from the e-stop controller* | STM32F411 missing, unpowered or not sending 0x011. The wheels stay at 0 rpm until it answers. For a bench test without the STM32 box, wheels off the ground, set `require_estop_controller: false` in `amr_hardware/config/hardware.yaml`. |
++| *E-STOP RELAY FAULT* | The relay was opened but the hoverboard keeps running, so the e-stop can only brake. Pull the battery plug. Then check for a welded relay contact and for +12 V on RJ45 pin 3 (short to pin 5 or 7). |
+ | Robot does not move, `/estop/status` shows `estop_active: true` | Read `cause`: release the button and/or call `/estop` with `false` (GUI: `estop_release`). Cause *host timeout* means the controller saw no `HB_CMD` for 500 ms (bridge stopped, bus problem). |
+ | E-stop release has no effect | The controller refuses it while the button is pressed (`button_pressed: true`). |
+ | Rising `can_error_counter` in the status | Bit-timing or wiring problem (the hoverboard runs on its internal RC oscillator). Lower the bitrate on all nodes. |

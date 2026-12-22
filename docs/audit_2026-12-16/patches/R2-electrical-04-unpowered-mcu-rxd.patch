@@ -1,0 +1,27 @@
+--- a/docs/wiring.md
++++ b/docs/wiring.md
+@@ -712,8 +712,11 @@
+ | RJ45 pin 3 (STM32 jack) | relay coil +. Coil − to ground. Diode across the coil, cathode on pin 3 |
+ | relay COM, NO | the two pins of the ON SWITCH connector |
+ 
+-The TJA1050's 5 V RXD output can drive PB8 on the hoverboard directly, because that pin is 5 V
+-tolerant. Keep the RXD and TXD wires between the transceiver and the MCU short (under about
++PB8 on the mainboard is 5 V tolerant, but only while the MCU has power. The datasheet limit is
++VDD + 4.0 V, so 4.0 V with the relay open, and the TJA1050 stays powered then and holds RXD at about
++5 V. That happens at every e-stop. The same divider as at the MCP2515 (2.2 kΩ in series, 3.3 kΩ to
++ground, 3.0 V) cures it, and 3.0 V is a clean high for PB8 (minimum 1.55 V). It is not fitted today,
++see section 11. The Bluepill doesn't need one: it shares its 5 V supply with its TJA1050. Keep the RXD and TXD wires between the transceiver and the MCU short (under about
+ 30 cm) and run them next to a ground wire: they carry the 1 Mbit/s logic signal, not the
+ differential bus. The relay coil runs from the STM32 box's 5 V through pin 3, not from the hoverboard end's own
+ 5 V, so it only closes while BODY is asking for it.
+@@ -907,6 +910,10 @@
+ 
+ ## 11. Still open
+ 
++- A 2.2 kΩ / 3.3 kΩ divider on the drive TJA1050's RXD to PB8, so an unpowered mainboard MCU doesn't
++  see 5 V (section 8). Recommended, not fitted.
++- Protection of the relay line against a short to +12 V (section 9). Needs a decision before the
++  robot drives on the floor.
+ - Where the e-stop relay, the two TJA1050s and the Bluepill physically sit at the hoverboard end: on
+   the mainboard, on a piece of perfboard, or in a housing. This decides the length of the RXD/TXD
+   wires, the CAN stubs and the relay's two contact wires, and whether the magnetometer sits next to

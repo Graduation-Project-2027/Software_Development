@@ -1,0 +1,56 @@
+--- a/Hoverboard_Firmware/Src/can.c
++++ b/Hoverboard_Firmware/Src/can.c
+@@ -70,10 +70,8 @@
+ extern int16_t  batVoltage;
+ extern int16_t  batVoltageCalib;
+ extern int16_t  board_temp_deg_c;
+-extern uint8_t  timeoutFlgADC;
+-extern uint8_t  timeoutFlgSerial;
+ extern uint8_t  timeoutFlgCAN;
+-extern volatile uint8_t  timeoutFlgGen;
++extern uint8_t  ctrlModReq;
+ extern volatile uint32_t main_loop_counter;
+ 
+ extern volatile int32_t  odomTicksL;           // hall step counters, updated in the 16 kHz motor ISR (bldc.c)
+@@ -303,7 +301,7 @@
+ 
+     if (enable && !rtY_Left.z_errCode && !rtY_Right.z_errCode) { status |= CAN_STATUS_ENABLED; }
+     if (timeoutFlgCAN)                                         { status |= CAN_STATUS_CMD_TIMEOUT; }
+-    if (timeoutFlgADC || timeoutFlgSerial || timeoutFlgGen)    { status |= CAN_STATUS_SAFE_STATE; }
++    if (ctrlModReq == OPEN_MODE)                               { status |= CAN_STATUS_SAFE_STATE; }  // not set while the e-stop keeps braking
+     #ifdef CONTROL_CAN
+     if (canEstop)                                              { status |= CAN_STATUS_ESTOP; }
+     #endif
+--- a/Hoverboard_Firmware/Inc/can.h
++++ b/Hoverboard_Firmware/Inc/can.h
+@@ -27,7 +27,7 @@
+ // Status bits of the CAN_ID_STATUS frame (byte 5)
+ #define CAN_STATUS_ENABLED        0x01    // motors enabled
+ #define CAN_STATUS_CMD_TIMEOUT    0x02    // no valid CAN command received within CAN_TIMEOUT
+-#define CAN_STATUS_SAFE_STATE     0x04    // any input timeout active -> motors commanded to 0 (OPEN_MODE)
++#define CAN_STATUS_SAFE_STATE     0x04    // input timeout: motors de-energized (OPEN_MODE). Clear while a latched e-stop keeps braking
+ #define CAN_STATUS_ESTOP          0x08    // e-stop active (latched until release frame)
+ #define CAN_STATUS_AUX_INPUT      0x10    // dual-inputs: auxiliary input (index 1) is active
+ #define CAN_STATUS_BAT_LOW        0x20    // battery below BAT_LVL1
+--- a/Hoverboard_Firmware/docs/hoverboard_can.dbc
++++ b/Hoverboard_Firmware/docs/hoverboard_can.dbc
+@@ -151,7 +151,7 @@
+ CM_ SG_ 897 battery_percent "Estimated from Li-ion cell voltage under load (BAT_CELLS cells).";
+ CM_ SG_ 897 err_left "BLDC controller error code: bit0 hall sensors not connected, bit1 hall sensor short circuit, bit2 motor not running (stall).";
+ CM_ SG_ 897 err_right "BLDC controller error code: bit0 hall sensors not connected, bit1 hall sensor short circuit, bit2 motor not running (stall).";
+-CM_ SG_ 897 safe_state "Any input timeout active: motors de-energized (OPEN_MODE).";
++CM_ SG_ 897 safe_state "Input timeout: motors de-energized (OPEN_MODE). Stays 0 while a latched e-stop keeps the wheels braked after the commands stopped.";
+ CM_ SG_ 897 can_error_counter "max(TEC, REC) of the bxCAN controller. Rising values indicate bit timing / wiring problems.";
+ CM_ SG_ 897 heartbeat "Increments by 1 per status frame.";
+ VAL_ 17 estop_cause 0 "none" 1 "host_request" 2 "button" 3 "host_timeout" ;
+--- a/Hoverboard_Firmware/Inc/config.h
++++ b/Hoverboard_Firmware/Inc/config.h
+@@ -730,7 +730,7 @@
+  *   TX CAN_ID_MOTION 0x280+n   DLC 8   i16 rpmL, i16 rpmR [rpm], i16 currL, i16 currR [A*100] (DC link, averaged over the period)
+  *   TX CAN_ID_STATUS 0x380+n   DLC 8   u16 batV [V*100], u8 bat [%], i8 temp [degC], u8 err (bits0-3 LEFT, bits4-7 RIGHT),
+  *                                      u8 status, u8 canErr (transmit error counter), u8 heartbeat (+1 per frame)
+- *     status bits: 0 motors enabled, 1 CAN command timeout, 2 safe state (any input timeout), 3 e-stop active,
++ *     status bits: 0 motors enabled, 1 CAN command timeout, 2 safe state (motors de-energized, OPEN_MODE), 3 e-stop active,
+  *                  4 auxiliary input active, 5 battery low (BAT_LVL1), 6 board temperature >= TEMP_WARNING
+ */
+ #if defined(CONTROL_CAN) || defined(FEEDBACK_CAN)

@@ -1,0 +1,112 @@
+--- a/docs/wiring.md
++++ b/docs/wiring.md
+@@ -15,6 +15,9 @@
+ | Body controller (BODY) | WeAct Blackpill STM32F411CEU6 | [`STM32_CANbus_Embedded/Blackpill_CAN_Software`](https://github.com/Graduation-Project-2027/Software_Development/tree/main/STM32_CANbus_Embedded/Blackpill_CAN_Software) | [`include/config.h`](https://github.com/Graduation-Project-2027/Software_Development/blob/main/STM32_CANbus_Embedded/Blackpill_CAN_Software/include/config.h) |
+ | Drive | Hoverboard mainboard, STM32F103RCT6 | [`Hoverboard_Firmware`](https://github.com/Graduation-Project-2027/Software_Development/tree/main/Hoverboard_Firmware) (`VARIANT_CAN`) | [`Inc/config.h`](https://github.com/Graduation-Project-2027/Software_Development/blob/main/Hoverboard_Firmware/Inc/config.h), [`Inc/defines.h`](https://github.com/Graduation-Project-2027/Software_Development/blob/main/Hoverboard_Firmware/Inc/defines.h) |
+ | IMU node | Bluepill STM32F103C8T6 | [`STM32_CANbus_Embedded/Bluepill_IMU_Node`](https://github.com/Graduation-Project-2027/Software_Development/tree/main/STM32_CANbus_Embedded/Bluepill_IMU_Node) (built, not yet run on a board) | [`include/config.h`](https://github.com/Graduation-Project-2027/Software_Development/blob/main/STM32_CANbus_Embedded/Bluepill_IMU_Node/include/config.h) |
++
++The Blackpill also has `Blackpill_Arduino` and `Blackpill_Zephyr` builds, and the Bluepill has
++`Bluepill_Arduino`. They use the same pins as the builds in the table.
+ 
+ Most of this has not been powered up as a whole. What has worked on the bench so far: the
+ hoverboard's CAN link at 1 Mbit/s against a Blackpill with a 16 MHz MCP2515 (`hbtest`, `hbdrive`),
+@@ -301,7 +304,7 @@
+ | Crystal | Bitrate | What to set |
+ |---|---|---|
+ | 16.000 MHz | 1 Mbit/s (project default) | nothing |
+-| 8.000 MHz | 500 kbit/s at most | `CAN_BITRATE 500000` in `Hoverboard_Firmware/Inc/config.h`; 500 kbit/s and 8 MHz in the Blackpill Tool; `--oscillator 8000000 --bitrate 500000` for the Pi script; and the IMU node |
++| 8.000 MHz | 500 kbit/s at most | `CAN_BITRATE 500000` in `Hoverboard_Firmware/Inc/config.h`; 500 kbit/s and 8 MHz in the Blackpill Tool (Zephyr build: `osc-freq` in `zephyr/app.overlay`, and `CAN_BITRATE` in its `platformio.ini`); `--oscillator 8000000 --bitrate 500000` for the Pi script; and `CAN_BITRATE=500000` in the IMU node's `platformio.ini` |
+ 
+ All nodes must use the same bitrate.
+ 
+@@ -357,16 +360,16 @@
+ | 23 | GPIO11 (SCLK) | MCP2515 SCK |
+ | 24 | GPIO8 (CE0) | MCP2515 CS |
+ | 22 | GPIO25 | MCP2515 INT |
++| 1 or 17 | 3.3 V | MCP2515 VDD (not the TJA1050, which needs 5 V) |
+ | 11 | GPIO17 | RJ45 yellow LED (pin 12) through 330 Ω |
+ | 20 | GND | MCP2515 module GND |
+ | USB 2 (black) | | front lidar, rear lidar (CP2102 adapter boards) |
+ 
+-The Pi's GPIO is 3.3 V and not 5 V tolerant, so SO and INT have to arrive at 3.3 V. The simplest
+-way is to run the MCP2515 itself from 3.3 V and only the TJA1050 from 5 V (the cut-trace mod on the
+-common blue module). That leaves one 5 V signal: the TJA1050's RXD output drives up to about 5 V
+-into the MCP2515's RXCAN pin, whose limit is VDD + 1 V, 4.3 V at 3.3 V. Put a divider on that line
+-(2.2 kΩ in series, 3.3 kΩ to ground, about 3.0 V), or use a transceiver with a 3.3 V logic supply
+-(MCP2562 with VIO at 3.3 V, SN65HVD230) and skip the divider. The TJA1050's TXD input accepts 3.3 V
++The Pi's GPIO is 3.3 V and not 5 V tolerant, so SO and INT have to arrive at 3.3 V. In both boxes the
++MCP2515 runs from 3.3 V and only the TJA1050 from 5 V (the cut-trace mod on the common blue
++module). That leaves one 5 V signal: the TJA1050's RXD output drives up to about 5 V into the
++MCP2515's RXCAN pin, whose limit is VDD + 1 V, 4.3 V at 3.3 V. That line, and only that line, has a
++divider: 2.2 kΩ in series, 3.3 kΩ to ground, so 5 V × 3.3 / 5.5 = 3.0 V. The TJA1050's TXD input accepts 3.3 V
+ logic (2.0 V minimum high), and a 16 MHz crystal is within the MCP2515's limit at 3.3 V.
+ 
+ The IMU used to sit on the Pi's I2C bus (pins 1, 3, 5, 14). It moves to the IMU node at the
+@@ -417,14 +420,12 @@
+ ```
+ 
+ Power the board through its 5V pin from the STM32 box's small 12 V to 5 V converter, which takes
+-its input from RJ45 pins 5 and 7 (+12 V, returning on 4 and 8). The 3V3 pin is an output of the small on-board regulator. It can
+-run the encoders if they work at 3.3 V, and not much else.
+-
+-The MCP2515 module here can stay on 5 V as bought: PA6 (SO) and PB0 (INT) are 5 V tolerant on the
+-F411. The catch is the other direction. With VDD at 5 V the MCP2515 wants 0.7 × VDD = 3.5 V for a
+-clean high on SCK, SI and CS, and the Blackpill gives 3.3 V. It works on the bench, but it is out of
+-spec. On the PCB, use the same arrangement as the Pi box: MCP2515 on 3.3 V, TJA1050 on 5 V, and the
+-divider on RXD.
++its input from RJ45 pins 5 and 7 (+12 V, returning on 4 and 8). The 3V3 pin is an output of the small on-board regulator. It runs
++the MCP2515 (about 10 mA) and the IMU, and the encoders if they work at 3.3 V, and not much else.
++
++The MCP2515 is wired as in the Pi box (section 5): MCP2515 on the Blackpill's 3V3 pin, TJA1050 on
++5 V, and the 2.2 kΩ / 3.3 kΩ divider on RXD to RXCAN. Don't run the MCP2515 from 5 V as the module
++is sold: it then wants 0.7 × VDD = 3.5 V for a high on SCK, SI and CS, and the Blackpill gives 3.3 V.
+ 
+ | Pin | Direction | Signal | Connects to |
+ |---|---|---|---|
+@@ -452,11 +453,13 @@
+ | PB1 | in | limit switch B | NC contact to GND. Open = actuated |
+ | PA8 | I2C3 SCL | IMU, for now | MPU9250 SCL |
+ | PB4 | I2C3 SDA | IMU, for now | MPU9250 SDA. VCC to 3V3, AD0 to GND |
++| PA10 | out | NeoPixel data | 74AHCT125 input. Only if the light bars hang on this board |
+ | PC13 | out | status LED | on the board |
+ | PA11, PA12 | | USB | debug console, DFU uploads |
+ | PA13, PA14 | | SWD | ST-Link |
+ 
+-No free pins if the light bars go on this board: PA10 is then the NeoPixel data line if the light bars go on this board (see below). Leave PA0 (the KEY button) and PB2 (BOOT1) alone.
++No pins are free if the light bars go on this board, because PA10 is then their data line. Leave PA0
++(the KEY button) and PB2 (BOOT1) alone.
+ 
+ The IMU sits on this board until the IMU node exists. PA8 and PB4 are the only hardware I2C pair
+ left on the F411: the other pairs share pins with the lift encoders, the lift direction outputs and
+@@ -518,9 +521,10 @@
+ Five WS2812B bars of 8 pixels: front-left, front-right, rear-left, rear-right on the body, and a
+ system bar inside, where you can see it while working on the robot. They hang on one data line,
+ driven by either the Blackpill (PA10) or the Bluepill (PA7). The Blackpill builds them in by
+-default. The Bluepill only does in its `bluepill_128k` build, because FreeRTOS and the lights
+-together don't fit in the 64 KB a STM32F103C8 promises, so that choice needs a Bluepill whose chip
+-really has 128 KB (the Bluepill README, "Flash size", says how to check). Otherwise pick the board
++default. On the Bluepill the FreeRTOS build has them only in `bluepill_128k`, because FreeRTOS and
++the lights together don't fit in the 64 KB a STM32F103C8 promises. That needs a Bluepill whose chip
++really has 128 KB (the Bluepill README, "Flash size", says how to check). The `Bluepill_Arduino`
++build has them on by default and fits in 64 KB. Otherwise pick the board
+ that makes the cable shorter. What each scene and each system pixel means is in
+ `STM32_CANbus_Embedded/Libraries/amr_lights/README.md` in the software repository.
+ 
+@@ -720,7 +724,7 @@
+ | 3.3 | 3.3 V out | IMU VCC |
+ | PA9, PA10 | USART1 | debug console through a USB-serial adapter |
+ | SWDIO, SWCLK | SWD | ST-Link, for flashing |
+-| PA7 | SPI1 MOSI | NeoPixel data through the 5 V level shifter. Only with the light bars on this node, and only in the `bluepill_128k` build |
++| PA7 | SPI1 MOSI | NeoPixel data through the 5 V level shifter. Only with the light bars on this node, in the `bluepill_128k` or `Bluepill_Arduino` build |
+ | PC13 | on-board LED | flicker: no sensor. Steady: CAN trouble. 2 Hz: measuring the gyro bias. One flash a second: running |
+ 
+ On the STM32F103 the CAN peripheral and USB share the same packet memory and cannot run at the
+@@ -893,7 +897,7 @@
+ - Whether your 15 A modules regulate down to 30 V. Test one on a bench supply.
+ - The IMU node on a real Bluepill. Its firmware builds and the IMU code is proven on the Blackpill,
+   but the Bluepill's own CAN controller, I2C and INT pin haven't run yet.
+-- The NeoPixel bars: which board drives them (the Bluepill only with a 128 KB chip), where the 5 V
++- The NeoPixel bars: which board drives them (the Bluepill needs a 128 KB chip for that with FreeRTOS, not with the Arduino build), where the 5 V
+   converter sits, and a scope check of the data timing. The firmware is written and tested on the
+   laptop only.
+ - `LIFT_TRAVEL_COUNTS`, `LIFT_TRAVEL_MM`, wheel radius and wheel separation are placeholders until

@@ -1,0 +1,75 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -110,6 +110,7 @@
+ _layout = {"rev": 0, "map": None, "lanes": [], "racks": [], "drop_zones": [],
+            "lane_corner_radius": 0.6, "sync": True, "source": None, "updated": None}
+ _library_cache = {"at": -math.inf, "maps": []}
++_sent_tasks = []           # (time, robot key, from id, to id) of tasks its queue may not show yet
+ _jobs = {}                 # job id -> provision.Job
+ _ssh_users = {}            # robot machine key / host -> SSH user it was set up with
+ 
+@@ -1515,9 +1516,30 @@
+ 
+ 
+ # ── Tasks ──────────────────────────────────────────────────────────────
++def _site_in_use(end, sid):
++    """The fleet robot with a rack move from ("from") or to ("to") this site, or None. The
++    robots check occupancy only when a task starts, so two racks sent to one free slot would
++    both be driven in."""
++    now = time.monotonic()
++    _sent_tasks[:] = [s for s in _sent_tasks if now - s[0] < 2.0]
++    for r in _robots.values():
++        if not r.adopted or (not r.linked() and r.online() and not (r.info.get("stack") or {}).get("running")):
++            continue   # a stopped stack has no task queue any more
++        m = r.mission or {}
++        for t in [m.get("current_task") or {}] + (m.get("queue") or []):
++            # A failed task stays the robot's current_task until its next one starts.
++            if t.get("type") == "transport" and t.get("status") not in ("done", "failed") and t[end].get("id") == sid:
++                return r
++        if any(k == r.machine and sid == (src if end == "from" else dst) for _, k, src, dst in _sent_tasks):
++            return r
++    return None
++
++
+ def _dispatch(body):
+     sites = {s["id"]: s for s in _layout["racks"] + _layout["drop_zones"]}
+     typ = body.get("type", "transport")
++    if typ not in ("transport", "navigate"):
++        raise ApiError(400, "Task type must be transport or navigate.")
+     src, dst = sites.get(body.get("from_id")), sites.get(body.get("to_id"))
+     if not dst or (typ == "transport" and not src):
+         raise ApiError(400, "Pick sites from the fleet layout.")
+@@ -1528,7 +1550,12 @@
+             raise ApiError(409, f"{dst['name']} is already occupied.")
+     target = src if typ == "transport" else dst
+     with _L:
+-        pool = [r for r in _robots.values() if r.adopted and r.linked()
++        if typ == "transport":
++            for end, s in (("from", src), ("to", dst)):
++                by = _site_in_use(end, s["id"])
++                if by:
++                    raise ApiError(409, f"{s['name']} is already in a task of {by.label}.")
++        pool = [r for r in _robots.values() if r.adopted and r.linked() and _pose(r)
+                 and (r.info.get("stack") or {}).get("mode") == "navigation"]
+         if body.get("robot") not in (None, "", "auto"):
+             pool = [r for r in pool if r.machine == body["robot"]]
+@@ -1553,12 +1580,16 @@
+             reason = f"{'queued behind its current task' if busy else 'idle'}, {dist:.1f} m from {target['name']}"
+             if len(cands) > 1:
+                 reason += f"; next best {cands[1][3].label} ({cands[1][0] - cost:+.1f} m)"
++        link, start = chosen.link, chosen.mission["state"] in ("IDLE", "COMPLETED")
++        if typ == "transport":
++            _sent_tasks.append((time.monotonic(), chosen.machine, src["id"], dst["id"]))
+     cmd = {"action": "add_task", "type": typ, "to_name": dst["name"], "to": dst}
+     if typ == "transport":
+         cmd.update(rack_id=src["id"], from_name=src["name"], **{"from": src})
+-    chosen.link.command(cmd)
+-    if (chosen.mission or {}).get("state") in ("IDLE", "COMPLETED"):
+-        chosen.link.command({"action": "start"})
++    if not link.command(cmd):
++        raise ApiError(409, f"The link to {chosen.label} dropped; the task was not sent.")
++    if start and not link.command({"action": "start"}):
++        raise ApiError(409, f"The link to {chosen.label} dropped; the task is queued but not started.")
+     event(f"Task {src['name'] + ' → ' if src and typ == 'transport' else ''}{dst['name']} → {chosen.label} ({reason}).",
+           chosen.machine)
+     return {"robot": chosen.machine, "label": chosen.label, "reason": reason}

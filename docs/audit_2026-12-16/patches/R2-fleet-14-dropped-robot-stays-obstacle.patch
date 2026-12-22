@@ -1,0 +1,231 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -32,6 +32,7 @@
+     POST /api/fleet/robots/add?host=IP[&port=8088]
+     POST /api/fleet/robots/KEY/adopt | release | forget
+     POST /api/fleet/robots/KEY/settings         body: settings JSON
++    POST /api/fleet/robots/KEY/clear_obstacle   a robot that dropped off: its last position is free
+     POST /api/fleet/robots/KEY/command          body: mission command JSON
+     POST /api/fleet/robots/KEY/launch?map=NAME[&target=real|sim]   start navigation
+     POST /api/fleet/robots/KEY/stop             stop the robot's stack
+@@ -311,6 +312,7 @@
+         self.maps = []            # robot's map list (with fingerprints)
+         self.maps_at = -math.inf
+         self.beat_at = -math.inf  # last heartbeat sent: it may drive for HEARTBEAT_TTL after it
++        self.lost = None          # dropped off: {"x", "y", "yaw", "carrying", "map", "since"}, an obstacle
+         self.hold = None          # {"by": key, "reason": str, "since": t}
+         self.clear_since = None
+         self.claim = []
+@@ -371,6 +373,7 @@
+             } if m else None,
+             "plan": self.plan[::4],
+             "claim": self.claim,
++            "lost": self.lost,
+             "hold": hold,
+             "layout_sync": ("off" if not (_layout["sync"] and _layout["rev"]) else
+                             "synced" if self.layout_ok and self.linked() else "sending"),
+@@ -515,11 +518,13 @@
+     os.replace(tmp, path)
+ 
+ 
+-def _save_registry():
++def _save_registry(closing=False):
+     with _L:
+         # The last reported occupancy: a rack moved while the fleet manager was down then reads
+         # as a change, not as a robot that disagrees and has to be corrected.
+-        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info, "states": r.last_states}
++        # On the way out every robot counts as lost where it stands, until it links again.
++        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info, "states": r.last_states,
++                            "lost": r.lost or (_last_place(r) if closing else None)}
+                            for r in _robots.values() if r.adopted],
+                 "manual_hosts": sorted(_manual_hosts),
+                 "ssh_users": _ssh_users}
+@@ -532,6 +537,9 @@
+         r = Robot(item["machine"])
+         r.host, r.info, r.adopted = item.get("host"), _clean_info(item.get("info") or {}), True
+         r.last_states = dict(item.get("states") or {})
++        lost = item.get("lost")
++        if isinstance(lost, dict) and None not in [_num(lost.get(k)) for k in ("x", "y", "yaw", "since")]:
++            r.lost = lost
+         _robots[r.machine] = r
+     _manual_hosts.update(data.get("manual_hosts", []))
+     _ssh_users.update(data.get("ssh_users", {}))
+@@ -666,17 +674,51 @@
+ 
+ 
+ # ── Traffic control ────────────────────────────────────────────────────
++def _carrying(r):
++    return bool((r.lost or r.mission or {}).get("carrying"))
++
++
+ def _radius(r):
+-    return CARRY_R if (r.mission or {}).get("carrying") else ROBOT_R
++    return CARRY_R if _carrying(r) else ROBOT_R
++
++
++def _last_place(r):
++    """What to remember of a robot that dropped off, or None if it never reported a pose."""
++    if not _pose(r):
++        return None
++    x, y, yaw = _pose(r)
++    return {"x": x, "y": y, "yaw": yaw, "carrying": _carrying(r), "map": (_map_of(r) or [None])[0],
++            "since": time.time()}
++
++
++def _track_lost():
++    """A robot that dropped off still stands where it was last seen: an obstacle for the others
++    until it links again and reports where it is, or the operator clears it."""
++    changed = False
++    for r in _robots.values():
++        if not r.adopted:
++            continue
++        p = (r.mission or {}).get("robot_pose")
++        if r.lost and r.linked() and p and any(p.values()):   # all zero: up again, not localized yet
++            r.lost, changed = None, True
++            event(f"{r.label} is back and reports its position; its old one is no longer an obstacle.", r.machine)
++        elif not r.lost and not _may_drive(r) and _pose(r):
++            r.lost, changed = _last_place(r), True
++            event(f"{r.label} dropped off the network. Its last position stays an obstacle until it is back "
++                  "or you clear it.", r.machine, "warn")
++    if changed:
++        _save_registry()
+ 
+ 
+ def _pose(r):
+-    p = (r.mission or {}).get("robot_pose")
++    p = r.lost or (r.mission or {}).get("robot_pose")
+     return (p["x"], p["y"], p.get("yaw", 0.0)) if p else None
+ 
+ 
+ def _driving(r):
+     m = r.mission or {}
++    if r.lost:
++        return False
+     if m.get("state") == "RETURNING":
+         return True   # current_step still names the last step of the finished task ("dropping")
+     return m.get("state") in TRAVEL_STATES and (m.get("current_step") or "") in TRAVEL_STEPS
+@@ -771,6 +813,9 @@
+ 
+ 
+ def _map_of(r):
++    if r.lost:
++        # By name: its launcher may be off, and the map may be edited while it is away.
++        return (r.lost["map"], None) if r.lost.get("map") else None
+     st = r.info.get("stack") or {}
+     if not st.get("running") or st.get("mode") != "navigation":
+         return None
+@@ -1004,7 +1049,8 @@
+ def _traffic_tick():
+     now = time.monotonic()
+     with _L:
+-        bots = [r for r in _robots.values() if r.adopted and _may_drive(r) and _pose(r)]
++        _track_lost()
++        bots = [r for r in _robots.values() if r.adopted and (_may_drive(r) or r.lost) and _pose(r)]
+         for r in bots:
+             r.claim = _claim(r)
+             if _driving(r):
+@@ -1346,7 +1392,7 @@
+     pts = []
+     for p in peers:
+         pose = _pose(p)
+-        carrying = (p.mission or {}).get("carrying")
++        carrying = _carrying(p)
+         hl, hw = (0.625, 0.625) if carrying else (0.45, 0.42)
+         for (wx, wy) in _footprint_points(pose, hl, hw):
+             dx, dy = wx - me[0], wy - me[1]
+@@ -1769,14 +1815,18 @@
+         maps = {}
+         for r in fleet:
+             mp = _map_of(r)
+-            if mp:
++            if mp and not r.lost:
+                 maps.setdefault(mp, []).append(r)
+         if len(maps) > 1:
+             out.append({"tone": "caution", "robots": [r.machine for r in fleet],
+                         "text": "Robots run different maps (or different copies of one). Only robots on "
+                                 "the same map are kept apart; sync the map from the Maps tab."})
+         for r in fleet:
+-            if r.adopted and not r.online():
++            if r.lost:
++                out.append({"tone": "caution", "robots": [r.machine],
++                            "text": f"{r.label} dropped off the network. The others keep clear of where it was "
++                                    "last seen; clear it once the robot is no longer there."})
++            elif r.adopted and not r.online():
+                 out.append({"tone": "caution", "robots": [r.machine], "text": f"{r.label} is not answering."})
+             elif r.adopted and r.online() and not r.linked() and (r.info.get("stack") or {}).get("running"):
+                 out.append({"tone": "caution", "robots": [r.machine],
+@@ -1903,7 +1953,7 @@
+                     # adopted goes false with the link taken, so the supervisor
+                     # cannot relink the robot in between.
+                     link, r.link = r.link, None
+-                    r.adopted, r.hold, r.mission = False, None, None
++                    r.adopted, r.hold, r.mission, r.lost = False, None, None, None
+                     if action == "forget":
+                         _robots.pop(r.machine, None)
+                         _manual_hosts.difference_update({h for h, ip in known.items() if r.host in (ip, h.split(":")[0])})
+@@ -1912,6 +1962,16 @@
+                           "restart its stack.", r.machine, "warn")
+                 _save_registry()
+                 event(f"{r.label} removed from the fleet.", r.machine)
++                return self._json(200, {"ok": True})
++            if r and method == "POST" and action == "clear_obstacle":
++                with _L:
++                    if not r.lost:
++                        raise ApiError(409, f"{r.label} is not marked as an obstacle.")
++                    r.lost = r.mission = None   # no known position until it reports one
++                    r.beat_at = -math.inf
++                    _save_registry()
++                event(f"Operator cleared {r.label}'s last position; the others may drive there again.",
++                      r.machine, "warn")
+                 return self._json(200, {"ok": True})
+             if r and method == "POST" and action == "settings":
+                 body = self._body()
+@@ -2099,6 +2159,7 @@
+         # Deliberately no fleet_detach: robots that were driving under traffic
+         # control hold position until the manager is back, rather than carry
+         # on uncoordinated. Detach a robot from its own console to free it.
++        _save_registry(closing=True)
+         event("Fleet manager stopped; managed robots hold their drives until it returns.")
+ 
+ 
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/fleetClient.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/fleetClient.js
+@@ -55,6 +55,7 @@
+     adopt: (key) => call(`/robots/${enc(key)}/adopt`, { method: "POST" }),
+     release: (key) => call(`/robots/${enc(key)}/release`, { method: "POST" }),
+     forget: (key) => call(`/robots/${enc(key)}/forget`, { method: "POST" }),
++    clearObstacle: (key) => call(`/robots/${enc(key)}/clear_obstacle`, { method: "POST" }),
+     settings: (key, body) => call(`/robots/${enc(key)}/settings`, { method: "POST", body }),
+     launch: (key, map, target = "real") => call(`/robots/${enc(key)}/launch?map=${enc(map)}&target=${enc(target)}`, { method: "POST" }),
+     stopStack: (key) => call(`/robots/${enc(key)}/stop`, { method: "POST" }),
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/RobotInspector.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/RobotInspector.jsx
+@@ -214,6 +214,12 @@
+             Held by fleet traffic for <b>{robot.hold.by_label}</b> ({robot.hold.reason}), {since(robot.hold.since)}. It continues the same task once the way is clear.
+           </p>
+         )}
++        {robot.lost && (
++          <>
++            <p className="holdnote">The other robots keep clear of where {robot.label} was last seen ({since(robot.lost.since)} ago). That ends when it reconnects.</p>
++            <Button size="sm" variant="secondary" onClick={() => ask("clear-obstacle")}>Clear its position</Button>
++          </>
++        )}
+         {m.task && (
+           <div className="meter meter--labelled" aria-label={`${taskKind(m.task)} ${taskTitle(m.task)}`}>
+             <div className="meter__bar"><i style={{ transform: `scaleX(${m.progress || 0})` }} /></div>
+@@ -279,6 +285,15 @@
+         onConfirm={() => send({ action: "estop_release" })}
+       />
+       <ConfirmDialog
++        open={asking("clear-obstacle") && !!robot.lost}
++        onOpenChange={(o) => !o && setConfirm(null)}
++        title={`Is ${robot.label} really gone from there?`}
++        body={`The other robots will drive through the spot where ${robot.label} was last seen. If it is still standing there, they can run into it.`}
++        confirmLabel={`Clear ${robot.label}'s position`}
++        onConfirm={() => fleet.act((c) => c.clearObstacle(robot.key)).then(() => toast({ title: `${robot.label}'s last position is clear` }))
++          .catch((e) => toast({ title: "Not cleared", body: e.message, tone: "error" }))}
++      />
++      <ConfirmDialog
+         open={asking("deploy")}
+         onOpenChange={(o) => !o && setConfirm(null)}
+         tone="primary"

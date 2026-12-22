@@ -1,0 +1,81 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/map/MapView.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/map/MapView.jsx
+@@ -16,7 +16,7 @@
+ import { paintStroke, PAINT_VALUES } from "../../lib/edit";
+ import { RACK_SIDE, fmt } from "../../lib/geometry";
+ import { stateMeta } from "../../lib/mission";
+-import { IconButton, Button } from "../ui";
++import { IconButton, Button, ConfirmDialog } from "../ui";
+ import LayersMenu from "./LayersMenu";
+ import {
+   C, drawRaster, drawGrid, drawLaneNetwork, drawLaneDraft, drawPlan, drawDock, drawSite, drawPoints,
+@@ -423,14 +423,16 @@
+   };
+ 
+   const canSend = !offline && !editor && stackMode !== "mapping";
++  const [goTo, setGoTo] = useState(null);   // double-clicked point, waiting for the operator to confirm
++  const canDrive = canSend && missionState.state !== "ERROR";
+   const onDoubleClick = (e) => {
+     if (laneDraft) { placedAt.current = performance.now(); onFinishLane?.(); return; }
+     // An e-stopped or failed robot would only queue the drive and run it later.
+-    if (pick || !canSend || missionState.state === "ERROR") return;
++    if (pick || !canDrive) return;
+     // The second click of a pick or a lane's last point must not send the robot there.
+     if (performance.now() - placedAt.current < 1000) return;
+     const p = toWorld(e.clientX, e.clientY);
+-    sendCommand({ action: "navigate_to", x: p.x, y: p.y, yaw: 0, name: `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})` });
++    setGoTo({ x: p.x, y: p.y, name: `(${p.x.toFixed(1)}, ${p.y.toFixed(1)})` });
+   };
+ 
+   const onContextMenu = (e) => {
+@@ -575,6 +577,16 @@
+         <span className="map__scale"><i ref={scaleBarRef} /><span ref={scaleLabelRef} /></span>
+       </div>
+ 
++      <ConfirmDialog
++        open={!!goTo && canDrive}
++        onOpenChange={(open) => { if (!open) setGoTo(null); }}
++        title="Drive to this point?"
++        body={goTo ? `The robot drives to ${goTo.name}. Check that the way is clear.` : ""}
++        confirmLabel="Drive"
++        tone="primary"
++        onConfirm={() => { if (goTo) sendCommand({ action: "navigate_to", x: goTo.x, y: goTo.y, yaw: 0, name: goTo.name }); }}
++      />
++
+       {children}
+     </section>
+   );
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/SystemSheet.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/SystemSheet.jsx
+@@ -57,6 +57,7 @@
+   const [map, setMap] = useState("");
+   const [target, setTarget] = useState(prefs.target);
+   const [confirmStop, setConfirmStop] = useState(false);
++  const [confirmRestart, setConfirmRestart] = useState(false);
+ 
+   const chosenMap = usable.some((m) => m.name === map) ? map : (library.default && usable.some((m) => m.name === library.default) ? library.default : usable[0]?.name || "");
+   // Opening the sheet shows what is running; edits then describe the restart.
+@@ -187,7 +188,7 @@
+                     variant="primary"
+                     icon={running ? RotateCw : Play}
+                     disabled={!canLaunch || busy === "launch" || busy === "stop" || !status || status.stopping}
+-                    onClick={go}
++                    onClick={() => (running ? setConfirmRestart(true) : go())}
+                   >
+                     {busy === "launch" ? (same ? "Restarting…" : "Launching…")
+                       : status?.stopping ? "Stopping…"
+@@ -205,6 +206,14 @@
+           )}
+ 
+           <ConfirmDialog
++            open={confirmRestart}
++            onOpenChange={setConfirmRestart}
++            title="Restart the robot stack?"
++            body={`The robot stops, a running mission is cancelled and this screen disconnects for a moment.${status?.mode === "mapping" ? " Unsaved mapping progress is lost." : ""}`}
++            confirmLabel="Restart"
++            onConfirm={go}
++          />
++          <ConfirmDialog
+             open={confirmStop}
+             onOpenChange={setConfirmStop}
+             title="Stop the robot stack?"

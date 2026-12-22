@@ -1,0 +1,40 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -90,6 +90,7 @@
+ 
+ _lock = threading.Lock()
+ _maps_lock = threading.Lock()
++_rviz_lock = threading.Lock()   # two "open RViz" requests must not start two, one of them untracked
+ _proc = {"popen": None, "target": None, "mode": None, "map": None, "started": None, "stopping": False}
+ _rviz = {"popen": None, "error": None}
+ _last_exit = {"code": None, "at": None, "mode": None}
+@@ -308,6 +309,11 @@
+ 
+ 
+ def _start_rviz():
++    with _rviz_lock:
++        _start_rviz_locked()
++
++
++def _start_rviz_locked():
+     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+         _rviz["error"] = "This computer has no display. Run RViz on a laptop on the same network."
+         raise ApiError(409, _rviz["error"])
+@@ -324,11 +330,12 @@
+ 
+ 
+ def _stop_rviz():
+-    p = _rviz["popen"]
+-    _rviz["popen"] = None
+-    if p is not None and p.poll() is None:
+-        _kill_group(p, timeout=5)
+-        _log("RViz closed.")
++    with _rviz_lock:
++        p = _rviz["popen"]
++        _rviz["popen"] = None
++        if p is not None and p.poll() is None:
++            _kill_group(p, timeout=5)
++            _log("RViz closed.")
+ 
+ 
+ def _status():

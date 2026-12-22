@@ -1,0 +1,270 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useDrive.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useDrive.js
+@@ -1,4 +1,4 @@
+-import { useState, useEffect, useRef, useCallback } from "react";
++import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
+ import { TELEOP_LINEAR, TELEOP_ANGULAR } from "../lib/geometry";
+ 
+ const KEYS = ["q", "w", "e", "a", "s", "d"];
+@@ -17,10 +17,13 @@
+ /**
+  * Hold-to-drive, app-wide: W A S D work from any tab or layout (essential
+  * while mapping). Publishes at 10 Hz while held and one zero on release.
++ * `disabled` drops every held key; driving again needs a fresh press.
+  */
+ export function useDrive(sendCommand, disabled) {
+   const [held, setHeld] = useState(() => new Set());
+   const wasMoving = useRef(false);
++  const off = useRef(disabled);
++  off.current = disabled;
+ 
+   const publish = useCallback((keys) => {
+     let lx = 0, az = 0;
+@@ -33,7 +36,7 @@
+     wasMoving.current = !!moving;
+   }, [sendCommand]);
+ 
+-  const press = useCallback((k) => setHeld((p) => (p.has(k) ? p : new Set(p).add(k))), []);
++  const press = useCallback((k) => { if (!off.current) setHeld((p) => (p.has(k) ? p : new Set(p).add(k))); }, []);
+   const release = useCallback((k) => setHeld((p) => {
+     if (!p.has(k)) return p;
+     const n = new Set(p);
+@@ -44,9 +47,12 @@
+   useEffect(() => {
+     if (disabled) return undefined;
+     const down = (e) => {
+-      if (e.ctrlKey || e.metaKey || e.altKey || isTyping()) return;
++      // A shortcut can swallow the keyup (macOS never sends it while Cmd is down): stop driving.
++      if (e.ctrlKey || e.metaKey || e.altKey) { setHeld((p) => (p.size ? new Set() : p)); return; }
++      if (isTyping()) return;
+       const k = e.key.toLowerCase();
+-      if (KEYS.includes(k)) { e.preventDefault(); press(k); }
++      // Auto-repeat never starts a drive: a key still down after an e-stop or reconnect must be pressed again.
++      if (KEYS.includes(k)) { e.preventDefault(); if (!e.repeat) press(k); }
+     };
+     const up = (e) => {
+       const k = e.key.toLowerCase();
+@@ -76,5 +82,13 @@
+ 
+   useEffect(() => { if (disabled) setHeld(new Set()); }, [disabled]);
+ 
+-  return { held, press, release };
++  // Leaving the console while driving: send the zero here, in a layout effect,
++  // because the connection's own cleanup (a passive effect) closes the link next.
++  useLayoutEffect(() => () => {
++    if (!wasMoving.current) return;
++    wasMoving.current = false;
++    sendCommand({ action: "teleop", lx: 0, ly: 0, az: 0 });
++  }, [sendCommand]);
++
++  return { held, press, release, disabled };
+ }
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/RobotPanel.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/RobotPanel.jsx
+@@ -16,6 +16,15 @@
+ /** On-screen hold-to-drive buttons; keyboard driving lives in useDrive (app-wide). */
+ function DrivePad({ drive, disabled }) {
+   const { held, press, release } = drive;
++  // Keys this pad holds down. If it goes away while pressed (a second finger
++  // switches the tab), no pointerup reaches it, so it lets go of them itself.
++  const mine = useRef(new Set());
++  const down = (k) => { mine.current.add(k); press(k); };
++  const up = (k) => { mine.current.delete(k); release(k); };
++  useEffect(() => {
++    const keys = mine.current;
++    return () => { keys.forEach(release); keys.clear(); };
++  }, [release]);
+   return (
+     <div className="pad" role="group" aria-label="Drive">
+       {PAD.map(({ k, icon: Icon, label, col, row }) => {
+@@ -29,12 +38,13 @@
+             aria-label={`${label} (hold ${k.toUpperCase()})`}
+             aria-pressed={on}
+             disabled={disabled}
+-            onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); press(k); }}
+-            onPointerUp={() => release(k)}
+-            onPointerCancel={() => release(k)}
+-            onLostPointerCapture={() => release(k)}
+-            onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); press(k); } }}
+-            onKeyUp={(e) => { if (e.key === " " || e.key === "Enter") release(k); }}
++            onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); down(k); }}
++            onPointerUp={() => up(k)}
++            onPointerCancel={() => up(k)}
++            onLostPointerCapture={() => up(k)}
++            onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (!e.repeat) down(k); } }}
++            onKeyUp={(e) => { if (e.key === " " || e.key === "Enter") up(k); }}
++            onBlur={() => up(k)}
+             onContextMenu={(e) => e.preventDefault()}
+           >
+             <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
+@@ -66,8 +76,10 @@
+   );
+ }
+ 
+-function RobotPanel({ missionState, sendCommand, disabled, drive }) {
++function RobotPanel({ missionState, sendCommand, disabled, drive, estopped }) {
+   const meta = missionMeta(missionState);
++  // The mission owns the lift while it drives, and nothing may move in an e-stop.
++  const liftOff = disabled || estopped || meta.tone === "live";
+   const task = missionState.current_task;
+   const pose = missionState.robot_pose;
+   const [speed, setSpeed] = useState(num(missionState.speed, 0.4));
+@@ -135,10 +147,10 @@
+           <h2>Manual drive</h2>
+           <span className="count">Hold W A S D</span>
+         </div>
+-        <DrivePad drive={drive} disabled={disabled} />
++        <DrivePad drive={drive} disabled={disabled || drive.disabled} />
+         <div className="lift">
+-          <Button size="sm" icon={ChevronsUp} disabled={disabled} onClick={() => sendCommand({ action: "lift", height: 1.0 })}>Lift up</Button>
+-          <Button size="sm" icon={ChevronsDown} disabled={disabled} onClick={() => sendCommand({ action: "lift", height: 0.0 })}>Lift down</Button>
++          <Button size="sm" icon={ChevronsUp} disabled={liftOff} onClick={() => sendCommand({ action: "lift", height: 1.0 })}>Lift up</Button>
++          <Button size="sm" icon={ChevronsDown} disabled={liftOff} onClick={() => sendCommand({ action: "lift", height: 0.0 })}>Lift down</Button>
+         </div>
+         <div className="speed">
+           <div className="speed__head">
+@@ -149,6 +161,7 @@
+             aria-label="Max speed"
+             min={0.1} max={1} step={0.05}
+             value={speed}
++            disabled={disabled}
+             onValueChange={(v) => { editingSpeed.current = true; setSpeed(v); }}
+             onValueCommit={(v) => { editingSpeed.current = false; if (!disabled) sendCommand({ action: "set_speed", speed: v }); }}
+           />
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/ui/index.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/ui/index.jsx
+@@ -97,10 +97,11 @@
+ }
+ 
+ /* ── Slider ─────────────────────────────────────────────────────────── */
+-export function Slider({ value, onValueChange, onValueCommit, min, max, step, "aria-label": ariaLabel }) {
++export function Slider({ value, onValueChange, onValueCommit, min, max, step, disabled, "aria-label": ariaLabel }) {
+   return (
+     <RSlider.Root
+       className="slider"
++      disabled={disabled}
+       value={[value]}
+       min={min}
+       max={max}
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/TopBar.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/TopBar.jsx
+@@ -1,8 +1,9 @@
+-import { useState, memo } from "react";
++import { useEffect, useState, memo } from "react";
+ import { Play, Pause, Square, House, OctagonX, Server, ChevronRight, ChevronDown, FlaskConical, X, ShieldCheck, Boxes, Bot, Monitor } from "lucide-react";
+ import { Button, Tip, ConfirmDialog, Sun, Menu, MenuTrigger, MenuContent, MenuItem, MenuLabel, MenuSeparator } from "./ui";
+ import { missionMeta, isTaskFault } from "../lib/mission";
+ import { cx } from "../lib/cx";
++import { useToast } from "../lib/toast";
+ import { StackLamp } from "./StatusBar";
+ import ThemeSwitch from "./ThemeSwitch";
+ 
+@@ -121,8 +122,21 @@
+   );
+ }
+ 
+-function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPreview, compact, stack, stackMode, onOpenSystem, workspace, onWorkspace, consoleLabel, robots, currentHost, onPickRobot, fleetLink }) {
++function TopBar({ missionState, mode, status, online, url, sendCommand, onExitPreview, compact, stack, stackMode, onOpenSystem, workspace, onWorkspace, consoleLabel, robots, currentHost, onPickRobot, fleetLink, estopped }) {
+   const [releaseOpen, setReleaseOpen] = useState(false);
++  const toast = useToast();
++  // An e-stop counts only once the robot reports it. If it doesn't (dead link,
++  // mission manager down), say so: the button on the robot is the way left.
++  const [asked, setAsked] = useState(false);
++  useEffect(() => {
++    if (!asked) return undefined;
++    if (estopped) { setAsked(false); return undefined; }
++    const t = setTimeout(() => {
++      setAsked(false);
++      toast({ title: "The robot didn't confirm the E-stop", body: "Press the E-stop button on the robot.", tone: "error", duration: 10000 });
++    }, 1500);
++    return () => clearTimeout(t);
++  }, [asked, estopped, toast]);
+   const state = missionState.state;
+   const meta = missionMeta(missionState);
+   const taskFault = isTaskFault(missionState);
+@@ -137,7 +151,7 @@
+     { key: "start", label: "Start mission", icon: Play, variant: "primary", disabled: !navOk || state !== "IDLE", onClick: () => sendCommand({ action: "start" }) },
+     { key: "pause", label: paused ? "Resume" : "Pause", icon: paused ? Play : Pause, disabled: !navOk || state === "IDLE" || state === "ERROR", onClick: () => sendCommand({ action: paused ? "resume" : "pause" }) },
+     { key: "stop", label: "Stop", icon: Square, disabled: !navOk || state === "IDLE", onClick: () => sendCommand({ action: "stop" }) },
+-    { key: "dock", label: "Return to dock", icon: House, disabled: !navOk, onClick: () => sendCommand({ action: "return_to_dock" }) },
++    { key: "dock", label: "Return to dock", icon: House, disabled: !navOk || state === "ERROR", onClick: () => sendCommand({ action: "return_to_dock" }) },
+   ];
+ 
+   return (
+@@ -186,7 +200,7 @@
+ 
+       <Tip label={usable ? "Emergency stop: halts all motion immediately" : "Connect to the robot first"} side="bottom">
+         <span className="tipwrap">
+-          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => sendCommand({ action: "estop" })}>
++          <Button className="estop" variant="danger" icon={OctagonX} disabled={!usable} onClick={() => { sendCommand({ action: "estop" }); setAsked(true); }}>
+             E-stop
+           </Button>
+         </span>
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/App.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/App.jsx
+@@ -8,6 +8,7 @@
+ import { useDrive } from "./hooks/useDrive";
+ import { useStackPrefs } from "./lib/stackPrefs";
+ import { connectLane } from "./lib/lanes";
++import { isTaskFault } from "./lib/mission";
+ import TopBar from "./components/TopBar";
+ import MapView from "./components/map/MapView";
+ import TasksPanel from "./components/TasksPanel";
+@@ -64,7 +65,9 @@
+   lanesRef.current = m.missionState.locations.lanes;
+ 
+   const { sendCommand } = m;
+-  const drive = useDrive(sendCommand, disabled || !!editor);
++  // Latched e-stop (a failed task is not one: the robot may be driven clear).
++  const estopped = !!m.missionState.estop || (m.missionState.state === "ERROR" && !isTaskFault(m.missionState));
++  const drive = useDrive(sendCommand, disabled || !!editor || estopped);
+ 
+   const revealMap = useCallback(() => {
+     if (layout === "narrow") mapRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+@@ -138,7 +141,7 @@
+     ),
+   };
+   const maps = { id: "maps", label: "Maps", render: () => <MapsPanel stack={m.stack} prefs={prefs} onEdit={editMap} editing={editor?.name} /> };
+-  const robot = { id: "robot", label: "Robot", render: () => <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} /> };
++  const robot = { id: "robot", label: "Robot", render: () => <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} /> };
+   const log = { id: "log", label: "Log", render: () => <EventLog entries={m.feedbackLog} collapsible={false} /> };
+ 
+   const leftTabs = layout === "wide" ? [tasks, locations, maps] : layout === "medium" ? [tasks, locations, maps, robot] : [tasks, locations, maps, robot, log];
+@@ -215,6 +218,7 @@
+         currentHost={target?.host}
+         onPickRobot={onPickRobot}
+         fleetLink={fleetLink}
++        estopped={estopped}
+       />
+       {layout === "narrow" ? (
+         <>
+@@ -234,7 +238,7 @@
+           </main>
+           {layout === "wide" && (
+             <aside className="rail rail--right" aria-label="Robot">
+-              <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} />
++              <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} />
+             </aside>
+           )}
+         </>
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/styles/hmi.css
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/styles/hmi.css
+@@ -301,3 +301,18 @@
+ :root[data-theme="dark"] .pad__key { box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.45); }
+ :root[data-theme="dark"] ::selection { background: rgba(255, 255, 255, 0.24); color: #fff; }
+ :root[data-theme="dark"] .pill--btn:hover { background: #45330f; }
++
++/* The e-stop stays clickable while a dialog, sheet or menu is open: it sits above
++   their overlay, and sheets open below the top bar instead of over it. */
++.estop { position: relative; z-index: 75; pointer-events: auto; }
++.estop:disabled { pointer-events: none; }
++.sheetpanel { top: var(--topbar); }
++/* Phone: the sticky top bar is its own layer, so the whole bar rises over a dialog. */
++body:has(.dialog__overlay) .app[data-layout="narrow"] .topbar,
++body:has(.sheet-overlay) .app[data-layout="narrow"] .topbar { z-index: 72; }
++/* With a sheet open it shrinks to one row, brand and e-stop, and the sheet starts under it. */
++body:has(.sheet-overlay) .app[data-layout="narrow"] .topbar { height: var(--topbar); flex-wrap: nowrap; }
++body:has(.sheet-overlay) .app[data-layout="narrow"] .topbar::after,
++body:has(.sheet-overlay) .app[data-layout="narrow"] .topbar > :not(.topbar__brand):not(.tipwrap) { display: none; }
++.slider[data-disabled] { opacity: 0.42; cursor: not-allowed; }
++.slider[data-disabled] .slider__thumb { cursor: not-allowed; }

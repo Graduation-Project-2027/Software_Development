@@ -1,0 +1,110 @@
+--- /dev/null
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/PartBoundary.jsx
+@@ -0,0 +1,26 @@
++import { Component } from "react";
++import { Button } from "./ui";
++
++/**
++ * Contains a crash (bad data, no WebGL) in one part of the screen, so the top
++ * bar and its E-stop stay up. The app-wide ErrorBoundary replaces everything.
++ */
++export default class PartBoundary extends Component {
++  state = { error: null };
++  static getDerivedStateFromError(error) { return { error }; }
++  componentDidCatch(error, info) { console.error("[LEVERAGE]", error, info.componentStack); }
++  render() {
++    const { name, className = "panel", children } = this.props;
++    if (!this.state.error) return children;
++    return (
++      <div className={className} role="alert">
++        <h2 className="notice__title">{name} hit an error</h2>
++        <p>{String(this.state.error)}</p>
++        <p>The rest of the screen still works, the E-stop included. If trying again doesn’t help, reload the page.</p>
++        <div className="notice__actions">
++          <Button variant="secondary" onClick={() => this.setState({ error: null })}>Try again</Button>
++        </div>
++      </div>
++    );
++  }
++}
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/App.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/App.jsx
+@@ -3,6 +3,7 @@
+ import { useMission, useMediaQuery, readPreviewFlag, writePreviewFlag } from "./hooks/useMission";
+ import { useFleet } from "./hooks/useFleet";
+ import PanelTabs from "./components/PanelTabs";
++import PartBoundary from "./components/PartBoundary";
+ import FleetShell from "./components/fleet/FleetShell";
+ import { useMapEditor } from "./hooks/useStack";
+ import { useDrive } from "./hooks/useDrive";
+@@ -148,6 +149,7 @@
+ 
+   const map = (
+     <div className="stage__map" ref={mapRef}>
++      <PartBoundary name="The map" className="notice">
+       <MapView
+         missionState={ms}
+         plan={m.plan}
+@@ -193,6 +195,7 @@
+           </>
+         )}
+       </MapView>
++      </PartBoundary>
+     </div>
+   );
+ 
+@@ -238,7 +241,9 @@
+           </main>
+           {layout === "wide" && (
+             <aside className="rail rail--right" aria-label="Robot">
+-              <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} />
++              <PartBoundary name="The robot panel">
++                <RobotPanel missionState={ms} sendCommand={sendCommand} disabled={disabled} drive={drive} estopped={estopped} />
++              </PartBoundary>
+             </aside>
+           )}
+         </>
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/PanelTabs.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/PanelTabs.jsx
+@@ -1,5 +1,6 @@
+ import { Tabs } from "radix-ui";
+ import { AnimatePresence, motion } from "motion/react";
++import PartBoundary from "./PartBoundary";
+ 
+ export default function PanelTabs({ tabs, value, onValueChange, label }) {
+   const current = tabs.some((t) => t.id === value) ? value : tabs[0].id;
+@@ -23,7 +24,7 @@
+           transition={{ duration: 0.12 }}
+         >
+           <Tabs.Content value={current} forceMount className="tabs__content">
+-            {tabs.find((t) => t.id === current).render()}
++            <PartBoundary name="This panel">{tabs.find((t) => t.id === current).render()}</PartBoundary>
+           </Tabs.Content>
+         </motion.div>
+       </AnimatePresence>
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetShell.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetShell.jsx
+@@ -3,6 +3,7 @@
+ import { Box, Grid2x2, Route, Spline, Tag, Waypoints, FlaskConical, RefreshCw, Download, TriangleAlert, House, PencilLine } from "lucide-react";
+ import { Button, IconButton, Segmented } from "../ui";
+ import PanelTabs from "../PanelTabs";
++import PartBoundary from "../PartBoundary";
+ import EventLog from "../EventLog";
+ import FleetTopBar from "./FleetTopBar";
+ import { FleetStatusBar } from "../StatusBar";
+@@ -412,6 +413,7 @@
+ 
+   const stage = (
+     <div className="stage__map scene3d" ref={stageRef}>
++      <PartBoundary name="The 3D floor" className="notice">
+       <Suspense fallback={<div className="scene3d__loading" role="status">Loading the 3D floor…</div>}>
+       <FleetScene
+         grid={editor ? editor.grid : fleet.floor.grid}
+@@ -440,6 +442,7 @@
+         layers={layers}
+       />
+       </Suspense>
++      </PartBoundary>
+       <div className="scene3d__tools">
+         <div className="scene3d__view">
+           <Segmented size="sm" value={view} onValueChange={(v) => !draft && !editor && setView(v)} aria-label="Camera"

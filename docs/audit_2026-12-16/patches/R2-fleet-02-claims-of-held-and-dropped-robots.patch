@@ -1,0 +1,89 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -242,6 +242,7 @@
+         self.log = deque(maxlen=60)
+         self.maps = []            # robot's map list (with fingerprints)
+         self.maps_at = 0.0
++        self.beat_at = -math.inf  # last heartbeat sent: it may drive for HEARTBEAT_TTL after it
+         self.hold = None          # {"by": key, "reason": str, "since": t}
+         self.clear_since = None
+         self.claim = []
+@@ -587,6 +588,8 @@
+ 
+ def _driving(r):
+     m = r.mission or {}
++    if m.get("state") == "RETURNING":
++        return True   # current_step still names the last step of the finished task ("dropping")
+     return m.get("state") in TRAVEL_STATES and (m.get("current_step") or "") in TRAVEL_STEPS
+ 
+ 
+@@ -596,7 +599,10 @@
+     if not pose:
+         return []
+     pts = [(pose[0], pose[1])]
+-    plan = r.plan if (_driving(r) and time.time() - getattr(r, "plan_at", 0) < 2.0) else []
++    # A held robot's goal is cancelled, so no new plan comes. It still claims the path it will
++    # take, or its hold would lift after 2 s with the other robot still on its way.
++    fresh = r.hold or time.time() - getattr(r, "plan_at", 0) < 2.0
++    plan = r.plan if (_driving(r) and fresh) else []
+     if len(plan) < 2:
+         return pts
+     speed = float((r.mission or {}).get("speed") or 0.4)
+@@ -681,6 +687,20 @@
+         return None
+     fp = next((m.get("fingerprint") for m in r.maps if m.get("name") == st.get("map")), None)
+     return (st.get("map"), fp)
++
++
++def _same_map(a, b):
++    """May the two robots' coordinates be compared? A map whose fingerprint has not been read
++    yet (just linked, launcher slow) counts as the same copy: better a hold too many."""
++    ma, mb = _map_of(a), _map_of(b)
++    if ma and mb and ma[0] == mb[0] and None in (ma[1], mb[1]):
++        return True
++    return ma == mb
++
++
++def _may_drive(r):
++    """Linked, or dropped off so recently that its lease still lets it drive."""
++    return r.linked() or time.monotonic() - r.beat_at < HEARTBEAT_TTL + 1.0
+ 
+ 
+ def _lane_graph(lanes, merge=0.5):
+@@ -861,7 +881,7 @@
+ def _traffic_tick():
+     now = time.time()
+     with _L:
+-        bots = [r for r in _robots.values() if r.adopted and r.linked() and _pose(r)]
++        bots = [r for r in _robots.values() if r.adopted and _may_drive(r) and _pose(r)]
+         for r in bots:
+             r.claim = _claim(r)
+             if _driving(r):
+@@ -916,7 +936,7 @@
+ 
+         for i, a in enumerate(bots):
+             for b in bots[i + 1:]:
+-                if _map_of(a) != _map_of(b):
++                if not _same_map(a, b):
+                     continue
+                 reach = _radius(a) + _radius(b) + CLEARANCE
+                 gap = _gap(a.claim, b.claim, bay, _radius(a), _radius(b))
+@@ -1084,11 +1104,13 @@
+         _traffic.update(conflicts=conflicts, updated=now)
+         # Built under the lock (a release or forget may clear a robot at any time), sent
+         # without it, every heartbeat before the larger peer clouds.
+-        out = [(r.link, _heartbeat(r),
+-                _peers_msg(r, [b for b in bots if b is not r and _map_of(b) == _map_of(r)])) for r in bots]
+-    for link, beat, _ in out:
+-        link.command(beat)
+-    for link, _, peers in out:
++        out = [(r, r.link, _heartbeat(r),
++                _peers_msg(r, [b for b in bots if b is not r and _same_map(b, r)]))
++               for r in bots if r.linked()]
++    for r, link, beat, _ in out:
++        if link.command(beat):
++            r.beat_at = time.monotonic()
++    for _, link, _, peers in out:
+         link.publish("/fleet/peers", peers)
+ 
+ 

@@ -1,0 +1,121 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -60,7 +60,7 @@
+ from tf2_ros import Buffer, TransformListener
+ 
+ from amr_mission_control import indication
+-from amr_mission_control.command_values import BadCommand, number
++from amr_mission_control.command_values import BadCommand, number, site
+ 
+ 
+ def _quaternion_to_yaw(x, y, z, w):
+@@ -622,7 +622,13 @@
+         # Source must be OCCUPIED (something to pick up) and destination
+         # must be FREE (room for a rack).  Reject otherwise so the user
+         # doesn't queue physically impossible tasks.
+-        if cmd.get("type", "transport") == "transport":
++        task_type = cmd.get("type", "transport")
++        if task_type not in ("transport", "navigate"):
++            raise BadCommand(f"unknown task type {task_type!r}")
++        ends = {k: site(cmd[k], f"'{k}'") for k in ("from", "to") if cmd.get(k)}
++        if task_type == "navigate" and "to" not in ends:
++            raise BadCommand("a navigate task needs 'to'")
++        if task_type == "transport":
+             src_id = (cmd.get("from") or {}).get("id")
+             dst_id = (cmd.get("to") or {}).get("id")
+             src_state = self._get_location_state(src_id)
+@@ -641,12 +647,12 @@
+ 
+         task = {
+             "id": cmd.get("id", str(uuid.uuid4())[:8]),
+-            "type": cmd.get("type", "transport"),  # transport | navigate
++            "type": task_type,  # transport | navigate
+             "rack_id": cmd.get("rack_id", ""),
+             "from_name": cmd.get("from_name", ""),
+             "to_name": cmd.get("to_name", ""),
+-            "from": cmd.get("from", {}),
+-            "to": cmd.get("to", {}),
++            "from": ends.get("from", {}),
++            "to": ends.get("to", {}),
+             "status": "queued",
+         }
+         with self._lock:
+@@ -905,6 +911,7 @@
+                         prev_state[loc["id"]] = loc.get("state")
+ 
+         def restore_state(items, default):
++            items = [site(it, "a location") for it in items]
+             for it in items:
+                 if "state" not in it:
+                     it["state"] = prev_state.get(it.get("id"), default)
+@@ -919,14 +926,15 @@
+         self._publish_rack_obstacles()
+ 
+     def _handle_update_dock(self, cmd):
++        dock = site(cmd, "the dock")
+         self._locations["dock"] = {
+-            "x": cmd.get("x", 0.0),
+-            "y": cmd.get("y", 0.0),
+-            "yaw": cmd.get("yaw", 0.0),
++            "x": dock["x"],
++            "y": dock["y"],
++            "yaw": dock["yaw"],
+             "name": cmd.get("name", "Dock"),
+         }
+         self._save_locations()
+-        self._log(f"Dock updated to ({cmd.get('x')}, {cmd.get('y')})")
++        self._log(f"Dock updated to ({dock['x']:.2f}, {dock['y']:.2f})")
+ 
+     def _handle_update_lanes(self, cmd):
+         """Replace the lane set with the GUI's authoritative copy.
+@@ -938,7 +946,7 @@
+         cleaned = []
+         for lane in lanes_in:
+             pts = [
+-                {"x": float(p["x"]), "y": float(p["y"])}
++                {"x": number(p, "x"), "y": number(p, "y")}
+                 for p in lane.get("points", [])
+                 if "x" in p and "y" in p
+             ]
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/command_values.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/command_values.py
+@@ -29,3 +29,21 @@
+     if hi is not None:
+         value = min(hi, value)
+     return value
++
++
++def site(obj, what):
++    """A GUI location {x, y, yaw?, ...} as a copy with x, y, yaw finite floats.
++
++    Racks, drop zones, the dock and task ends go into rack obstacles, Nav2 goals and the
++    closed-loop drives; a NaN there would become a NaN wheel speed. A missing or null yaw is 0.
++    """
++    if not isinstance(obj, dict):
++        raise BadCommand(f"{what} must be an object")
++    out = dict(obj)
++    try:
++        out["x"] = number(obj, "x")
++        out["y"] = number(obj, "y")
++        out["yaw"] = number(obj, "yaw", 0.0) if obj.get("yaw") is not None else 0.0
++    except BadCommand as e:
++        raise BadCommand(f"{what}: {e}") from None
++    return out
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_command_values.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_command_values.py
+@@ -25,3 +25,15 @@
+ def test_missing_without_default():
+     with pytest.raises(BadCommand):
+         number({}, "x")
++
++
++def test_site_copies_and_checks():
++    from command_values import site
++    src = {"id": "r1", "x": "1.5", "y": 2, "name": "R1"}
++    out = site(src, "rack")
++    assert out == {"id": "r1", "x": 1.5, "y": 2.0, "yaw": 0.0, "name": "R1"}
++    assert src["x"] == "1.5"                       # input left alone
++    assert site({"x": 0, "y": 0, "yaw": None}, "dock")["yaw"] == 0.0
++    for bad in ({"x": float("nan"), "y": 0}, {"y": 0}, {"x": 0, "y": 0, "yaw": "inf"}, [1, 2], None):
++        with pytest.raises(BadCommand):
++            site(bad, "rack")

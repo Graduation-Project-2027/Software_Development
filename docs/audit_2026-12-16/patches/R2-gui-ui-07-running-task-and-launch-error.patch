@@ -1,0 +1,68 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/TasksPanel.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/TasksPanel.jsx
+@@ -2,7 +2,7 @@
+ import { Reorder, AnimatePresence, motion, useDragControls } from "motion/react";
+ import { GripVertical, X, Plus, ArrowRight, Repeat2, Navigation } from "lucide-react";
+ import { Button, IconButton, Select, Segmented, Sun } from "./ui";
+-import { allSites, siteState, taskSteps, taskTitle, taskKind } from "../lib/mission";
++import { allSites, siteState, stateMeta, taskSteps, taskTitle, taskKind } from "../lib/mission";
+ import { cx } from "../lib/cx";
+ 
+ const ease = [0.22, 1, 0.36, 1];
+@@ -98,7 +98,7 @@
+   );
+ }
+ 
+-function QueueItem({ task, index, active, step, progress, onRemove, dragDisabled, onDragEnd }) {
++function QueueItem({ task, index, active, locked, step, progress, onRemove, dragDisabled, onDragEnd }) {
+   const controls = useDragControls();
+   const [arm, setArm] = useState(false);
+   useEffect(() => {
+@@ -136,12 +136,12 @@
+           <span className="qitem__title">{taskTitle(task)}</span>
+           <span className="qitem__sub">{active && stepLabel ? stepLabel : taskKind(task)}</span>
+         </div>
+-        {arm ? (
++        {arm && !locked ? (
+           <Button size="sm" variant="danger-quiet" className="qitem__confirm" onClick={() => onRemove(task.id)} autoFocus>
+             Remove
+           </Button>
+         ) : (
+-          <IconButton label="Remove task" icon={X} variant="ghost" size="sm" className="qitem__remove" onClick={() => setArm(true)} />
++          <IconButton label={locked ? "Running: stop the mission first" : "Remove task"} icon={X} variant="ghost" size="sm" className="qitem__remove" disabled={locked} onClick={() => setArm(true)} />
+         )}
+       </div>
+       {active && (
+@@ -205,6 +205,8 @@
+                 task={byId[id]}
+                 index={i}
+                 active={id === currentId}
++                // Removing the running task only hides it: the robot would keep driving it.
++                locked={id === currentId && stateMeta(missionState.state).tone === "live"}
+                 step={missionState.current_step}
+                 progress={missionState.progress || 0}
+                 dragDisabled={id === currentId || disabled}
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/ConnectionNotice.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/ConnectionNotice.jsx
+@@ -2,6 +2,7 @@
+ import { motion } from "motion/react";
+ import { RefreshCw, FlaskConical, Navigation, Radar, Server } from "lucide-react";
+ import { Button } from "./ui";
++import { useToast } from "../lib/toast";
+ 
+ function useCountdown(at) {
+   const [now, setNow] = useState(Date.now());
+@@ -15,10 +16,12 @@
+ 
+ /** Shown over the map while there is no robot to talk to, with the next step. */
+ export default function ConnectionNotice({ mode, status, url, retryAt, onRetry, onPreview, stack, prefs, onOpenSystem }) {
++  const toast = useToast();
+   const secs = useCountdown(retryAt);
+   const s = stack.status;
+   const preview = mode === "preview";
+-  const launch = (opts) => stack.launch({ target: prefs.target, rviz: prefs.rviz, ...opts }).catch(() => onOpenSystem());
++  const launch = (opts) => stack.launch({ target: prefs.target, rviz: prefs.rviz, ...opts })
++    .catch((e) => { toast({ title: "The stack didn't start", body: e.message, tone: "error" }); onOpenSystem(); });
+   const defaultMap = s?.default_map;
+ 
+   let title, body, actions;

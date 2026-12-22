@@ -1,0 +1,238 @@
+--- a/Hoverboard_Firmware/README.md
++++ b/Hoverboard_Firmware/README.md
+@@ -41,13 +41,13 @@
+ ---
+ ## Hardware
+  
+-![mainboard_pinout](/docs/pictures/mainboard_pinout.png)
++![mainboard_pinout](docs/pictures/mainboard_pinout.png)
+ 
+ The original Hardware supports two 4-pin cables that originally were connected to the two sideboards. They break out GND, 12/15V and USART2&3 of the Hoverboard mainboard. Both USART2&3 support UART, PWM, PPM, and iBUS input. Additionally, the USART2 can be used as 12bit ADC, while USART3 can be used for I2C. Note that while USART3 (right sideboard cable) is 5V tolerant, USART2 (left sideboard cable) is **not** 5V tolerant.
+ 
+-Typically, the mainboard brain is an [STM32F103RCT6](/docs/literature/[10]_STM32F103xC_datasheet.pdf), however some mainboards feature a [GD32F103RCT6](/docs/literature/[11]_GD32F103xx-Datasheet-Rev-2.7.pdf) which is also supported by this firmware.
++Typically, the mainboard brain is an [STM32F103RCT6](docs/literature/[10]_STM32F103xC_datasheet.pdf), however some mainboards feature a [GD32F103RCT6](docs/literature/[11]_GD32F103xx-Datasheet-Rev-2.7.pdf) which is also supported by this firmware.
+ 
+-For the reverse-engineered schematics of the mainboard, see [20150722_hoverboard_sch.pdf](/docs/20150722_hoverboard_sch.pdf)
++For the reverse-engineered schematics of the mainboard, see [20150722_hoverboard_sch.pdf](docs/20150722_hoverboard_sch.pdf)
+ 
+  
+ ---
+@@ -83,7 +83,7 @@
+  - The Field Weakening is a linear interpolation from 0 to FIELD_WEAK_MAX or PHASE_ADV_MAX (depeding if FOC or SIN is selected, respectively)
+  - The Field Weakening starts engaging at FIELD_WEAK_LO and reaches the maximum value at FIELD_WEAK_HI
+  - The figure below shows different possible calibrations for Field Weakening / Phase Advance
+- ![Field Weakening](/docs/pictures/FieldWeakening.png)
++ ![Field Weakening](docs/pictures/FieldWeakening.png)
+  
+  ⚠️ If you re-calibrate the Field Weakening please take all the safety measures! The motors can spin very fast!
+  Power consumption will be highly increase and you can trigger the overvoltage protection of your BMS ⚠️
+@@ -106,8 +106,8 @@
+ ## Example Variants
+ 
+ - **VARIANT_ADC**: The motors are controlled by two potentiometers connected to the Left sensor cable (long wired)
+-- **VARIANT_USART**: The motors are controlled via serial protocol (e.g. on USART3 right sensor cable, the short wired cable). The commands can be sent from an Arduino. Check out the [hoverserial.ino](/Arduino/hoverserial) as an example sketch.
+-- **VARIANT_CAN**: Differential drive AMR over CAN bus (on-chip bxCAN + external CAN transceiver, e.g. TJA1050, on PB8/PB9 or PA11/PA12). Both motors in speed mode with per-wheel rpm commands, hall-sensor odometry ticks, wheel speeds, motor currents, battery, temperature, status/heartbeat and an e-stop frame. Settings and frame layout: CAN SETTINGS section of [config.h](/Inc/config.h); machine-readable description for the host: [docs/hoverboard_can.dbc](/docs/hoverboard_can.dbc).
++- **VARIANT_USART**: The motors are controlled via serial protocol (e.g. on USART3 right sensor cable, the short wired cable). The commands can be sent from an Arduino. Check out the [hoverserial.ino](Arduino/hoverserial) as an example sketch.
++- **VARIANT_CAN**: Differential drive AMR over CAN bus (on-chip bxCAN + external CAN transceiver, e.g. TJA1050, on PB8/PB9 or PA11/PA12). Both motors in speed mode with per-wheel rpm commands, hall-sensor odometry ticks, wheel speeds, motor currents, battery, temperature, status/heartbeat and an e-stop frame. Settings and frame layout: CAN SETTINGS section of [config.h](Inc/config.h); machine-readable description for the host: [docs/hoverboard_can.dbc](docs/hoverboard_can.dbc).
+ - **VARIANT_NUNCHUK**: Wii Nunchuk offers one hand control for throttle, braking and steering. This was one of the first input device used for electric armchairs or bottle crates.
+ - **VARIANT_PPM**: RC remote control with PPM Sum signal.
+ - **VARIANT_PWM**: RC remote control with PWM signal.
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -392,18 +392,13 @@
+ 
+         # Inflation radius profiles.  We use three values:
+         #   - normal: default safe inflation for general navigation
+-        #   - pickup: medium inflation during empty-footprint approach.
+-        #             Higher than carrying so the planner pulls paths to
+-        #             the centerline of rack rows (avoids clipping legs).
+-        #   - carrying: low inflation so the larger carrying footprint can
+-        #               still find paths through the warehouse.
++        #   - pickup: the approach to a rack with the empty footprint.
++        #   - carrying: with a rack on top.
++        # Each must reach past the footprint's half diagonal, or Nav2 skips the
++        # footprint check near walls (see mission_manager.yaml).
+         self.p_inflation_normal   = g("inflation_radius_normal", 0.55).double_value
+-        # Low during the pickup approach: dock_servo (not Nav2) does the
+-        # precise under-rack drive, so Nav2 must NOT be repelled by the rack
+-        # legs its own lidar sees — otherwise it "fears" the staging point and
+-        # creeps/stalls at the rack mouth.
+-        self.p_inflation_pickup   = g("inflation_radius_pickup", 0.25).double_value
+-        self.p_inflation_carrying = g("inflation_radius_carrying", 0.25).double_value
++        self.p_inflation_pickup   = g("inflation_radius_pickup", 0.55).double_value
++        self.p_inflation_carrying = g("inflation_radius_carrying", 0.80).double_value
+ 
+         # ── Closed-loop docking controller ───────────────────────────
+         # Robot half-extents (used to size staging so the footprint stops
+@@ -832,8 +827,12 @@
+ 
+     def _safety_cb(self, msg: SafetyStatus):
+         was_active = self._safety is not None and self._safety.online and self._safety.estop_active
++        relay_fault = self._safety is not None and self._safety.relay_fault
+         self._safety = msg
+         self._safety_time = time.monotonic()
++        if msg.online and msg.relay_fault and not relay_fault:
++            self._log("E-STOP RELAY FAULT: the e-stop can only brake, not cut the motor power. "
++                      "Pull the battery plug and check the relay.")
+         if not msg.online:
+             return
+         if msg.estop_active and not was_active and not self._estop_latched:
+@@ -903,7 +902,17 @@
+                                 if f.result() is not None
+                                 else "Hardware e-stop call failed."))
+ 
++    def _refuse_in_error(self, what):
++        """After an e-stop or a failed task a new drive must not wait in the queue: it would start by
++        itself later, when somebody has long forgotten it."""
++        if self._state != MissionState.ERROR:
++            return False
++        self._log(f"{what} refused: release the e-stop or clear the fault first.")
++        return True
++
+     def _handle_return_to_dock(self):
++        if self._refuse_in_error("Return to dock"):
++            return
+         dock = self._locations.get("dock", {})
+         if not dock:
+             self._log("No dock position configured.")
+@@ -1125,6 +1134,8 @@
+ 
+     def _handle_navigate_to(self, cmd):
+         """Direct click-to-navigate from the map."""
++        if self._refuse_in_error("Drive"):
++            return
+         x = number(cmd, "x")
+         y = number(cmd, "y")
+         yaw = number(cmd, "yaw", 0.0)
+@@ -3012,7 +3023,8 @@
+         if self._safety is not None and now - self._safety_time < 1.5:
+             m = self._safety
+             safety = {"online": m.online, "active": m.estop_active, "cause": m.cause,
+-                      "button": m.button_pressed, "power": m.hoverboard_power}
++                      "button": m.button_pressed, "power": m.hoverboard_power,
++                      "relay_fault": m.relay_fault}
+         if self._board is not None and now - self._board_time < 1.5:
+             b = self._board
+             battery = {"online": b.online, "voltage": round(b.battery_voltage, 1),
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -369,7 +369,7 @@
+                 "state": m.get("state"), "pose": m.get("robot_pose"), "step": m.get("current_step"),
+                 "task": m.get("current_task"), "progress": m.get("progress"),
+                 "carrying": m.get("carrying"), "speed": m.get("speed"),
+-                "queue": len(m.get("queue") or []), "fleet": m.get("fleet"),
++                "queue": len(m.get("queue") or []), "fleet": m.get("fleet"), "error": m.get("error"),
+             } if m else None,
+             "plan": self.plan[::4],
+             "claim": self.claim,
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/StatusBar.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/StatusBar.jsx
+@@ -13,6 +13,7 @@
+   if (!online) return { red: "off", amber: "off", green: "off", text: "No robot" };
+   if (ms.state === "ERROR" && !isTaskFault(ms)) return { red: "blink", amber: "off", green: "off", text: "E-stop latched" };
+   if (ms.state === "ERROR") return { red: "on", amber: "off", green: "off", text: "Fault" };
++  if (ms.state === "WAITING") return { red: "off", amber: "off", green: "off", text: "No data" };
+   if (ms.state === "PAUSED" || ms.fleet?.held) return { red: "off", amber: "on", green: "off", text: "Paused" };
+   if (MOVING.has(ms.state)) return { red: "off", amber: "blink", green: "on", text: "Moving" };
+   return { red: "off", amber: "off", green: "on", text: "Idle" };
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useROS.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useROS.js
+@@ -7,7 +7,7 @@
+  */
+ import { useState, useEffect, useRef, useCallback } from "react";
+ import * as ROSLIB from "roslib";
+-import { DEFAULT_STATE, normalizeState } from "../lib/mission";
++import { WAITING_STATE, normalizeState } from "../lib/mission";
+ import { gridFromMsg, toFloats, toBytes } from "../lib/grid";
+ import { scanToMap, detectDynamic } from "../lib/live";
+ import { apply } from "../lib/tf";
+@@ -97,7 +97,7 @@
+ export function useROS(enabled = true, live, sensors = [], url = WS_URL) {
+   const [status, setStatus] = useState(enabled ? "connecting" : "off");
+   const [retryAt, setRetryAt] = useState(null);
+-  const [missionState, setMissionState] = useState(DEFAULT_STATE);
++  const [missionState, setMissionState] = useState(WAITING_STATE);
+   const [feedbackLog, setFeedbackLog] = useState([]);
+   const [plan, setPlan] = useState([]);
+   const [attempt, setAttempt] = useState(0);
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/mission.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/mission.js
+@@ -11,11 +11,14 @@
+   // Real robot only (null in simulation and preview):
+   error: "", // why the state is ERROR: "estop" | "task"
+   estop: false,
+-  safety: null, // e-stop controller: { online, active, cause, button, power }
++  safety: null, // e-stop controller: { online, active, cause, button, power, relay_fault }
+   battery: null, // drive board: { online, voltage, percent, low, error_left, error_right }
+   lift: null, // lift controller: { online, state, fault, homed, height, at_target }
+ };
+ 
++/** Before the robot has sent its first state: not "Idle", which would read as ready. */
++export const WAITING_STATE = { ...DEFAULT_STATE, state: "WAITING" };
++
+ /** Merge a raw /mission_control/state payload over safe defaults. */
+ export function normalizeState(data) {
+   if (!data || typeof data !== "object") return DEFAULT_STATE;
+@@ -36,6 +39,7 @@
+ 
+ /** tone: idle | live | caution | fault | done */
+ export const STATE_META = {
++  WAITING: { label: "No data", tone: "idle", hint: "Waiting for the robot's mission control" },
+   IDLE: { label: "Idle", tone: "idle", hint: "Ready for a mission" },
+   RUNNING: { label: "Running", tone: "live", hint: "Working through the queue" },
+   PAUSED: { label: "Paused", tone: "caution", hint: "Resume to continue the task" },
+@@ -66,6 +70,10 @@
+ /** stateMeta, with ERROR told apart: failed task, pressed button, lost computer. */
+ export function missionMeta(ms) {
+   const meta = stateMeta(ms?.state);
++  const relayFault = "E-stop relay fault: it can only brake. Pull the battery plug and check the relay";
++  if (ms?.safety?.online && ms.safety.relay_fault) return { ...meta, tone: "fault", hint: relayFault };
++  // can_bridge holds the wheels at 0 rpm meanwhile (require_estop_controller).
++  if (ms?.safety && !ms.safety.online) return { label: "E-stop box silent", tone: "fault", hint: "The robot will not drive until its e-stop controller answers. Check the STM32 box and its cable" };
+   if (ms?.state !== "ERROR") return meta;
+   if (isTaskFault(ms)) return { label: "Task failed", tone: "fault", hint: "Check the event log, then clear the fault" };
+   const s = ms.safety;
+--- /dev/null
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_mission_commands.py
+@@ -0,0 +1,41 @@
++"""Command handling of the mission manager after an e-stop or a failed task. Runs without ROS."""
++import os
++import sys
++import threading
++import types
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(__file__))
++import ros_stub  # noqa: E402
++
++mm = ros_stub.mission_manager_module()
++Node = mm.MissionManagerNode
++
++
++def node(state):
++    n = types.SimpleNamespace(
++        _state=state, _task_queue=[], _lock=threading.RLock(), logs=[], started=[],
++        _locations={"dock": {"x": 1.0, "y": 2.0, "yaw": 0.0}})
++    n._log = n.logs.append
++    n._handle_start = lambda: n.started.append(True)
++    n._refuse_in_error = lambda what: Node._refuse_in_error(n, what)
++    return n
++
++
++DRIVES = [lambda n: Node._handle_return_to_dock(n),
++          lambda n: Node._handle_navigate_to(n, {"x": 1.0, "y": 1.0})]
++
++
++@pytest.mark.parametrize("drive", DRIVES)
++def test_a_drive_sent_during_an_error_is_refused_not_queued(drive):
++    n = node(mm.MissionState.ERROR)
++    drive(n)
++    assert not n._task_queue and not n.started and "refused" in n.logs[-1]
++
++
++@pytest.mark.parametrize("drive", DRIVES)
++def test_a_drive_starts_from_idle(drive):
++    n = node(mm.MissionState.IDLE)
++    drive(n)
++    assert len(n._task_queue) == 1 and n.started

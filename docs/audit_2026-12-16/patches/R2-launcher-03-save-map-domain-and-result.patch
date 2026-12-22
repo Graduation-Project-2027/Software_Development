@@ -1,0 +1,96 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -146,12 +146,18 @@
+     popen.stdout.close()
+ 
+ 
+-def _spawn(cmd, source):
+-    env = dict(os.environ, PYTHONUNBUFFERED="1", RCUTILS_COLORIZED_OUTPUT="0")
++def _ros_env(**extra):
++    """Environment for every ROS command we run. One domain per robot keeps robots' ROS graphs
++    apart on shared Wi-Fi, so a command without it can't see the running stack."""
++    env = dict(os.environ, **extra)
+     domain = _robot().get("domain_id")
+     if domain is not None:
+-        # One domain per robot keeps robots' ROS graphs apart on shared Wi-Fi.
+         env["ROS_DOMAIN_ID"] = str(domain)
++    return env
++
++
++def _spawn(cmd, source):
++    env = _ros_env(PYTHONUNBUFFERED="1", RCUTILS_COLORIZED_OUTPUT="0")
+     popen = subprocess.Popen(
+         ["bash", "-c", cmd], preexec_fn=os.setsid, env=env,
+         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+@@ -617,13 +623,15 @@
+     for label, cmd in steps:
+         _log(f"Saving {label}: {' '.join(shlex.quote(c) for c in cmd)}")
+         try:
+-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
++            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_ros_env())
+         except subprocess.TimeoutExpired:
+             raise ApiError(504, f"Saving the {label} timed out after 60 s.")
+         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
+         for line in tail:
+             _log(line, "save")
+-        if r.returncode != 0:
++        # slam_toolbox reports a failed write in the reply (result=255), and the call still exits 0.
++        refused = label == "pose graph" and "result=0" not in r.stdout.replace(" ", "")
++        if r.returncode != 0 or refused:
+             raise ApiError(500, f"Saving the {label} failed: {' '.join(tail) or r.returncode}")
+     missing = [e for e in (".yaml", ".pgm", ".posegraph", ".data") if not os.path.exists(_map_path(name, e))]
+     if missing:
+@@ -662,12 +670,8 @@
+     yaml_path = _map_path(name, ".yaml")
+     cmd = ("ros2 service call /map_server_static/load_map nav2_msgs/srv/LoadMap "
+            f"\"{{map_url: '{yaml_path}'}}\"")
+-    env = dict(os.environ)
+-    domain = _robot().get("domain_id")
+-    if domain is not None:
+-        env["ROS_DOMAIN_ID"] = str(domain)
+     try:
+-        out = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=20)
++        out = subprocess.run(["bash", "-c", cmd], env=_ros_env(), capture_output=True, text=True, timeout=20)
+         ok = out.returncode == 0 and "result=0" in out.stdout.replace(" ", "")
+     except (OSError, subprocess.TimeoutExpired):
+         ok = False
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
+@@ -63,3 +63,37 @@
+     else:
+         with pytest.raises(ls.ApiError):
+             ls._check_robot_id(rid)
++
++
++def test_ros_env_carries_the_robot_domain(monkeypatch):
++    monkeypatch.setattr(ls, "_robot", lambda: {"domain_id": 7})
++    assert ls._ros_env(A="1")["ROS_DOMAIN_ID"] == "7"
++
++
++@pytest.mark.parametrize("result,ok", [(0, True), (255, False)])
++def test_save_map_checks_the_pose_graph_result(tmp_path, monkeypatch, result, ok):
++    class Done:
++        returncode, stderr = 0, ""
++        stdout = f"response:\nslam_toolbox.srv.SerializePoseGraph_Response(result={result})\n"
++
++    seen = []
++
++    def run(cmd, **kw):
++        seen.append(kw["env"].get("ROS_DOMAIN_ID"))
++        for e in (".yaml", ".pgm", ".posegraph", ".data"):   # an older copy is there when overwriting
++            (tmp_path / ("m" + e)).write_text("x")
++        return Done()
++
++    monkeypatch.setattr(ls, "MAPS_DIR", str(tmp_path))
++    monkeypatch.setattr(ls, "_robot", lambda: {"domain_id": 7})
++    monkeypatch.setattr(ls, "_is_running", lambda: True)
++    monkeypatch.setitem(ls._proc, "mode", "mapping")
++    monkeypatch.setattr(ls, "_map_info", lambda name: {"name": name})
++    monkeypatch.setattr(ls.subprocess, "run", run)
++    if ok:
++        assert ls._save_map("m", True) == {"name": "m"}
++        assert seen == ["7", "7"]
++    else:
++        with pytest.raises(ls.ApiError) as e:
++            ls._save_map("m", True)
++        assert e.value.code == 500

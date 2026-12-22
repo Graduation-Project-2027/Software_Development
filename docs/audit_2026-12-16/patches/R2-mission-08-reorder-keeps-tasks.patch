@@ -1,0 +1,13 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -671,3 +671,9 @@
+             id_map = {t["id"]: t for t in self._task_queue}
+-            self._task_queue = [id_map[tid] for tid in order if tid in id_map]
++            if not isinstance(order, list):
++                raise BadCommand("'order' must be a list of task ids")
++            ordered = [id_map.pop(tid) for tid in order
++                       if isinstance(tid, str) and tid in id_map]
++            # Tasks the GUI did not list (added meanwhile, or the one running) stay queued,
++            # instead of silently vanishing with the reorder.
++            self._task_queue = ordered + list(id_map.values())
+         self._log("Task queue reordered.")

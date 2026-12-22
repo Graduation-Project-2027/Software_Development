@@ -1,0 +1,20 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useDrive.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/hooks/useDrive.js
+@@ -53,13 +53,17 @@
+       if (KEYS.includes(k)) release(k);
+     };
+     const blur = () => setHeld(new Set());
++    // A hidden tab may get no keyup and throttles the 10 Hz timer: stop driving.
++    const hidden = () => { if (document.hidden) setHeld(new Set()); };
+     window.addEventListener("keydown", down);
+     window.addEventListener("keyup", up);
+     window.addEventListener("blur", blur);
++    document.addEventListener("visibilitychange", hidden);
+     return () => {
+       window.removeEventListener("keydown", down);
+       window.removeEventListener("keyup", up);
+       window.removeEventListener("blur", blur);
++      document.removeEventListener("visibilitychange", hidden);
+     };
+   }, [disabled, press, release]);
+ 

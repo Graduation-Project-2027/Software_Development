@@ -1,0 +1,25 @@
+--- a/RaspberryPi_ROS2/scripts/99-amr-lidar.rules
++++ b/RaspberryPi_ROS2/scripts/99-amr-lidar.rules
+@@ -5,7 +5,7 @@
+ # keeps its name in any USB port:  /dev/lidar_front, /dev/lidar_rear.
+ # Roles: /etc/amr/lidars.conf. Unknown lidars get /dev/lidar_<serial>.
+ 
+-ACTION!="add", GOTO="amr_lidar_end"
++ACTION=="remove", GOTO="amr_lidar_end"
+ SUBSYSTEM!="tty", GOTO="amr_lidar_end"
+ KERNEL!="ttyUSB[0-9]*", GOTO="amr_lidar_end"
+ # USB vendor/product live on a parent device: match them with == (a "!=" here matches the tty
+@@ -17,7 +17,12 @@
+ # ModemManager sends AT commands to every new serial port; a lidar takes them badly.
+ ENV{ID_MM_DEVICE_IGNORE}="1"
+ MODE="0660", GROUP="dialout"
+-IMPORT{program}="/usr/local/lib/amr/lidar-id %k"
++# Ask the lidar only when it is plugged in. A "change" event (a plain "udevadm trigger", a package
++# upgrade) re-runs these rules while the driver may be streaming: keep the name found at "add"
++# instead of talking to the lidar, or udev removes /dev/lidar_<name> because no rule set it again.
++ACTION=="add", IMPORT{program}="/usr/local/lib/amr/lidar-id %k"
++ACTION!="add", IMPORT{db}="LIDAR_SERIAL"
++ACTION!="add", IMPORT{db}="LIDAR_ROLE"
+ ENV{LIDAR_ROLE}=="?*", SYMLINK+="lidar_$env{LIDAR_ROLE}"
+ 
+ LABEL="amr_lidar_end"

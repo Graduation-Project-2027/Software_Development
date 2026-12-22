@@ -1,0 +1,36 @@
+diff --git a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/console.orig.cpp b/STM32_CANbus_Embedded/Blackpill_Arduino/src/console.cpp
+index 4451d8f..98a26b8 100644
+--- a/C:/Users/ahmed/AppData/Local/Temp/claude/s/632958364338/scratchpad/console.orig.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Arduino/src/console.cpp
+@@ -193,14 +193,14 @@ void cmdLift(char **argv, int argc, uint32_t now) {
+     else if (!strcmp(a, "up")) { liftHw::goToTenthMm(LIFT_TRAVEL_MM * 10); reply("going up\r\n"); }
+     else if (!strcmp(a, "down")) { liftHw::goToTenthMm(0); reply("going down\r\n"); }
+     else if (!strcmp(a, "jog")) {
+-        const int duty = argc > 2 ? atoi(argv[2]) : 0;
++        const long duty = argc > 2 ? strtol(argv[2], nullptr, 10) : 0;   // not atoi: 40000 must not wrap to -25536 (down)
+         if (app::safety.active()) reply("refused: e-stop is latched\r\n");
+-        else if (duty == 0) reply("usage: lift jog DUTY   (-1000..1000, + = up, runs 300 ms, no limits checked)\r\n");
+-        else { liftHw::jog((int16_t)duty, 300, now); reply("jog %d for 300 ms\r\n", duty); }
++        else if (duty == 0 || duty < -1000 || duty > 1000) reply("usage: lift jog DUTY   (-1000..1000, + = up, runs 300 ms, no limits checked)\r\n");
++        else { liftHw::jog((int16_t)duty, 300, now); reply("jog %ld for 300 ms\r\n", duty); }
+     } else {
+         char *end;
+         const double mm = strtod(a, &end);
+-        if (*end || mm < 0 || mm > LIFT_TRAVEL_MM) reply("usage: lift [raw|home|stop|up|down|jog DUTY|MM]   (0..%d mm)\r\n", LIFT_TRAVEL_MM);
++        if (*end || !(mm >= 0 && mm <= LIFT_TRAVEL_MM)) reply("usage: lift [raw|home|stop|up|down|jog DUTY|MM]   (0..%d mm)\r\n", LIFT_TRAVEL_MM);
+         else { liftHw::goToTenthMm((uint16_t)(mm * 10 + 0.5)); reply("going to %s mm\r\n", a); }
+     }
+ }
+@@ -286,6 +286,12 @@ void hbStart(uint32_t now) {
+         reply("FAIL: the MCP2515 on this board is not answering (SPI wiring or power)\r\n");
+         return;
+     }
++    // Latched, the relay is open (no hoverboard to test), and our ESTOP=0 step would fight this node's
++    // own ESTOP=1 re-sends while it brakes.
++    if (app::safety.active()) {
++        reply("refused: the e-stop is latched, so the hoverboard is unpowered (type release first)\r\n");
++        return;
++    }
+     hb_ = HbTest();
+     hb_.phase = Hb::LISTEN;
+     hb_.since = now;

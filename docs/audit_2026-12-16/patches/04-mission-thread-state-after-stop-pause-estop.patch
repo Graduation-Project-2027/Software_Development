@@ -1,0 +1,49 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -32,6 +32,7 @@
+ import math
+ import threading
+ import time
++import traceback
+ import uuid
+ from enum import Enum
+ from threading import Lock
+@@ -649,9 +650,37 @@
+ 
+     def _start_mission_thread(self):
+         # Execute in a separate thread so the node keeps spinning
+-        self._mission_thread = threading.Thread(target=self._execute_queue, daemon=True)
++        self._mission_thread = threading.Thread(target=self._run_mission, daemon=True)
+         self._mission_thread.start()
+ 
++    def _run_mission(self):
++        """The mission thread. Afterwards the state must match why it ended.
++
++        STOP, PAUSE and E-STOP arrive on the ROS thread and set the state there, but the mission
++        thread may set its next step's state (NAVIGATING, ...) a moment later, notice the request
++        and return. Without this the robot stayed in that step's state with nothing running:
++        START and RESUME were refused. An unexpected exception used to end the thread silently.
++        """
++        try:
++            self._execute_queue()
++        except Exception as e:   # noqa: BLE001 - anything, so the robot is never left driving
++            self.get_logger().error(f"Mission thread failed: {e!r}\n{traceback.format_exc()}")
++            self._cmd_vel_pub.publish(Twist())
++            if self._nav_goal_handle is not None:
++                self._nav_goal_handle.cancel_goal_async()
++            self._state = MissionState.ERROR
++            self._error_kind = "task"
++            self._log(f"ERROR: The mission stopped on an internal error ({type(e).__name__}). "
++                      "The robot is stopped; check the mission manager log.")
++            return
++        if self._estop_latched:
++            self._state = MissionState.ERROR
++            self._error_kind = "estop"
++        elif self._paused:
++            self._state = MissionState.PAUSED
++        elif self._cancel_requested and self._state in DRIVING_STATES:
++            self._state = MissionState.IDLE
++
+     def _handle_start(self):
+         if self._estop_latched:
+             self._log("Cannot start: the emergency stop is latched. Release it first.")

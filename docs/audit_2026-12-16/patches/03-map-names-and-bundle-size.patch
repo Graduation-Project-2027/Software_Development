@@ -1,0 +1,77 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/map_bundle.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/map_bundle.py
+@@ -16,10 +16,11 @@
+ import re
+ import zipfile
+ 
+-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
++NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
+ CORE_EXTS = (".yaml", ".pgm", ".posegraph", ".data")
+ ALL_EXTS = CORE_EXTS + (".orig.pgm",)
+ MAX_BUNDLE = 256 * 1024 * 1024
++MAX_UNPACKED = 256 * 1024 * 1024   # sum of the files we extract (a small zip can claim gigabytes)
+ 
+ _cache = {}
+ 
+@@ -94,6 +95,8 @@
+             if base.endswith(e) and NAME_RE.match(base[: -len(e)]):
+                 members.setdefault(e, info)
+                 break
++    if sum(info.file_size for info in members.values()) > MAX_UNPACKED:
++        raise ValueError("Bundle unpacks to more than the size limit.")
+     missing = [e for e in (".yaml", ".pgm") if e not in members]
+     if missing:
+         raise ValueError(f"Bundle has no {' or '.join(missing)} file.")
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -78,7 +78,7 @@
+     TRASH_DIR: os.path.expanduser("~/.ros/agv_map_trash"),
+ }
+ MAP_EXTS = (".yaml", ".pgm", ".posegraph", ".data", ".orig.pgm")
+-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
++NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
+ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ MAX_UPLOAD = 64 * 1024 * 1024
+ 
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_map_bundle.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_map_bundle.py
+@@ -0,0 +1,39 @@
++"""Map bundle checks (amr_mission_control/map_bundle.py). Runs without ROS."""
++import io
++import os
++import sys
++import zipfile
++
++import pytest
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
++
++import map_bundle as mb  # noqa: E402
++
++
++def _zip(files):
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
++        for name, body in files.items():
++            z.writestr(name, body)
++    return buf.getvalue()
++
++
++@pytest.mark.parametrize("name", ["abc\n", "../x", "a b", "x;rm", "", "-x", "x" * 41])
++def test_bad_names_rejected(tmp_path, name):
++    with pytest.raises(ValueError):
++        mb.unpack(str(tmp_path), name, _zip({"m.yaml": "image: m.pgm\n", "m.pgm": "P5"}))
++
++
++def test_unpack_renames_and_rewrites_image_line(tmp_path):
++    mb.unpack(str(tmp_path), "Site2", _zip({"old.yaml": "image: old.pgm\nresolution: 0.05\n", "old.pgm": "P5"}))
++    assert (tmp_path / "Site2.pgm").read_text() == "P5"
++    assert "image: Site2.pgm" in (tmp_path / "Site2.yaml").read_text()
++
++
++def test_unpacked_size_is_capped(tmp_path, monkeypatch):
++    monkeypatch.setattr(mb, "MAX_UNPACKED", 1000)
++    data = _zip({"m.yaml": "image: m.pgm\n", "m.pgm": "0" * 5000})   # compresses to a few bytes
++    with pytest.raises(ValueError, match="size limit"):
++        mb.unpack(str(tmp_path), "m", data)
++    assert not (tmp_path / "m.pgm").exists()

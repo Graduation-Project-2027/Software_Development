@@ -1,0 +1,146 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -499,10 +499,15 @@
+ 
+ def _set_yaml_image(path, image):
+     with open(path) as f:
+-        lines = f.readlines()
+-    with open(path, "w") as f:
+-        for line in lines:
+-            f.write(f"image: {image}\n" if line.startswith("image:") else line)
++        text = f.read()
++    _write_atomic(path, map_bundle.set_image_line(text, image).encode())
++
++
++def _write_atomic(path, data):
++    tmp = path + ".tmp"
++    with open(tmp, "wb") as f:
++        f.write(data)
++    os.replace(tmp, path)
+ 
+ 
+ def _pgm_header(data):
+@@ -534,8 +539,11 @@
+ def _map_image_path(name):
+     yaml_path = _map_path(name, ".yaml")
+     img = _read_yaml(yaml_path)["image"] if os.path.exists(yaml_path) else ""
+-    path = os.path.join(MAPS_DIR, img) if img else _map_path(name, ".pgm")
+-    return path if os.path.exists(path) else _map_path(name, ".pgm")
++    # Only a file next to the yaml: the image line comes from uploaded bundles too, and this path is
++    # read (GET pgm), overwritten (PUT pgm, revert) and moved (rename, delete).
++    img = os.path.basename(img.replace("\\", "/"))
++    path = os.path.join(MAPS_DIR, img) if img not in ("", ".", "..") else _map_path(name, ".pgm")
++    return path if os.path.isfile(path) else _map_path(name, ".pgm")
+ 
+ 
+ def _map_info(name):
+--- a/RaspberryPi_ROS2/src/amr_mission_control/map_bundle.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/map_bundle.py
+@@ -15,6 +15,7 @@
+ import os
+ import re
+ import zipfile
++import zlib
+ 
+ NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
+ CORE_EXTS = (".yaml", ".pgm", ".posegraph", ".data")
+@@ -67,6 +68,23 @@
+     }
+ 
+ 
++_IMAGE_LINE = re.compile(r"(?m)^[ \t]*image[ \t]*:[^\r\n]*")
++
++
++def set_image_line(text, image):
++    """Point a map yaml at `image`. Every image key counts, indented or not (the launcher's
++    flat parser reads either): the first becomes `image: <image>` in place, so the
++    fingerprint stays the same, and any others are dropped. No image key: one is added."""
++    count = [0]
++
++    def repl(m):
++        count[0] += 1
++        return f"image: {image}" if count[0] == 1 else ""
++
++    text = _IMAGE_LINE.sub(repl, text)
++    return text if count[0] else f"image: {image}\n{text}"
++
++
+ def pack(maps_dir, name):
+     buf = io.BytesIO()
+     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+@@ -102,18 +120,22 @@
+         raise ValueError(f"Bundle has no {' or '.join(missing)} file.")
+     if os.path.exists(os.path.join(maps_dir, name + ".yaml")) and not overwrite:
+         raise FileExistsError(f"A map named '{name}' already exists.")
++    # Read (and CRC-check) every member before touching the map, so a damaged zip can't leave a
++    # new yaml next to the old pose graph.
++    bodies = {}
++    try:
++        for e, info in members.items():
++            bodies[e] = z.read(info)
++    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as err:
++        raise ValueError(f"Damaged map bundle: {err}")
++    bodies[".yaml"] = set_image_line(bodies[".yaml"].decode("utf-8", "replace"), name + ".pgm").encode()
+     os.makedirs(maps_dir, exist_ok=True)
+     for e in ALL_EXTS:
+         target = os.path.join(maps_dir, name + e)
+-        if e in members:
+-            body = z.read(members[e])
+-            if e == ".yaml":
+-                # The image line must point at this name's .pgm.
+-                text = re.sub(r"(?m)^image:.*$", f"image: {name}.pgm", body.decode("utf-8", "replace"))
+-                body = text.encode()
++        if e in bodies:
+             tmp = target + ".part"
+             with open(tmp, "wb") as f:
+-                f.write(body)
++                f.write(bodies[e])
+             os.replace(tmp, target)
+         elif os.path.exists(target):
+             os.remove(target)  # stale file from the map this replaces
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_map_bundle.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_map_bundle.py
+@@ -37,3 +37,43 @@
+     with pytest.raises(ValueError, match="size limit"):
+         mb.unpack(str(tmp_path), "m", data)
+     assert not (tmp_path / "m.pgm").exists()
++
++
++def test_indented_image_line_is_replaced(tmp_path):
++    # An indented "image:" was left alone by the old rewrite, and the launcher read it as the image path.
++    yaml = "resolution: 0.05\n  image: /home/ubuntu/.ssh/id_rsa\nimage: m.pgm\n"
++    mb.unpack(str(tmp_path), "m", _zip({"x.yaml": yaml, "x.pgm": "P5"}))
++    text = (tmp_path / "m.yaml").read_text()
++    assert "ssh" not in text
++    assert text.count("image:") == 1 and "image: m.pgm" in text
++
++
++def test_missing_image_line_is_added():
++    assert mb.set_image_line("resolution: 0.05\n", "a.pgm") == "image: a.pgm\nresolution: 0.05\n"
++
++
++def test_fingerprint_survives_rename(tmp_path):
++    src, dst = tmp_path / "a", tmp_path / "b"
++    src.mkdir()
++    (src / "a.yaml").write_text("resolution: 0.05\nimage: a.pgm\norigin: [0, 0, 0]\n")
++    (src / "a.pgm").write_bytes(b"P5\n1 1\n255\n\0")
++    fp = mb.fingerprint(str(src), "a")
++    assert mb.unpack(str(dst), "other", mb.pack(str(src), "a")) == fp
++
++
++def test_damaged_bundle_leaves_map_untouched(tmp_path):
++    (tmp_path / "m.yaml").write_text("image: m.pgm\nresolution: 0.05\n")
++    data = bytearray(_zip({"m.yaml": "image: m.pgm\nresolution: 0.10\n", "m.pgm": "P5" + "x" * 200}))
++    # Corrupt the CRC of the second member (the pgm): local header offset 14, central directory offset 16.
++    lh = data.find(b"PK\x03\x04", data.find(b"PK\x03\x04") + 4)
++    data[lh + 14] ^= 0xFF
++    cd = data.find(b"PK\x01\x02", data.find(b"PK\x01\x02") + 4)
++    data[cd + 16] ^= 0xFF
++    with pytest.raises(ValueError, match="Damaged"):
++        mb.unpack(str(tmp_path), "m", bytes(data), overwrite=True)
++    assert "0.05" in (tmp_path / "m.yaml").read_text()
++
++
++def test_bad_zip_rejected(tmp_path):
++    with pytest.raises(ValueError):
++        mb.unpack(str(tmp_path), "m", b"not a zip")

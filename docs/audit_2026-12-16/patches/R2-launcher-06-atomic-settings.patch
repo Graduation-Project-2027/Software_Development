@@ -1,0 +1,32 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -114,8 +114,7 @@
+ 
+ def _save_state(state):
+     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+-    with open(STATE_FILE, "w") as f:
+-        json.dump(state, f, indent=2)
++    _write_atomic(STATE_FILE, json.dumps(state, indent=2).encode())
+ 
+ 
+ def _default_map():
+@@ -391,8 +390,8 @@
+ 
+ def _write_robot_file(data):
+     os.makedirs(os.path.dirname(ROBOT_FILE), exist_ok=True)
+-    with open(ROBOT_FILE, "w") as f:
+-        json.dump(data, f, indent=2)
++    # A power cut mid-write must not leave an empty file: the robot would lose its ID.
++    _write_atomic(ROBOT_FILE, json.dumps(data, indent=2).encode())
+ 
+ 
+ def _robot():
+@@ -517,6 +516,8 @@
+     tmp = path + ".tmp"
+     with open(tmp, "wb") as f:
+         f.write(data)
++        f.flush()
++        os.fsync(f.fileno())
+     os.replace(tmp, path)
+ 
+ 

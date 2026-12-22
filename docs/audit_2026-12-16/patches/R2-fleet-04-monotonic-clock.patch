@@ -1,0 +1,225 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -109,7 +109,7 @@
+ _no_retreat = {}           # robot pair -> until: a back-off didn't help, don't plan another
+ _layout = {"rev": 0, "map": None, "lanes": [], "racks": [], "drop_zones": [],
+            "lane_corner_radius": 0.6, "sync": True, "source": None, "updated": None}
+-_library_cache = {"at": 0.0, "maps": []}
++_library_cache = {"at": -math.inf, "maps": []}
+ _jobs = {}                 # job id -> provision.Job
+ _ssh_users = {}            # robot machine key / host -> SSH user it was set up with
+ 
+@@ -293,15 +293,15 @@
+         self.machine = machine
+         self.info = {}            # latest /api/robot payload (identity + settings)
+         self.host = None
+-        self.seen = 0.0           # last beacon / poll
++        self.seen = -math.inf     # last beacon / poll (ages use time.monotonic, not the wall clock)
+         self.adopted = False
+         self.link = None          # RosLink while adopted
+         self.mission = None       # latest /mission_control/state
+-        self.mission_at = 0.0
++        self.mission_at = -math.inf
+         self.plan = []
+         self.log = deque(maxlen=60)
+         self.maps = []            # robot's map list (with fingerprints)
+-        self.maps_at = 0.0
++        self.maps_at = -math.inf
+         self.beat_at = -math.inf  # last heartbeat sent: it may drive for HEARTBEAT_TTL after it
+         self.hold = None          # {"by": key, "reason": str, "since": t}
+         self.clear_since = None
+@@ -322,10 +322,10 @@
+         return f"http://{self.host}:{self.info.get('launcher', 8088)}{path}"
+ 
+     def online(self):
+-        return time.time() - self.seen < BEACON_LOST
++        return time.monotonic() - self.seen < BEACON_LOST
+ 
+     def linked(self):
+-        return bool(self.link and self.link.connected and time.time() - self.mission_at < 2.0)
++        return bool(self.link and self.link.connected and time.monotonic() - self.mission_at < 2.0)
+ 
+     def public(self):
+         m = self.mission or {}
+@@ -449,14 +449,14 @@
+             if not isinstance(state, dict):
+                 return   # traffic control reads it as a dict every tick
+             with _L:
+-                r.mission, r.mission_at = _clean_mission(state), time.time()
++                r.mission, r.mission_at = _clean_mission(state), time.monotonic()
+         elif topic == "/plan":
+             pts = [{"x": round(p["pose"]["position"]["x"], 3), "y": round(p["pose"]["position"]["y"], 3)}
+                    for p in body.get("poses", [])
+                    if math.isfinite(p["pose"]["position"]["x"]) and math.isfinite(p["pose"]["position"]["y"])]
+             with _L:
+                 r.plan = pts
+-                r.plan_at = time.time()
++                r.plan_at = time.monotonic()
+         elif topic == "/mission_control/feedback":
+             try:
+                 fb = _loads(body.get("data", "{}"))
+@@ -571,7 +571,7 @@
+             event(f"Found {info.get('id') or 'a new robot'} at {host}"
+                   f"{'' if info.get('id') else ' (needs first-time setup)'}.", key)
+         moved = r.host and r.host != host
+-        r.host, r.seen = host, time.time()
++        r.host, r.seen = host, time.monotonic()
+         old_id = r.info.get("id")
+         r.info = _clean_info(info)
+         if r.adopted and (moved or old_id != r.info.get("id")):
+@@ -628,13 +628,13 @@
+                 r.link = RosLink(r)
+                 r.link.start()
+     for r in robots:
+-        if r.online() and time.time() - r.maps_at > 15:
++        if r.online() and time.monotonic() - r.maps_at > 15:
+             try:
+                 maps = _http(r.url("/api/maps"), timeout=3).get("maps", [])
+                 r.maps = _dicts(maps)
+             except ApiError:
+                 pass
+-            r.maps_at = time.time()
++            r.maps_at = time.monotonic()
+ 
+ 
+ # ── Traffic control ────────────────────────────────────────────────────
+@@ -662,7 +662,7 @@
+     pts = [(pose[0], pose[1])]
+     # A held robot's goal is cancelled, so no new plan comes. It still claims the path it will
+     # take, or its hold would lift after 2 s with the other robot still on its way.
+-    fresh = r.hold or time.time() - getattr(r, "plan_at", 0) < 2.0
++    fresh = r.hold or time.monotonic() - getattr(r, "plan_at", -math.inf) < 2.0
+     plan = r.plan if (_driving(r) and fresh) else []
+     if len(plan) < 2:
+         return pts
+@@ -936,11 +936,11 @@
+ def _rank(r):
+     """Higher goes first: operator priority, carrying, first to start driving."""
+     return (int(r.info.get("priority") or 0), bool((r.mission or {}).get("carrying")),
+-            -(r.moving_since or time.time()), r.label)
++            -(r.moving_since or time.monotonic()), r.label)
+ 
+ 
+ def _traffic_tick():
+-    now = time.time()
++    now = time.monotonic()
+     with _L:
+         bots = [r for r in _robots.values() if r.adopted and _may_drive(r) and _pose(r)]
+         for r in bots:
+@@ -1039,7 +1039,7 @@
+                         if plan:
+                             lp = _pose(lo)
+                             rt = {"loser": lo.machine, "winner": hi.machine, "path": plan["path"],
+-                                  "into": plan["into"], "id": f"{pair[0]}|{pair[1]}@{now:.1f}",
++                                  "into": plan["into"], "id": f"{pair[0]}|{pair[1]}@{time.time():.1f}",
+                                   "from": (lp[0], lp[1]), "at": now}
+                             _retreats[pair] = rt
+                             where = (f"into {plan['into'].get('name', 'a site')}"
+@@ -1150,7 +1150,7 @@
+                 if not r.hold or r.hold["by"] != winner.machine:
+                     if rt is None:
+                         event(f"{r.label} holds for {winner.label}: {reason}.", r.machine, "warn")
+-                    r.hold = {"by": winner.machine, "reason": reason, "since": now}
++                    r.hold = {"by": winner.machine, "reason": reason, "since": time.time()}
+                 r.hold["reason"] = reason
+                 r.hold["retreat"] = rt
+                 r.clear_since = None
+@@ -1162,7 +1162,7 @@
+         for r in _robots.values():
+             if r.hold and r not in bots:
+                 r.hold = None
+-        _traffic.update(conflicts=conflicts, updated=now)
++        _traffic.update(conflicts=conflicts, updated=time.time())
+         # Built under the lock (a release or forget may clear a robot at any time), sent
+         # without it, every heartbeat before the larger peer clouds.
+         out = [(r, r.link, _heartbeat(r),
+@@ -1227,13 +1227,13 @@
+ 
+ def _traffic_loop():
+     while True:
+-        t0 = time.time()
++        t0 = time.monotonic()
+         try:
+             _traffic_tick()
+             _layout_tick()
+         except Exception as e:  # keep traffic control alive whatever happens
+             event(f"Traffic tick failed: {e}", tone="warn")
+-        time.sleep(max(0.0, TICK - (time.time() - t0)))
++        time.sleep(max(0.0, TICK - (time.monotonic() - t0)))
+ 
+ 
+ # ── Shared layout (lanes, racks, zones) ────────────────────────────────
+@@ -1328,7 +1328,7 @@
+ 
+ # ── Maps ───────────────────────────────────────────────────────────────
+ def _library():
+-    if time.time() - _library_cache["at"] < 2.0:
++    if time.monotonic() - _library_cache["at"] < 2.0:
+         return _library_cache["maps"]
+     out = []
+     if os.path.isdir(MAPS_DIR):
+@@ -1345,7 +1345,7 @@
+                             "has_posegraph": os.path.exists(p(".posegraph")) and os.path.exists(p(".data")),
+                             "modified": max(stamps) if stamps else None,
+                             "bytes": sum(os.path.getsize(p(e)) for e in map_bundle.ALL_EXTS if os.path.exists(p(e)))})
+-    _library_cache.update(at=time.time(), maps=out)
++    _library_cache.update(at=time.monotonic(), maps=out)
+     return out
+ 
+ 
+@@ -1358,7 +1358,7 @@
+         raise ApiError(409, str(e))
+     except ValueError as e:
+         raise ApiError(400, str(e))
+-    _library_cache["at"] = 0
++    _library_cache["at"] = -math.inf
+     event(f"Map {as_name or name} ({fp}) copied from {r.label} to the fleet library.", key)
+     return fp
+ 
+@@ -1377,7 +1377,7 @@
+             _http(r.url(f"/api/maps/{quote(name)}/bundle{'?overwrite=1' if overwrite else ''}"),
+                   method="PUT", body=data, ctype="application/zip", timeout=60)
+             results[key] = {"ok": True}
+-            r.maps_at = 0
++            r.maps_at = -math.inf
+             event(f"Map {name} sent to {r.label}.", key)
+         except ApiError as e:
+             results[key] = {"ok": False, "error": str(e)}
+@@ -1401,7 +1401,7 @@
+     with open(img + ".part", "wb") as f:
+         f.write(body)
+     os.replace(img + ".part", img)
+-    _library_cache["at"] = 0
++    _library_cache["at"] = -math.inf
+     new_fp = map_bundle.fingerprint(MAPS_DIR, name)
+     results = {}
+     with _L:
+@@ -1420,7 +1420,7 @@
+             info = _http(r.url(f"/api/maps/{quote(name)}/pgm"), method="PUT", body=body,
+                          ctype="application/octet-stream", timeout=30)
+             results[r.machine] = {"ok": True, "live": bool(info.get("map", info).get("reloaded"))}
+-            r.maps_at = 0
++            r.maps_at = -math.inf
+         except ApiError as e:
+             results[r.machine] = {"ok": False, "error": str(e)}
+     sent = [k for k, v in results.items() if v["ok"]]
+@@ -1433,8 +1433,8 @@
+ def _provision_done(job, wait):
+     """After setup/deploy: find the robot over HTTP, apply its settings, add it."""
+     host = job.result["host"]
+-    info, t0 = None, time.time()
+-    while time.time() - t0 < (120 if wait else 30):
++    info, t0 = None, time.monotonic()
++    while time.monotonic() - t0 < (120 if wait else 30):
+         try:
+             info = _http(f"http://{host}:8088/api/robot", timeout=2)
+             break
+@@ -1853,7 +1853,7 @@
+                     p = os.path.join(MAPS_DIR, name + e)
+                     if os.path.exists(p):
+                         os.remove(p)
+-                _library_cache["at"] = 0
++                _library_cache["at"] = -math.inf
+                 event(f"Map {name} removed from the fleet library.")
+                 return self._json(200, {"ok": True})
+         raise ApiError(404, "Not found.")

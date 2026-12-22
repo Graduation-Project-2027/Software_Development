@@ -1,0 +1,85 @@
+--- a/docs/wiring.md
++++ b/docs/wiring.md
+@@ -213,7 +213,8 @@
+ 
+ - CAN gets its own twisted pair.
+ - The relay line shares a pair with ground. If that pair is crushed and shorts, the relay drops
+-  out, which is the safe direction.
++  out, which is the safe direction. A short from pin 3 to one of the +12 V wires is the unsafe
++  direction, see section 9.
+ - Each power pair carries +12 V out on one wire and the return on the other, so the current loop
+   is as small as the cable allows and radiates little. The cost: if someone plugs one of these
+   cables into an Ethernet port, 12 V lands across a winding of the port's transformer. Gigabit
+@@ -805,7 +806,10 @@
+ that supply on, and without it the bridges cannot switch.
+ 
+ So the e-stop relay does not need to break the 40 A battery line. It replaces the push button and
+-switches about a milliamp. An SRD-05VDC or any small signal relay is fine. With the relay open the
++switches about 1.4 mA (the battery through 30 kΩ on the mainboard). The open contact sees the full
++battery voltage, so pick a relay whose contact is rated 60 V DC or more. An SRD-05VDC is (110 V DC).
++Keep the two contact wires short and apart from everything else: if they short together, the relay
++can no longer switch the drive off. With the relay open the
+ MCU and gate drive are dead and the motors cannot be driven.
+ 
+ This needs firmware support, which is `POWER_SWITCH_EXTERNAL` in `Inc/config.h` (on by default for
+@@ -866,17 +870,37 @@
+ | lift converter fails or folds back | lift stops, encoder stall fault; driving is unaffected |
+ | e-stop button wire broken | reads as pressed |
+ | Pi or the CAN bridge crashes | BODY trips after 500 ms |
+-| MCP2515 on BODY fails | BODY sees no commands, trips, opens the relay |
++| MCP2515 on BODY fails while driving | BODY sees no commands, trips after 500 ms, opens the relay 200 ms later |
++| MCP2515 on BODY dead from power-up | the 500 ms check only starts with the first drive command BODY hears, so it never trips and the relay stays closed. The Pi can still drive. The button still opens the relay, without braking first |
++| CAN pair shorted or broken | the drive stops the motors after 200 ms without commands. BODY trips after 500 ms and opens the relay 200 ms later |
++| pin 3 shorted to ground, or broken | relay open |
++| **pin 3 shorted to +12 V** | **relay stays closed, whatever BODY does. Not safe, see below** |
++| relay drive transistor shorted, or the relay's contact wires shorted together | relay never opens. The CAN stop still brakes the wheels, but the power cut behind it is gone and nothing reports it |
++| e-stop button wires shorted together, or the signal wire shorted to ground | the button reads as not pressed, and pressing it does nothing. Nothing reports it |
++| logic converter fails with its input shorted to its output | battery voltage on the 12 V rail and in both boxes. The small converters are rated 23 to 36 V and can fail in turn, so nothing after them can be trusted |
+ | hoverboard stops reporting | relay opens 200 ms into a stop |
+ | IMU node fails | no effect on the safety chain. Localisation loses the IMU and leans on odometry |
+ | lift switch wire broken | reads as actuated. The lift will not drive past it |
+ 
+ Limits you should know about:
+ 
++- A short from pin 3 to +12 V defeats the relay. Pins 5 and 7 are in the same cable, and on the jack's
++  solder side pin 3 usually sits right beside pin 5. The coil then gets 12 V (171 mA, 2 W, rated for
++  6 V at most) and holds, and the 1 A fuse doesn't blow. The 12 V also flows backwards through the
++  P-FET's body diode into the box's 5 V rail and can destroy the Blackpill. With BODY dead the button
++  does nothing, and the Pi's CAN bridge only logs a warning when BODY goes silent, so it keeps
++  driving. What stops the robot then is an e-stop from mission control, or the loop key once it stands
++  still. A second button contact in the STM32 box doesn't help, because the short is after it.
++  Suggested fix, not built: at the relay, a 125 mA fuse in series with pin 3 and then a 5 V TVS diode
++  (SMBJ5.0A) across the coil, so a 12 V short blows the fuse and the relay opens; and in the STM32 box
++  a Schottky diode between the P-FET's drain and pin 3. The coil still gets about 4.6 V and pulls in at
++  3.75 V. Running the relay line in a cable of its own removes most of the risk as well.
++- Test the button before every session: press it and check that `status` shows it and the relay clicks.
++  That is the only way to find a shorted button cable or a relay that doesn't open.
+ - The button goes through software. It is a brake-then-cut stop, and it depends on the Blackpill
+   running (backed by the watchdog and the pull-down). If your examiners want a hardwired stop, use
+   a button with two NC contacts and put the second one in series with RJ45 pin 3 inside the STM32
+-  box. The relay then drops the instant the button is pressed, whatever the firmware is doing. The
++  box. The relay then drops the instant the button is pressed, whatever the firmware is doing. It doesn't cover a short to +12 V after that contact. The
+   price is that the wheels coast instead of braking, because the hoverboard loses power before it
+   can brake.
+ - There is no holding brake. With the drive unpowered the wheels turn freely, and on a slope the
+@@ -888,7 +912,8 @@
+ ## 10. First power-up, in this order
+ 
+ 1. Battery disconnected. Check about 60 Ω across CAN_H/CAN_L with both cables plugged in, no
+-   short from +12 V to ground on either RJ45, and continuity of pin 3 from the STM32 box jack to
++   short from +12 V to ground on either RJ45, no connection from pin 3 of the STM32 jack to pins 5
++   and 7, nothing at all on pin 3 of the Pi jack, and continuity of pin 3 from the STM32 box jack to
+    the relay.
+ 2. Set both 15 A converters to 12.0 V from a bench supply or the battery, with nothing connected
+    to their outputs. Set the Pi box converter to 5.1 V the same way, before the Pi is on it.
+--- a/notes/measurements.md
++++ b/notes/measurements.md
+@@ -13,6 +13,8 @@
+ | Crystal on the STM32 box MCP2515 | 16.000 MHz (or 8.000) | | | | as above. Every node (Pi, BODY, drive, IMU node) must end up on the same bitrate | ☐ |
+ | CAN_H to CAN_L, power off | about 60 Ω | | | | Wrong value: a terminator is missing or extra ([§4](../docs/wiring.md#4-can-bus)) | ☐ |
+ | +12 V (pins 5, 7) to GND on each RJ45 | no short | | | | ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 1) | ☐ |
++| Pin 3 to pins 5 and 7 on the STM32 cable's jacks, power off | open | | | | A short here holds the e-stop relay closed ([§9](../docs/wiring.md#9-safety-chain)) | ☐ |
++| Pin 3 on the Pi jack at the hoverboard end | not connected to anything | | | | ([§3](../docs/wiring.md#3-cables-between-the-boxes)) | ☐ |
+ | Pin 3 continuity, STM32 box jack to the e-stop relay | continuous | | | | ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 1) | ☐ |
+ | Hoverboard latch test: jumper off, board switches off within ~1 s | switches off | | | | If it stays on, note the board revision here and stop ([§10](../docs/wiring.md#10-first-power-up-in-this-order) step 3) | ☐ |
+ 

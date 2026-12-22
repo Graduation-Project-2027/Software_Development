@@ -1,0 +1,19 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -65,10 +65,12 @@
+ 
+ # IMU. Roll and pitch are held to gravity; yaw comes from the integrated gyro and drifts, so its
+ # variance is large and the EKF takes the yaw rate instead (amr_bringup/config/ekf.yaml).
+-IMU_ORIENTATION_COVARIANCE = [0.0025, 0, 0, 0, 0.0025, 0, 0, 0, 1.0]
+-IMU_GYRO_COVARIANCE = [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]
+-IMU_ACCEL_COVARIANCE = [0.04, 0, 0, 0, 0.04, 0, 0, 0, 0.04]
+-MAG_COVARIANCE = [1e-12, 0, 0, 0, 1e-12, 0, 0, 0, 1e-12]
++# Every element a float: with field checks on (ROS_PYTHON_CHECK_FIELDS=1) the generated setter of a
++# float64[9] field rejects a list holding an int 0, and the IMU callback would raise on every sample.
++IMU_ORIENTATION_COVARIANCE = [0.0025, 0.0, 0.0, 0.0, 0.0025, 0.0, 0.0, 0.0, 1.0]
++IMU_GYRO_COVARIANCE = [1e-4, 0.0, 0.0, 0.0, 1e-4, 0.0, 0.0, 0.0, 1e-4]
++IMU_ACCEL_COVARIANCE = [0.04, 0.0, 0.0, 0.0, 0.04, 0.0, 0.0, 0.0, 0.04]
++MAG_COVARIANCE = [1e-12, 0.0, 0.0, 0.0, 1e-12, 0.0, 0.0, 0.0, 1e-12]
+ 
+ 
+ def _stamp(seconds):

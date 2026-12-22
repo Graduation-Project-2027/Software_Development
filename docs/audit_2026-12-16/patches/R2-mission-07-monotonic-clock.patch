@@ -1,0 +1,266 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -805,12 +805,12 @@
+         self._error_kind = ""
+ 
+     def _safety_online(self):
+-        return self._safety is not None and time.time() - self._safety_time < 1.5 and self._safety.online
++        return self._safety is not None and time.monotonic() - self._safety_time < 1.5 and self._safety.online
+ 
+     def _safety_cb(self, msg: SafetyStatus):
+         was_active = self._safety is not None and self._safety.online and self._safety.estop_active
+         self._safety = msg
+-        self._safety_time = time.time()
++        self._safety_time = time.monotonic()
+         if not msg.online:
+             return
+         if msg.estop_active and not was_active and not self._estop_latched:
+@@ -825,10 +825,10 @@
+ 
+     def _lift_cb(self, msg: LiftStatus):
+         self._lift = msg
+-        self._lift_time = time.time()
++        self._lift_time = time.monotonic()
+ 
+     def _lift_online(self):
+-        return self._lift is not None and time.time() - self._lift_time < 1.5 and self._lift.online
++        return self._lift is not None and time.monotonic() - self._lift_time < 1.5 and self._lift.online
+ 
+     def _move_lift(self, height, fallback_wait):
+         """Command the lift and wait until it is there.
+@@ -842,9 +842,9 @@
+         if not self._lift_online():
+             time.sleep(fallback_wait)
+             return True
+-        deadline = time.time() + self.p_lift_timeout
++        deadline = time.monotonic() + self.p_lift_timeout
+         time.sleep(0.5)                 # let the controller take the command
+-        while time.time() < deadline:
++        while time.monotonic() < deadline:
+             if self._cancel_requested:
+                 return False
+             lift = self._lift
+@@ -862,7 +862,7 @@
+ 
+     def _board_cb(self, msg: HoverboardStatus):
+         self._board = msg
+-        self._board_time = time.time()
++        self._board_time = time.monotonic()
+         if msg.online and msg.battery_low and not self._battery_warned:
+             self._battery_warned = True
+             self._log(f"⚠ Battery low ({msg.battery_voltage:.1f} V, {msg.battery_percent} %). "
+@@ -994,7 +994,7 @@
+         if not f["managed"]:
+             self._log(f"Fleet manager {cmd.get('manager', '')} connected; "
+                       "drives now follow fleet traffic control.")
+-        elif time.time() - f["beat"] > f["ttl"]:
++        elif time.monotonic() - f["beat"] > f["ttl"]:
+             self._log("Fleet manager is back.")
+         if hold and not f["hold"]:
+             self._log(f"Holding for {by or 'another robot'}"
+@@ -1019,7 +1019,7 @@
+             except (TypeError, ValueError, KeyError, AttributeError):
+                 # Bad back-off: ignore it, but keep the heartbeat (below) so the lease stays alive.
+                 f["retreat"] = None
+-        f.update(managed=True, manager=str(cmd.get("manager", "")), beat=time.time(), ttl=ttl,
++        f.update(managed=True, manager=str(cmd.get("manager", "")), beat=time.monotonic(), ttl=ttl,
+                  hold=hold, by=by, reason=str(cmd.get("reason", "")))
+ 
+     def _handle_fleet_detach(self):
+@@ -1029,7 +1029,7 @@
+ 
+     def _fleet_lease_lost(self):
+         f = self._fleet
+-        return f["managed"] and time.time() - f["beat"] > f["ttl"]
++        return f["managed"] and time.monotonic() - f["beat"] > f["ttl"]
+ 
+     def _fleet_held(self):
+         return self._fleet["managed"] and (self._fleet["hold"] or self._fleet_lease_lost())
+@@ -1440,9 +1440,9 @@
+         )
+ 
+         # Wait for goal acceptance (callbacks fire from the main executor)
+-        t0 = time.time()
++        t0 = time.monotonic()
+         while not future.done():
+-            if time.time() - t0 > self.p_nav_timeout:
++            if time.monotonic() - t0 > self.p_nav_timeout:
+                 self._log("Nav2 goal send timed out!")
+                 self._cancel_if_accepted_late(future)
+                 return False
+@@ -1764,8 +1764,8 @@
+     def _turn_in_place(self, yaw, tol=0.05, timeout=15.0):
+         """Rotate on the spot to *yaw* (map frame), closed-loop on TF."""
+         dt = 1.0 / self.p_drive_rate
+-        t0 = time.time()
+-        while time.time() - t0 < timeout:
++        t0 = time.monotonic()
++        while time.monotonic() - t0 < timeout:
+             if self._cancel_requested or self._paused:
+                 break
+             pose = self._get_tf_pose("map")
+@@ -2057,9 +2057,9 @@
+         if hasattr(goal, "goal_checker_id"):
+             goal.goal_checker_id = "general_goal_checker"
+         future = self._follow_client.send_goal_async(goal)
+-        t0 = time.time()
++        t0 = time.monotonic()
+         while not future.done():
+-            if time.time() - t0 > self.p_nav_timeout:
++            if time.monotonic() - t0 > self.p_nav_timeout:
+                 self._cancel_if_accepted_late(future)
+                 return False
+             time.sleep(self.p_nav_poll)
+@@ -2069,9 +2069,9 @@
+             return False
+         self._nav_goal_handle = handle      # so STOP / E-STOP cancel it at once
+         result = handle.get_result_async()
+-        t0 = time.time()
++        t0 = time.monotonic()
+         while not result.done():
+-            if self._cancel_requested or self._paused or self._fleet_lease_lost() or time.time() - t0 > 60:
++            if self._cancel_requested or self._paused or self._fleet_lease_lost() or time.monotonic() - t0 > 60:
+                 handle.cancel_goal_async()
+                 self._nav_goal_handle = None
+                 return False
+@@ -2103,9 +2103,9 @@
+             goal.goal_checker_id = "general_goal_checker"
+ 
+         future = self._follow_client.send_goal_async(goal)
+-        t0 = time.time()
++        t0 = time.monotonic()
+         while not future.done():
+-            if time.time() - t0 > self.p_nav_timeout:
++            if time.monotonic() - t0 > self.p_nav_timeout:
+                 self._log("  Lane curve goal send timed out.")
+                 self._cancel_if_accepted_late(future)
+                 return None
+@@ -2117,7 +2117,7 @@
+ 
+         self._nav_goal_handle = handle
+         result_future = handle.get_result_async()
+-        t0 = time.time()
++        t0 = time.monotonic()
+         while not result_future.done():
+             if self._cancel_requested or self._paused:
+                 try:
+@@ -2132,7 +2132,7 @@
+                     pass
+                 self._nav_goal_handle = None
+                 return "held"
+-            if time.time() - t0 > self.p_lane_timeout:
++            if time.monotonic() - t0 > self.p_lane_timeout:
+                 handle.cancel_goal_async()
+                 self._log("  Lane curve timed out.")
+                 return None
+@@ -2263,6 +2263,9 @@
+         stalled, else the timestamp the stall began.
+         """
+         cmd_mag = math.hypot(vx, vy)
++        if self._odom_time is None or time.monotonic() - self._odom_time > 0.5:
++            # No fresh measured speed: a frozen reading would look like a stall forever.
++            return vx, vy, None
+         act_mag = math.hypot(self._odom_vel[0], self._odom_vel[1])
+         # Stalled if we want to move but are dragging at < stall_ratio of the
+         # command (or essentially stopped).  This catches the partial drag at
+@@ -2270,7 +2273,7 @@
+         stall_thresh = max(self.p_stall_speed_eps,
+                            self.p_stall_ratio * cmd_mag)
+         if cmd_mag > self.p_stall_speed_eps and act_mag < stall_thresh:
+-            now = time.time()
++            now = time.monotonic()
+             if stall_since is None:
+                 return vx, vy, now
+             if now - stall_since > self.p_stall_time:
+@@ -2433,7 +2436,7 @@
+         retries = 0
+         lost = 0
+         lost_limit = int(self.p_dock_lost_timeout * self.p_dock_rate)
+-        t0 = time.time()
++        t0 = time.monotonic()
+         last_log = 0.0
+         stall_since = None
+         self._log(f"  Docking servo: locking onto {label} legs...")
+@@ -2442,7 +2445,7 @@
+             if self._cancel_requested or self._paused:
+                 self._cmd_vel_pub.publish(Twist())
+                 return False
+-            if time.time() - t0 > self.p_dock_timeout:
++            if time.monotonic() - t0 > self.p_dock_timeout:
+                 self._cmd_vel_pub.publish(Twist())
+                 self._log("  Docking timed out.")
+                 return False
+@@ -2524,7 +2527,7 @@
+             self._cmd_vel_pub.publish(twist)
+ 
+             # Throttled live telemetry (~1 Hz) for tuning.
+-            now = time.time()
++            now = time.monotonic()
+             if now - last_log > 1.0:
+                 last_log = now
+                 ov = self._odom_vel
+@@ -2544,7 +2547,7 @@
+         """
+         pos_tol = self.p_drive_pos_tol if pos_tol is None else pos_tol
+         dt = 1.0 / self.p_drive_rate
+-        t0 = time.time()
++        t0 = time.monotonic()
+         if label:
+             self._log(f"  Driving to ({tx:.2f}, {ty:.2f}) [{label}]...")
+ 
+@@ -2552,7 +2555,7 @@
+             if self._cancel_requested or self._paused:
+                 self._cmd_vel_pub.publish(Twist())
+                 return False
+-            if time.time() - t0 > self.p_drive_timeout:
++            if time.monotonic() - t0 > self.p_drive_timeout:
+                 self._cmd_vel_pub.publish(Twist())
+                 self._log("  Drive-to-point timed out.")
+                 return False
+@@ -2601,7 +2604,7 @@
+         x0, y0, yaw0 = start
+         c0, s0 = math.cos(yaw0), math.sin(yaw0)
+         dt = 1.0 / self.p_drive_rate
+-        t0 = time.time()
++        t0 = time.monotonic()
+         stall_since = None
+         if label:
+             self._log(f"  {label} ({distance:+.2f} m, closed-loop)...")
+@@ -2610,7 +2613,7 @@
+             if self._cancel_requested or self._paused:
+                 self._cmd_vel_pub.publish(Twist())
+                 return False
+-            if time.time() - t0 > self.p_drive_timeout:
++            if time.monotonic() - t0 > self.p_drive_timeout:
+                 self._cmd_vel_pub.publish(Twist())
+                 self._log("  Straight drive timed out.")
+                 return False
+@@ -2772,8 +2775,8 @@
+             if not self._on_mission_thread():
+                 future.add_done_callback(report)
+                 return
+-            t0 = time.time()
+-            while not future.done() and time.time() - t0 < 3.0:
++            t0 = time.monotonic()
++            while not future.done() and time.monotonic() - t0 < 3.0:
+                 time.sleep(0.05)
+             if future.done():
+                 report(future)
+@@ -2915,7 +2918,7 @@
+ 
+     def _hardware_state(self):
+         """E-stop controller and battery for the GUI; None on a robot without them (simulation)."""
+-        now = time.time()
++        now = time.monotonic()
+         safety = battery = None
+         if self._safety is not None and now - self._safety_time < 1.5:
+             m = self._safety
+@@ -2929,7 +2932,7 @@
+         return safety, battery
+ 
+     def _lift_state(self):
+-        if self._lift is None or time.time() - self._lift_time >= 1.5:
++        if self._lift is None or time.monotonic() - self._lift_time >= 1.5:
+             return None
+         m = self._lift
+         return {"online": m.online, "state": m.state, "fault": m.fault, "homed": m.homed,

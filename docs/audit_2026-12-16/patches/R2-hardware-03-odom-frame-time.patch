@@ -1,0 +1,61 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -384,11 +384,12 @@
+             # While e-stopped the wheels get 0 rpm, so release never resumes a stale command.
+             v, wz = self._cmd if fresh and not (self._estop_requested or safety_stop) else (0.0, 0.0)
+             ticks = b.ticks if self._fresh(b.ticks_time, now, self.feedback_timeout) else None
++            ticks_time = b.ticks_time
+             # A board that stopped reporting (power cut) must not leave its last speed in /odom.
+             rpm = b.rpm if self._fresh(b.motion_time, now, self.feedback_timeout) else (0, 0)
+ 
+         self._send_wheel_command(v, wz)
+-        self._publish_odometry(ticks, rpm, now)
++        self._publish_odometry(ticks, ticks_time, rpm, now)
+ 
+     def _send_wheel_command(self, v, wz):
+         rpm = [hb.rad_s_to_rpm(w) for w in self.kin.inverse(v, wz)]
+@@ -399,13 +400,16 @@
+         self._moving = max(abs(r) for r in rpm) > MOVING_RPM
+         self._send(hb.cmd_id(self.board.node_id), hb.encode_cmd(rpm[0], rpm[1]))
+ 
+-    def _publish_odometry(self, ticks, rpm, now):
++    def _publish_odometry(self, ticks, ticks_time, rpm, now):
+         odo = self.odometry
+         if ticks is None:
+             # Board silent (unpowered by the e-stop relay, or unplugged): its counters restart
+             # at 0, so the next sample only sets the baseline. The pose is held, the twist is 0.
+             odo.reset_baseline()
+-        elif not odo.update(ticks, rpm, now):
++        # ticks_time is when the frame arrived, not when this timer ran: the timer and the 50 Hz
++        # frames drift against each other, so a step may see the same frame twice or skip one,
++        # and only the arrival times give the right interval for the jump check.
++        elif not odo.update(ticks, rpm, ticks_time):
+             self.get_logger().warning(
+                 "Hall tick jump (board restarted?), re-baselining odometry",
+                 throttle_duration_sec=2.0)
+--- a/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
+@@ -361,3 +361,23 @@
+         hb.DiffDriveKinematics(0.08, -0.5)
+     with pytest.raises(ValueError, match="ticks_per_revolution"):
+         hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 0)
++
++
++def test_odometry_same_frame_twice_and_a_skipped_frame():
++    # The bridge passes the frame arrival time, so a timer step that sees the same frame again
++    # adds nothing, and one that missed a frame integrates both steps over the right interval.
++    odo = hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 90.0)
++    rpm = (100.0, 100.0)                          # 150 ticks/s at 90 ticks per revolution
++    assert odo.update((0, 0), rpm, 1.00)
++    assert odo.update((3, 3), rpm, 1.02)
++    assert odo.update((3, 3), rpm, 1.02)          # same frame again
++    assert odo.update((9, 9), rpm, 1.06)          # one frame skipped
++    assert odo.x == pytest.approx(9 * 2 * math.pi * 0.08 / 90.0)
++
++
++def test_odometry_counts_through_the_int32_wrap():
++    odo = hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 90.0)
++    rpm = (100.0, 100.0)
++    assert odo.update((2147483646, 2147483646), rpm, 0.0)
++    assert odo.update((-2147483647, -2147483647), rpm, 0.02)   # +3 ticks across the wrap
++    assert odo.x == pytest.approx(3 * 2 * math.pi * 0.08 / 90.0)

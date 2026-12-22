@@ -1,0 +1,88 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -293,6 +293,7 @@
+         self.machine = machine
+         self.info = {}            # latest /api/robot payload (identity + settings)
+         self.host = None
++        self.host_at = -math.inf  # last time the robot answered from self.host
+         self.seen = -math.inf     # last beacon / poll (ages use time.monotonic, not the wall clock)
+         self.adopted = False
+         self.link = None          # RosLink while adopted
+@@ -559,6 +560,15 @@
+     return r
+ 
+ 
++def _resolve(host):
++    """A robot added by name (amr-03.local) must compare equal to the address its beacons
++    come from."""
++    try:
++        return socket.gethostbyname(host)
++    except (OSError, UnicodeError):
++        return host
++
++
+ def _seen(info, host):
+     """A beacon or a poll answered: create or refresh the robot."""
+     key = info.get("machine") if isinstance(info, dict) else None
+@@ -570,8 +580,13 @@
+             r = _robots[key] = Robot(key)
+             event(f"Found {info.get('id') or 'a new robot'} at {host}"
+                   f"{'' if info.get('id') else ' (needs first-time setup)'}.", key)
++        now = time.monotonic()
++        if r.host and r.host != host and (r.linked() or now - r.host_at < BEACON_LOST):
++            host = r.host   # on Ethernet and Wi-Fi at once: stay on the address that works
++        elif host:
++            r.host_at = now
+         moved = r.host and r.host != host
+-        r.host, r.seen = host, time.monotonic()
++        r.host, r.seen = host, now
+         old_id = r.info.get("id")
+         r.info = _clean_info(info)
+         if r.adopted and (moved or old_id != r.info.get("id")):
+@@ -616,7 +631,7 @@
+     for host in list(_manual_hosts):
+         h, _, port = host.partition(":")
+         try:
+-            _seen(_http(f"http://{h}:{port or 8088}/api/robot", timeout=1.5), h)
++            _seen(_http(f"http://{h}:{port or 8088}/api/robot", timeout=1.5), _resolve(h))
+         except ApiError:
+             pass
+     with _L:
+@@ -1446,7 +1461,9 @@
+     settings = {k: job.result[k] for k in ("name", "domain_id") if job.result.get(k) not in (None, "")}
+     if settings:
+         info = _http(f"http://{host}:8088/api/robot", method="POST", body=json.dumps(settings).encode())
+-    r = _seen(info, host)
++    r = _seen(info, _resolve(host))
++    if r is None:
++        raise provision.ProvisionError(f"{host}:8088 answers, but not as a robot launcher.")
+     with _L:
+         if job.result.get("user"):
+             _ssh_users[r.machine] = _ssh_users[host] = job.result["user"]
+@@ -1668,7 +1685,7 @@
+                     raise ApiError(400, "Type the robot's IP address or hostname.")
+                 port = q.get("port") or "8088"
+                 info = _http(f"http://{host}:{port}/api/robot", timeout=3)
+-                r = _seen(info, socket.gethostbyname(host))
++                r = _seen(info, _resolve(host))
+                 if r is None:
+                     raise ApiError(502, f"{host}:{port} answers, but not as a robot launcher.")
+                 _manual_hosts.add(f"{host}:{port}")
+@@ -1690,6 +1707,8 @@
+                 speed = r.info.get("max_speed")
+                 return self._json(200, {"ok": True, "speed": speed})
+             if r and method == "POST" and action in ("release", "forget"):
++                # Looked up before the lock: a name can take seconds to resolve.
++                known = {h: _resolve(h.split(":")[0]) for h in list(_manual_hosts)} if action == "forget" else {}
+                 with _L:
+                     # adopted goes false with the link taken, so the supervisor
+                     # cannot relink the robot in between.
+@@ -1697,7 +1716,7 @@
+                     r.adopted, r.hold, r.mission = False, None, None
+                     if action == "forget":
+                         _robots.pop(r.machine, None)
+-                        _manual_hosts.difference_update({h for h in _manual_hosts if h.split(":")[0] == r.host})
++                        _manual_hosts.difference_update({h for h, ip in known.items() if r.host in (ip, h.split(":")[0])})
+                 if link and not link.detach():
+                     event(f"{r.label} could not be told it left the fleet. If it holds position, "
+                           "restart its stack.", r.machine, "warn")

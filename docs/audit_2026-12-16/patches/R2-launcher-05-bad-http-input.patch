@@ -1,0 +1,99 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -79,6 +79,7 @@
+ }
+ MAP_EXTS = (".yaml", ".pgm", ".posegraph", ".data", ".orig.pgm")
+ NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")  # \Z: "$" would accept a trailing newline
++TRASH_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}__\d+\Z")  # as _delete() makes them
+ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ MAX_UPLOAD = 64 * 1024 * 1024
+ 
+@@ -739,7 +740,8 @@
+ 
+ 
+ def _restore(trash_id):
+-    if not trash_id or "/" in trash_id or "\\" in trash_id or ".." in trash_id:
++    # "." would pass a separator check and empty the whole trash into the maps folder.
++    if not TRASH_ID_RE.match(trash_id or ""):
+         raise ApiError(400, "Bad trash id.")
+     src = os.path.join(TRASH_DIR, trash_id)
+     if not os.path.isdir(src):
+@@ -796,7 +798,10 @@
+         if method == "GET" and path == "/api/status":
+             return self._json(200, _status())
+         if method == "GET" and path == "/api/logs":
+-            after = int(q.get("after", "0") or 0)
++            try:
++                after = int(q.get("after", "0") or 0)
++            except ValueError:
++                raise ApiError(400, "after must be a number.")
+             with _lock:
+                 lines = [l for l in _logs if l["seq"] > after]
+             return self._json(200, {"lines": lines, "last": _seq[0]})
+@@ -826,8 +831,21 @@
+                 return self._maps(method, parts[2:], q)
+         raise ApiError(404, "Not found.")
+ 
++    # A client that stalls mid-upload must not hold its thread (and _maps_lock) for good. It also caps
++    # the time to send one response, so keep it generous for map bundles on slow Wi-Fi.
++    timeout = 120
++
++    def _length(self):
++        try:
++            length = int(self.headers.get("Content-Length", "0"))
++        except ValueError:
++            raise ApiError(400, "Bad Content-Length.")
++        if length < 0:   # rfile.read(-1) would wait until the client hangs up
++            raise ApiError(400, "Bad Content-Length.")
++        return length
++
+     def _body_json(self):
+-        length = int(self.headers.get("Content-Length", "0"))
++        length = self._length()
+         if length > 64 * 1024:
+             raise ApiError(413, "Body too large.")
+         try:
+@@ -870,7 +888,7 @@
+         if action == "bundle" and method == "PUT":
+             _check_name(name)
+             _require_unused(name, "replace")
+-            length = int(self.headers.get("Content-Length", "0"))
++            length = self._length()
+             if length <= 0 or length > map_bundle.MAX_BUNDLE:
+                 raise ApiError(413, "Bundle too large.")
+             try:
+@@ -882,7 +900,7 @@
+             _log(f"Map '{name}' received from the fleet ({fp}).")
+             return self._json(200, {"ok": True, "map": _map_info(name)})
+         if action == "pgm" and method == "PUT":
+-            length = int(self.headers.get("Content-Length", "0"))
++            length = self._length()
+             if length <= 0 or length > MAX_UPLOAD:
+                 raise ApiError(413, "Image too large.")
+             return self._json(200, {"ok": True, "map": _put_pgm(name, self.rfile.read(length))})
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
+@@ -118,3 +118,23 @@
+     assert killed == ([(shell, True)] if orphans else [])
+     assert ls._proc["popen"] is None and ls._proc["stopping"] is False
+     assert (ls._last_exit["code"], ls._last_exit["mode"]) == (-9, "mapping")
++
++
++@pytest.mark.parametrize("trash_id", ["", ".", "..", "a", "a/b__1", "a__1/..", "../a__1"])
++def test_restore_rejects_bad_trash_ids(tmp_path, monkeypatch, trash_id):
++    (tmp_path / "trash" / "old__1").mkdir(parents=True)
++    monkeypatch.setattr(ls, "TRASH_DIR", str(tmp_path / "trash"))
++    monkeypatch.setattr(ls, "MAPS_DIR", str(tmp_path / "maps"))
++    with pytest.raises(ls.ApiError) as e:
++        ls._restore(trash_id)
++    assert e.value.code == 400
++    assert (tmp_path / "trash" / "old__1").is_dir()
++
++
++@pytest.mark.parametrize("header", ["-1", "abc", "1.5"])
++def test_bad_content_length(header):
++    h = ls.Handler.__new__(ls.Handler)
++    h.headers = {"Content-Length": header}
++    with pytest.raises(ls.ApiError) as e:
++        h._length()
++    assert e.value.code == 400

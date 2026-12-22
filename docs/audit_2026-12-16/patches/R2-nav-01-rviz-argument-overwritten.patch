@@ -1,0 +1,27 @@
+--- a/RaspberryPi_ROS2/src/amr_navigation/launch/navigation.launch.py
++++ b/RaspberryPi_ROS2/src/amr_navigation/launch/navigation.launch.py
+@@ -170,7 +170,9 @@
+     )
+ 
++    # rviz goes before bringup: an include sets its launch arguments in this file's scope too, so
++    # after it "rviz" is the "false" passed to the bringup and RViz would never open.
+     return LaunchDescription(args + [
++        rviz,
+         bringup,
+-        rviz,
+         TimerAction(
+             period=LaunchConfiguration("start_delay"),
+--- a/RaspberryPi_ROS2/src/amr_mapping/launch/mapping.launch.py
++++ b/RaspberryPi_ROS2/src/amr_mapping/launch/mapping.launch.py
+@@ -63,8 +63,10 @@
+         condition=IfCondition(LaunchConfiguration("rviz")),
+     )
+ 
++    # rviz goes before bringup: an include sets its launch arguments in this file's scope too, so
++    # after it "rviz" is the "false" passed to the bringup and RViz would never open.
+     return LaunchDescription(args + [
++        rviz,
+         bringup,
+-        rviz,
+         TimerAction(period=LaunchConfiguration("start_delay"), actions=[scan_pipeline, slam]),
+     ])

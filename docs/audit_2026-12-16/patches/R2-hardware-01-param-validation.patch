@@ -1,0 +1,96 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/hoverboard.py
+@@ -341,6 +341,21 @@
+         return None
+ 
+ 
++def require_positive(name, value):
++    """Return value if it is a finite number above 0, otherwise raise ValueError naming the parameter.
++
++    Guards the node parameters: a zero wheel radius divides by zero in the control loop, and a
++    negative wheel speed limit would scale every command through a negative factor (wheels reversed).
++    """
++    try:
++        ok = math.isfinite(value) and value > 0
++    except TypeError:
++        ok = False
++    if not ok:
++        raise ValueError(f"parameter {name} must be a finite number above 0, got {value!r}")
++    return value
++
++
+ def tick_delta(new, old):
+     """Difference of two int32 hall counters, robust to wrap-around."""
+     d = (new - old) & 0xFFFFFFFF
+@@ -362,8 +377,8 @@
+     """
+ 
+     def __init__(self, wheel_radius, wheel_separation):
+-        self.r = wheel_radius
+-        self.half_track = wheel_separation / 2.0
++        self.r = require_positive("wheel_radius", wheel_radius)
++        self.half_track = require_positive("wheel_separation", wheel_separation) / 2.0
+ 
+     def inverse(self, v, wz):
+         """Body twist -> (left, right) wheel angular speeds."""
+@@ -390,7 +405,7 @@
+ 
+     def __init__(self, kinematics, ticks_per_rev):
+         self.kin = kinematics
+-        self.ticks_per_rev = ticks_per_rev
++        self.ticks_per_rev = require_positive("ticks_per_revolution", ticks_per_rev)
+         self.x = self.y = self.yaw = 0.0
+         self.wheel_angle = [0.0, 0.0]
+         self._last_ticks = None
+--- a/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/amr_hardware/can_bridge.py
+@@ -119,6 +119,15 @@
+         self.imu = hb.ImuAssembler(param("imu_send_divider", 2))
+         rate = param("rate", 50.0)
+         status_rate = param("status_rate", 10.0)
++        # Refuse to start on values that would crash a timer or drive the wheels wrongly
++        # (a negative max_wheel_rpm reverses every command). The kinematics check their own.
++        for name, value in (("max_wheel_rpm", self.max_rpm), ("cmd_vel_timeout", self.cmd_timeout),
++                            ("status_timeout", self.status_timeout),
++                            ("feedback_timeout", self.feedback_timeout),
++                            ("indicator_timeout", self.indicator_timeout),
++                            ("imu_timeout", self.imu_timeout), ("rate", rate),
++                            ("status_rate", status_rate)):
++            hb.require_positive(name, value)
+ 
+         self._lock = threading.Lock()
+         self._cmd = (0.0, 0.0)
+@@ -590,6 +599,10 @@
+     rclpy.init(args=args)
+     try:
+         node = CanBridge()
++    except ValueError as e:
++        rclpy.logging.get_logger("can_bridge").fatal(f"Bad configuration: {e} (config/hardware.yaml)")
++        rclpy.try_shutdown()
++        raise SystemExit(1)
+     except (OSError, can.CanError) as e:
+         rclpy.logging.get_logger("can_bridge").fatal(
+             f"Cannot open the CAN interface: {e}. See docs/hardware.md (CAN bus).")
+--- a/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
+@@ -344,3 +344,20 @@
+     m = asm.feed(hb.IMU_MAG_ID, db.encode_message(
+         "IMU_MAG", {"mag_x": 21.5, "mag_y": -3.2, "mag_z": -40.0, "counter_low": 9}), 0)
+     assert m.field == pytest.approx((21.5e-6, -3.2e-6, -40e-6))
++
++
++def test_require_positive_rejects_values_that_would_crash_or_reverse():
++    assert hb.require_positive("rate", 50.0) == 50.0
++    assert hb.require_positive("board_id", 1) == 1
++    for bad in (0, 0.0, -150.0, math.nan, math.inf, None, "x"):
++        with pytest.raises(ValueError, match="max_wheel_rpm"):
++            hb.require_positive("max_wheel_rpm", bad)
++
++
++def test_kinematics_and_odometry_refuse_bad_geometry():
++    with pytest.raises(ValueError, match="wheel_radius"):
++        hb.DiffDriveKinematics(0.0, 0.5)
++    with pytest.raises(ValueError, match="wheel_separation"):
++        hb.DiffDriveKinematics(0.08, -0.5)
++    with pytest.raises(ValueError, match="ticks_per_revolution"):
++        hb.WheelOdometry(hb.DiffDriveKinematics(0.08, 0.5), 0)

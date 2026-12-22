@@ -1,0 +1,21 @@
+--- a/RaspberryPi_ROS2/src/amr_bringup/scripts/rich_teleop_tui.py
++++ b/RaspberryPi_ROS2/src/amr_bringup/scripts/rich_teleop_tui.py
+@@ -15,6 +15,7 @@
+ from geometry_msgs.msg import Twist
+ from nav_msgs.msg import Odometry
+ from rclpy.node import Node
++from rclpy.signals import SignalHandlerOptions
+ from rich import box
+ from rich.layout import Layout
+ from rich.live import Live
+@@ -293,7 +294,9 @@
+ 
+ 
+ def main() -> None:
+-    rclpy.init()
++    # Without rclpy's own Ctrl+C handler: it shuts ROS down before the stop below is sent, publishing
++    # it then raises, and Gazebo (no command timeout) keeps driving on the last command.
++    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+     node = RichTeleopNode()
+ 
+     try:

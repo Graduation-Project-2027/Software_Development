@@ -1,0 +1,40 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -1321,6 +1321,8 @@
+ 
+ 
+ def _clean_layout(body):
++    if not all(isinstance(body[k], list) for k in ("lanes", "racks", "drop_zones")):
++        raise ValueError("incomplete layout")   # a missing list would erase it on every robot
+     def pts(lane):
+         return [{"x": _finite(p["x"]), "y": _finite(p["y"])} for p in lane.get("points", [])]
+     lanes = [{"id": str(l.get("id") or f"lane_{i}"), "name": str(l.get("name", "")), "points": pts(l),
+@@ -1345,8 +1347,15 @@
+     try:
+         clean = _clean_layout(body)
+     except (KeyError, TypeError, ValueError, AttributeError):
+-        raise ApiError(400, "Layout needs lanes with points, and racks/zones with id, x, y.")
++        raise ApiError(400, "Layout needs the lists lanes, racks and drop_zones: lanes with points, "
++                            "racks and zones with id, x, y.")
+     with _L:
++        if source is None:
++            # The GUI sends back the whole layout it last loaded and never edits occupancy, so
++            # what the robots reported wins. An import takes the robot's own occupancy.
++            states = {it["id"]: it["state"] for it in _layout["racks"] + _layout["drop_zones"] if it.get("state")}
++            for it in clean["racks"] + clean["drop_zones"]:
++                it["state"] = states.get(it["id"], it["state"])
+         _layout.update(clean)
+         if "map" in body:
+             _layout["map"] = body["map"]
+@@ -1891,9 +1900,9 @@
+             if method == "POST" and rest[1:] == ["import"]:
+                 r = _get_robot(q.get("robot", ""))
+                 loc = (r.mission or {}).get("locations")
+-                if not loc:
++                if not loc or not any(loc[k] for k in ("lanes", "racks", "drop_zones")):
+                     raise ApiError(409, f"{r.label} has not reported a layout yet.")
+-                body = {**loc, "map": (_map_of(r) or [None])[0]}
++                body = {**{k: loc[k] for k in ("lanes", "racks", "drop_zones")}, "map": (_map_of(r) or [None])[0]}
+                 return self._json(200, {"ok": True, "layout": _set_layout(body, source=r.label)})
+ 
+         if rest[:1] == ["maps"]:

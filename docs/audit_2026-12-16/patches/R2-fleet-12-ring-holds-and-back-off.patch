@@ -1,0 +1,405 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -92,6 +92,7 @@
+ RELEASE_AFTER = 1.0        # s a conflict must stay clear before a hold lifts
+ STUCK_AFTER = 4.0          # s the robot with right of way may stand still before the order flips
+ BREAK_FOR = 6.0            # s a hold-loop breaker keeps right of way
++RING_PAUSE = 2.0           # s between two moves in a ring, so the last robot has stopped
+ ROBOT_R = math.hypot(0.35, 0.32)       # bounding radius, empty
+ CARRY_R = math.hypot(0.525, 0.525)     # bounding radius, carrying a rack
+ RACK_SIDE = 0.95                       # rack footprint (square), as the GUI draws it
+@@ -107,6 +108,7 @@
+ _retreats = {}             # robot pair -> back-off record (head-on on a lane)
+ _breakers = {}             # robot -> {"until", "from"}: hold-loop right of way
+ _breaker_failed = {}       # robot -> until: was given right of way and did not move
++_ring = {"since": {}, "reported": set(), "go": None, "ended": -math.inf}  # rings where nobody's way is clear
+ _no_retreat = {}           # robot pair -> until: a back-off didn't help, don't plan another
+ _layout = {"rev": 0, "map": None, "lanes": [], "racks": [], "drop_zones": [],
+            "lane_corner_radius": 0.6, "sync": True, "source": None, "updated": None}
+@@ -965,6 +967,40 @@
+             -(r.moving_since or time.monotonic()), r.label)
+ 
+ 
++def _ring_room(r, bots, waiting):
++    """Metres r can drive along its claim without coming within the conflict distance of
++    another robot or of its claim. The robot behind it in the ring already claims the spot r
++    stands on; as long as that robot waits, r only may not get any closer to its claim."""
++    lanes = _layout["lanes"] if _layout["rev"] else []
++    bay = _Bays(lanes, _layout["racks"] + _layout["drop_zones"]) if lanes else None
++    others = []
++    for o in bots:
++        if o is r or not _same_map(o, r):
++            continue
++        need = _radius(r) + _radius(o) + CLEARANCE
++        path = o.claim[1:]
++        limit = need
++        if path and o.machine in waiting:
++            limit = min(need, _gap(r.claim[:1], path, bay, _radius(r), _radius(o)) - 1e-6)
++        others.append((o, need, path, limit))
++    room, last = 0.0, r.claim[0]
++    for p in r.claim[1:]:
++        for o, need, path, limit in others:
++            if _gap([p], o.claim[:1], bay, _radius(r), _radius(o)) < need:
++                return room
++            if path and _gap([p], path, bay, _radius(r), _radius(o)) < limit:
++                return room
++        room += math.hypot(p[0] - last[0], p[1] - last[1])
++        last = p
++    return room
++
++
++def _ring_stretch(r):
++    """Metres that must stay free ahead of a robot moving up in a ring: what it covers
++    between a tick that says stop and standing still."""
++    return max(0.6, 1.5 * float((r.mission or {}).get("speed") or 0.4))
++
++
+ def _traffic_tick():
+     now = time.monotonic()
+     with _L:
+@@ -988,9 +1024,26 @@
+         wants = {}   # yielder key -> (winner, reason, retreat)
+         seen = set()
+         handled = set()
++        clearing = set()   # robots waiting for the one backing off for them to be out of the way
+         lanes = _layout["lanes"] if _layout["rev"] else []
+         sites = _layout["racks"] + _layout["drop_zones"]
+         bay = _Bays(lanes, sites) if lanes else None
++        def wait_for_back_off(lo, hi, rt, reach):
++            """hi has right of way, but lo is still on its way out of it: hi drives on only
++            where neither lo nor the rest of its back-off comes into its next metres."""
++            path = [tuple(p) for p in rt["path"]]
++            lp = _pose(lo)[:2]
++            k = min(range(len(path)), key=lambda i: math.hypot(path[i][0] - lp[0], path[i][1] - lp[1]))
++            rest = [lp] + path[k:]
++            if rt["into"]:
++                site = (rt["into"]["x"], rt["into"]["y"])
++                if math.dist(lp, site) < math.dist(path[-1], site):
++                    rest = [lp]     # past the lane foot, on its way in
++                rest.append(site)
++            if _driving(hi) and len(hi.claim) > 1 and _gap(hi.claim[1:], rest, bay, _radius(hi), _radius(lo)) < reach:
++                wants[hi.machine] = (lo, f"waits until {lo.label} has backed off", None)
++                clearing.add(hi.machine)
++
+         # Robots backing off stay held until the robot they made way for no
+         # longer drives past the spot they left (or past them).
+         for pair, rt in list(_retreats.items()):
+@@ -1004,7 +1057,7 @@
+             # Backed off and the other still can't get past: the back-off
+             # didn't help. Drop it (no new one for this pair for a while) so
+             # the deadlock breaker decides instead.
+-            if not hi.hold and now - rt["at"] > 2 * STUCK_AFTER and stuck(lo, rt["at"]) and stuck(hi, rt["at"]):
++            if (not hi.hold or hi.hold["by"] == lo.machine) and now - rt["at"] > 2 * STUCK_AFTER and stuck(lo, rt["at"]) and stuck(hi, rt["at"]):
+                 del _retreats[pair]
+                 _no_retreat[pair] = now + 20
+                 if lo.hold:
+@@ -1017,6 +1070,7 @@
+                 wants[lo.machine] = (hi, f"backing off for {hi.label}", rt)
+                 conflicts.append({"a": hi.machine, "b": lo.machine, "kind": "yield",
+                                   "reason": "backing off to let it pass", "gap": 0.0})
++                wait_for_back_off(lo, hi, rt, reach)
+             else:
+                 del _retreats[pair]
+                 go_now.add(lo.machine)
+@@ -1076,6 +1130,7 @@
+                             wants[lo.machine] = (hi, f"backing off for {hi.label}", rt)
+                             conflicts.append({"a": hi.machine, "b": lo.machine, "kind": "yield",
+                                               "reason": "backing off to let it pass", "gap": round(gap, 2)})
++                            wait_for_back_off(lo, hi, rt, reach)
+                             continue
+ 
+                     # Deadlock breaker: right of way that goes nowhere flips.
+@@ -1130,6 +1185,20 @@
+         # Hold loops (A waits for B, B for C, C for A) never resolve pair by
+         # pair: one robot in the loop gets right of way for BREAK_FOR, the
+         # highest-ranked whose path is not physically blocked.
++        # A robot moving up in a ring goes on only while the stretch ahead stays free.
++        go = _ring["go"]
++        if go:
++            r = _robots.get(go["key"])
++            ok = r in bots and _driving(r) and r.machine in wants and wants[r.machine][2] is None
++            if ok and now - go["at"] > STUCK_AFTER and stuck(r, go["at"]):
++                _breaker_failed[r.machine] = now + 20.0
++                ok = False
++            if ok and _ring_room(r, bots, wants) >= _ring_stretch(r):
++                del wants[r.machine]
++                go_now.add(r.machine)
++            else:
++                _ring.update(go=None, ended=now)
++        rings = set()
+         waits_on = {k: w[0].machine for k, w in wants.items()}
+         visited = set()
+         for start in list(waits_on):
+@@ -1142,7 +1211,9 @@
+             if k not in at:
+                 continue
+             loop = chain[at[k]:]
+-            cand = [c for c in loop if wants[c][2] is None]
++            if _ring["go"]:
++                continue   # one at a time
++            cand = [c for c in loop if wants[c][2] is None and c not in clearing]
+ 
+             def unblocked(c):
+                 # Its way ahead must be clear of every robot's body, not just
+@@ -1154,6 +1225,41 @@
+             cand = [c for c in cand if _breaker_failed.get(c, 0) <= now]
+             pool = [c for c in cand if unblocked(c)]
+             if not pool:
++                # Everyone stands in the next one's way. After a few seconds one robot moves
++                # up as far as that is safe, which opens the way for the one behind it.
++                ring = "|".join(sorted(loop))
++                rings.add(ring)
++                since = _ring["since"].setdefault(ring, now)
++                if any(wants[c][2] for c in loop):
++                    # One of them is backing off. If that got nobody moving, drop it.
++                    if now - since > 2 * STUCK_AFTER and all(stuck(_robots[c], since) for c in loop):
++                        for pair in [p for p, rt in _retreats.items() if rt["loser"] in loop]:
++                            del _retreats[pair]
++                            _no_retreat[pair] = now + 20
++                        event(f"Backing off didn't free {', '.join(_robots[c].label for c in loop)}; "
++                              "trying another way.", loop[0], "warn")
++                    continue
++                if now - since <= STUCK_AFTER or now - _ring["ended"] <= RING_PAUSE or any(
++                        b["until"] > now for b in _breakers.values()):
++                    continue
++                room = {c: _ring_room(_robots[c], bots, wants) for c in cand}
++                able = [c for c in cand if room[c] >= _ring_stretch(_robots[c]) + 0.3]
++                if able:
++                    go = max(able, key=lambda c: (math.floor(room[c] / 0.05 + 1e-6), _rank(_robots[c])))
++                    _ring["go"] = {"key": go, "at": now}
++                    _ring["reported"].discard(ring)
++                    del wants[go]
++                    go_now.add(go)
++                    event(f"Ring of holds {' → '.join(_robots[c].label for c in loop)}: "
++                          f"{_robots[go].label} moves up, the others hold.", go, "warn")
++                    continue
++                for c in conflicts:
++                    if c["a"] in loop and c["b"] in loop and c["kind"] == "yield":
++                        c.update(kind="deadlock", reason="block each other in a ring")
++                if ring not in _ring["reported"]:
++                    _ring["reported"].add(ring)
++                    event(f"{', '.join(_robots[c].label for c in loop)} block each other in a ring and none "
++                          "has room to move. Drive one aside from its console.", loop[0], "fault")
+                 continue
+             go = max(pool, key=lambda c: _rank(_robots[c]))
+             _breakers[go] = {"until": now + BREAK_FOR, "at": now}
+@@ -1161,6 +1267,10 @@
+             go_now.add(go)
+             event(f"Hold loop {' → '.join(_robots[c].label for c in loop)}: {_robots[go].label} goes first.",
+                   go, "warn")
++        if not _ring["go"]:
++            for ring in [k for k in _ring["since"] if k not in rings]:
++                del _ring["since"][ring]
++                _ring["reported"].discard(ring)
+         for k, b in list(_breakers.items()):
+             r = _robots.get(k)
+             # Right of way it could not use: try someone else for a while.
+@@ -1185,6 +1295,7 @@
+                 if now - r.clear_since >= RELEASE_AFTER or r.machine in go_now:
+                     event(f"{r.label} is clear and continues.", r.machine)
+                     r.hold, r.clear_since = None, None
++                    r.plan_at = now   # it drives on along the plan it was held on; its next one comes with the goal
+         for r in _robots.values():
+             if r.hold and r not in bots:
+                 r.hold = None
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/traffic.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/traffic.js
+@@ -19,7 +19,9 @@
+  * Hold loops (A waits for B, B for C, C for A) are never solved pair by
+  * pair: one robot in the loop gets right of way for BREAK_FOR seconds,
+  * the highest-ranked whose path is not physically blocked, and the others
+- * hold for it.
++ * hold for it. When nobody's path is clear (a tight ring), one robot at a
++ * time moves up, only as far as it stays clear of every robot and claim;
++ * if none has room for that, the ring is reported as a deadlock.
+  *
+  * Deadlock breaker: when the robot with right of way has not moved for
+  * STUCK_AFTER because the held one stands in its path, the order flips so
+@@ -33,6 +35,7 @@
+ export const RELEASE_AFTER = 1.0;
+ export const STUCK_AFTER = 4.0;
+ export const BREAK_FOR = 6.0;
++export const RING_PAUSE = 2.0;
+ export const ROBOT_R = Math.hypot(0.35, 0.32);
+ export const CARRY_R = Math.hypot(0.525, 0.525);
+ 
+@@ -148,7 +151,8 @@
+  * pairs between ticks. Returns { conflicts, events }.
+  */
+ export function createTrafficMemory() {
+-  return { flipped: new Map(), retreats: new Map(), breakers: new Map(), failed: new Map(), noRetreat: new Map() };
++  return { flipped: new Map(), retreats: new Map(), breakers: new Map(), failed: new Map(), noRetreat: new Map(),
++    ring: { since: new Map(), reported: new Set(), go: null, ended: -Infinity } };
+ }
+ 
+ const dist2 = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+@@ -290,6 +294,36 @@
+     || shortest([walk(best.j, best.i, intoRefuge), walk(best.i, best.j, intoRefuge)]);
+ }
+ 
++/** Metres r can drive along its claim without coming within the conflict
++ *  distance of another robot or of its claim. The robot behind it in the ring
++ *  already claims the spot r stands on; as long as that robot waits, r only
++ *  may not get any closer to its claim. */
++function ringRoom(r, bots, waiting, bay) {
++  const rr = radiusOf(r.mission);
++  const others = [];
++  for (const o of bots) {
++    if (o === r || o.map !== r.map) continue;
++    const ro = radiusOf(o.mission), need = rr + ro + CLEARANCE, path = o.claim.slice(1);
++    let limit = need;
++    if (path.length && waiting.has(o.key)) limit = Math.min(need, gap(r.claim.slice(0, 1), path, bay, rr, ro) - 1e-6);
++    others.push({ o, ro, need, path, limit });
++  }
++  let room = 0, last = r.claim[0];
++  for (const p of r.claim.slice(1)) {
++    for (const { o, ro, need, path, limit } of others) {
++      if (gap([p], o.claim.slice(0, 1), bay, rr, ro) < need) return room;
++      if (path.length && gap([p], path, bay, rr, ro) < limit) return room;
++    }
++    room += Math.hypot(p[0] - last[0], p[1] - last[1]);
++    last = p;
++  }
++  return room;
++}
++
++/** Metres that must stay free ahead of a robot moving up in a ring: what it
++ *  covers between a tick that says stop and standing still. */
++const ringStretch = (r) => Math.max(0.6, 1.5 * (r.mission?.speed || 0.4));
++
+ export function trafficTick(bots, now, mem = createTrafficMemory(), lanes = [], sites = []) {
+   const events = [];
+   const bay = lanes.length ? bayIndex(lanes, sites) : null;
+@@ -307,6 +341,21 @@
+   const conflicts = [];
+   const wants = new Map();
+   const handled = new Set();
++  const clearing = new Set(); // robots waiting for the one backing off for them to be out of the way
++  // hi has right of way, but lo is still on its way out of it: hi drives on only
++  // where neither lo nor the rest of its back-off comes into its next metres.
++  const waitForBackOff = (lo, hi, rt, reach) => {
++    const d = rt.path.map((p) => dist2(p, lo.pose));
++    let rest = [[lo.pose.x, lo.pose.y], ...rt.path.slice(d.indexOf(Math.min(...d))).map((p) => [p.x, p.y])];
++    if (rt.into) {
++      if (dist2(lo.pose, rt.into) < dist2(rt.path[rt.path.length - 1], rt.into)) rest = rest.slice(0, 1); // past the lane foot, on its way in
++      rest.push([rt.into.x, rt.into.y]);
++    }
++    if (isDriving(hi.mission) && hi.claim.length > 1 && gap(hi.claim.slice(1), rest, bay, radiusOf(hi.mission), radiusOf(lo.mission)) < reach) {
++      wants.set(hi.key, { winner: lo, reason: `waits until ${lo.label} has backed off` });
++      clearing.add(hi.key);
++    }
++  };
+   // Robots backing off: held (with their back-off path) until the robot they
+   // made way for no longer drives past the spot they left, or themselves.
+   for (const [pair, rt] of mem.retreats) {
+@@ -318,7 +367,7 @@
+     // Backed off and the other still can't get past: the back-off didn't
+     // help. Drop it (no new one for this pair for a while) so the deadlock
+     // breaker below decides instead.
+-    const futile = !hi.hold && now - rt.at > 2 * STUCK_AFTER && stuck(lo, rt.at) && stuck(hi, rt.at);
++    const futile = (!hi.hold || hi.hold.by === lo.key) && now - rt.at > 2 * STUCK_AFTER && stuck(lo, rt.at) && stuck(hi, rt.at);
+     if (futile) {
+       mem.retreats.delete(pair);
+       mem.noRetreat.set(pair, now + 20);
+@@ -329,6 +378,7 @@
+       seen.add(pair);
+       wants.set(lo.key, { winner: hi, reason: `backing off for ${hi.label}`, retreat: rt });
+       conflicts.push({ a: hi.key, b: lo.key, kind: "yield", reason: "backing off to let it pass", gap: 0 });
++      waitForBackOff(lo, hi, rt, reach);
+     } else {
+       mem.retreats.delete(pair);
+       goNow.add(lo.key);
+@@ -373,6 +423,7 @@
+             events.push({ robot: lo.key, tone: "warn", text: `${lo.label} backs off ${where} to let ${hi.label} pass.` });
+             wants.set(lo.key, { winner: hi, reason: `backing off for ${hi.label}`, retreat: rt });
+             conflicts.push({ a: hi.key, b: lo.key, kind: "yield", reason: "backing off to let it pass", gap: +g.toFixed(2) });
++            waitForBackOff(lo, hi, rt, reach);
+             continue;
+           }
+         }
+@@ -419,6 +470,21 @@
+   for (const [key, until] of mem.noRetreat) if (until <= now) mem.noRetreat.delete(key);
+   // Hold loops: follow who-waits-for-whom; a closed chain lets one robot go.
+   const byKey = new Map(bots.map((b) => [b.key, b]));
++  // A robot moving up in a ring goes on only while the stretch ahead stays free.
++  const ringMem = mem.ring;
++  if (ringMem.go) {
++    const { key, at } = ringMem.go, r = byKey.get(key);
++    let ok = !!r && isDriving(r.mission) && wants.has(key) && !wants.get(key).retreat;
++    if (ok && now - at > STUCK_AFTER && stuck(r, at)) { mem.failed.set(key, now + 20); ok = false; }
++    if (ok && ringRoom(r, bots, wants, bay) >= ringStretch(r)) {
++      wants.delete(key);
++      goNow.add(key);
++    } else {
++      ringMem.go = null;
++      ringMem.ended = now;
++    }
++  }
++  const rings = new Set();
+   const waitsOn = new Map([...wants].map(([k, w]) => [k, w.winner.key]));
+   const visited = new Set();
+   for (const start of waitsOn.keys()) {
+@@ -428,20 +494,61 @@
+     chain.forEach((c) => visited.add(c));
+     if (!k || !at.has(k)) continue;
+     const loop = chain.slice(at.get(k));
++    if (ringMem.go) continue; // one at a time
+     // Its way ahead must be clear of every robot's body (not only the one it
+     // waited for), or it gets right of way it can't use; one that got it and
+     // didn't move is passed over for a while.
+-    const cand = loop.filter((c) => !wants.get(c).retreat && (mem.failed.get(c) || 0) <= now);
++    const cand = loop.filter((c) => !wants.get(c).retreat && !clearing.has(c) && (mem.failed.get(c) || 0) <= now);
+     const pool = cand.filter((c) => {
+       const r = byKey.get(c);
+       return bots.every((o) => o === r || gap(r.claim.slice(1), [[o.pose.x, o.pose.y]], bay, radiusOf(r.mission), radiusOf(o.mission)) >= radiusOf(r.mission) + radiusOf(o.mission) + CLEARANCE);
+     });
+-    if (!pool.length) continue;
++    if (!pool.length) {
++      // Everyone stands in the next one's way. After a few seconds one robot moves
++      // up as far as that is safe, which opens the way for the one behind it.
++      const ring = [...loop].sort().join("|");
++      rings.add(ring);
++      if (!ringMem.since.has(ring)) ringMem.since.set(ring, now);
++      if (loop.some((c) => wants.get(c).retreat)) {
++        // One of them is backing off. If that got nobody moving, drop it.
++        const since = ringMem.since.get(ring);
++        if (now - since > 2 * STUCK_AFTER && loop.every((c) => stuck(byKey.get(c), since))) {
++          for (const [pair, rt] of mem.retreats) if (loop.includes(rt.loser)) { mem.retreats.delete(pair); mem.noRetreat.set(pair, now + 20); }
++          events.push({ robot: loop[0], tone: "warn", text: `Backing off didn't free ${loop.map((c) => byKey.get(c).label).join(", ")}; trying another way.` });
++        }
++        continue;
++      }
++      if (now - ringMem.since.get(ring) <= STUCK_AFTER || now - ringMem.ended <= RING_PAUSE
++        || [...mem.breakers.values()].some((b) => b.until > now)) continue;
++      const room = new Map(cand.map((c) => [c, ringRoom(byKey.get(c), bots, wants, bay)]));
++      const steps = (c) => Math.floor(room.get(c) / 0.05 + 1e-6);
++      const able = cand.filter((c) => room.get(c) >= ringStretch(byKey.get(c)) + 0.3);
++      if (able.length) {
++        const go = able.reduce((a, b) => (steps(b) > steps(a) || (steps(b) === steps(a) && outranks(byKey.get(b), byKey.get(a))) ? b : a));
++        ringMem.go = { key: go, at: now };
++        ringMem.reported.delete(ring);
++        wants.delete(go);
++        goNow.add(go);
++        events.push({ robot: go, tone: "warn", text: `Ring of holds ${loop.map((c) => byKey.get(c).label).join(" → ")}: ${byKey.get(go).label} moves up, the others hold.` });
++        continue;
++      }
++      for (const c of conflicts) {
++        if (loop.includes(c.a) && loop.includes(c.b) && c.kind === "yield") Object.assign(c, { kind: "deadlock", reason: "block each other in a ring" });
++      }
++      if (!ringMem.reported.has(ring)) {
++        ringMem.reported.add(ring);
++        events.push({ robot: loop[0], tone: "fault", text: `${loop.map((c) => byKey.get(c).label).join(", ")} block each other in a ring and none has room to move. Drive one aside from its console.` });
++      }
++      continue;
++    }
+     const go = pool.reduce((a, b) => (outranks(byKey.get(b), byKey.get(a)) ? b : a));
+     mem.breakers.set(go, { until: now + BREAK_FOR, at: now });
+     wants.delete(go);
+     goNow.add(go);
+     events.push({ robot: go, tone: "warn", text: `Hold loop ${loop.map((c) => byKey.get(c).label).join(" → ")}: ${byKey.get(go).label} goes first.` });
++  }
++  if (!ringMem.go) {
++    for (const ring of ringMem.since.keys()) if (!rings.has(ring)) { ringMem.since.delete(ring); ringMem.reported.delete(ring); }
+   }
+   for (const [k, b] of mem.breakers) {
+     const r = byKey.get(k);

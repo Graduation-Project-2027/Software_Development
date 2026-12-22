@@ -1,0 +1,15 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -1113,8 +1113,10 @@
+                 return
+ 
+             with self._lock:
+-                if self._task_queue and self._task_queue[0]["id"] == task["id"]:
+-                    self._task_queue.pop(0)
++                # By identity, wherever it is now: return_to_dock / navigate_to insert at the
++                # front while a task runs, and popping only a matching queue[0] left the
++                # finished task queued, so it ran a second time.
++                self._task_queue = [t for t in self._task_queue if t is not task]
+ 
+             task["status"] = "done" if success else "failed"
+ 

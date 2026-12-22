@@ -1,0 +1,183 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -124,6 +124,66 @@
+     with _L:
+         _events.append({"t": time.time(), "robot": robot, "text": text, "tone": tone})
+     print(f"[fleet] {text}", flush=True)
++
++
++# ── Checking what robots send ─────────────────────────────────────────
++# Every tick and every GUI poll reads these fields for all robots, so one odd value would
++# stop traffic control (and hold the whole fleet) or blank the GUI.
++def _num(v, default=None):
++    try:
++        v = float(v)
++    except (TypeError, ValueError, OverflowError):
++        return default
++    return v if math.isfinite(v) else default
++
++
++def _loads(data):
++    # json.loads accepts NaN and Infinity, which the GUI's JSON.parse does not.
++    return json.loads(data, parse_constant=lambda _: None)
++
++
++def _dicts(v):
++    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
++
++
++def _clean_info(info):
++    """A beacon or /api/robot answer, with the fields the fleet reads in their type."""
++    out = {k: v for k, v in info.items() if k != "leverage"}
++    out["id"] = info["id"] if isinstance(info.get("id"), str) and info["id"] else None
++    out["priority"] = int(_num(info.get("priority"), 0))
++    for k, default in (("launcher", 8088), ("rosbridge", 9090)):
++        port = int(_num(info.get(k), default))
++        out[k] = port if 0 < port < 65536 else default
++    d = info.get("domain_id")
++    out["domain_id"] = d if isinstance(d, int) else None
++    st = info.get("stack")
++    out["stack"] = {k: v for k, v in st.items() if v is None or isinstance(v, (str, bool))} \
++        if isinstance(st, dict) else None
++    return out
++
++
++def _clean_mission(m):
++    """A /mission_control/state message. A pose that is not three finite numbers is no pose:
++    the robot then gets no heartbeat and holds, instead of driving where nobody checks."""
++    p = m.get("robot_pose")
++    pose = [_num(p.get("x")), _num(p.get("y")), _num(p.get("yaw", 0.0))] if isinstance(p, dict) else [None]
++    m["robot_pose"] = None if None in pose else dict(zip(("x", "y", "yaw"), pose))
++    for k in ("state", "current_step"):
++        m[k] = m.get(k) if isinstance(m.get(k), str) else ""
++    m["speed"] = _num(m.get("speed"))
++    m["queue"] = _dicts(m.get("queue"))
++    if not isinstance(m.get("current_task"), dict):
++        m["current_task"] = None
++    for t in m["queue"] + ([m["current_task"]] if m["current_task"] else []):
++        for k in ("from", "to"):
++            t[k] = t.get(k) if isinstance(t.get(k), dict) else {}
++            if not isinstance(t[k].get("id"), str):
++                t[k]["id"] = ""
++        if not isinstance(t.get("rack_id"), str):
++            t["rack_id"] = ""
++    loc = m.get("locations") if isinstance(m.get("locations"), dict) else {}
++    m["locations"] = {**loc, **{k: _dicts(loc.get(k)) for k in ("lanes", "racks", "drop_zones")}}
++    return m
+ 
+ 
+ # ── Minimal rosbridge client (RFC 6455 text frames, JSON protocol) ─────
+@@ -383,25 +443,26 @@
+             return
+         if topic == "/mission_control/state":
+             try:
+-                state = json.loads(body.get("data", "{}"))
++                state = _loads(body.get("data", "{}"))
+             except ValueError:
+                 return
+             if not isinstance(state, dict):
+                 return   # traffic control reads it as a dict every tick
+             with _L:
+-                r.mission, r.mission_at = state, time.time()
++                r.mission, r.mission_at = _clean_mission(state), time.time()
+         elif topic == "/plan":
+             pts = [{"x": round(p["pose"]["position"]["x"], 3), "y": round(p["pose"]["position"]["y"], 3)}
+-                   for p in body.get("poses", [])]
++                   for p in body.get("poses", [])
++                   if math.isfinite(p["pose"]["position"]["x"]) and math.isfinite(p["pose"]["position"]["y"])]
+             with _L:
+                 r.plan = pts
+                 r.plan_at = time.time()
+         elif topic == "/mission_control/feedback":
+             try:
+-                fb = json.loads(body.get("data", "{}"))
++                fb = _loads(body.get("data", "{}"))
+             except ValueError:
+                 return
+-            if fb.get("message"):
++            if isinstance(fb, dict) and fb.get("message"):
+                 with _L:
+                     r.log.append(fb)
+ 
+@@ -482,7 +543,7 @@
+     if raw:
+         return data
+     try:
+-        out = json.loads(data or b"{}")
++        out = _loads(data or b"{}")
+     except ValueError:
+         out = None
+     if not isinstance(out, dict):
+@@ -512,7 +573,7 @@
+         moved = r.host and r.host != host
+         r.host, r.seen = host, time.time()
+         old_id = r.info.get("id")
+-        r.info = {k: v for k, v in info.items() if k != "leverage"}
++        r.info = _clean_info(info)
+         if r.adopted and (moved or old_id != r.info.get("id")):
+             _save_registry()
+         if moved and r.link:
+@@ -533,7 +594,7 @@
+     while True:
+         try:
+             data, addr = sock.recvfrom(65536)
+-            info = json.loads(data)
++            info = _loads(data)
+             # Anyone on the LAN can send to this port: ignore anything that is not a beacon.
+             if isinstance(info, dict) and info.get("leverage") == "robot":
+                 _seen(info, addr[0])
+@@ -570,7 +631,7 @@
+         if r.online() and time.time() - r.maps_at > 15:
+             try:
+                 maps = _http(r.url("/api/maps"), timeout=3).get("maps", [])
+-                r.maps = maps if isinstance(maps, list) else []
++                r.maps = _dicts(maps)
+             except ApiError:
+                 pass
+             r.maps_at = time.time()
+@@ -1467,15 +1528,19 @@
+ # ── Fleet state ────────────────────────────────────────────────────────
+ def _warnings():
+     out = []
++
++    def label(key):   # a robot just forgotten stays in the conflicts until the next tick
++        return _robots[key].label if key in _robots else "A removed robot"
++
+     with _L:
+         fleet = [r for r in _robots.values() if r.adopted]
+         for c in _traffic["conflicts"]:
+             if c["kind"] == "blocked":
+-                la, lb = _robots[c["a"]].label, _robots[c["b"]].label
++                la, lb = label(c["a"]), label(c["b"])
+                 out.append({"tone": "caution", "robots": [c["a"], c["b"]],
+                             "text": f"{la} is stuck behind parked {lb}. Send {lb} to its dock or move it."})
+             if c["kind"] == "deadlock":
+-                la, lb = _robots[c["a"]].label, _robots[c["b"]].label
++                la, lb = label(c["a"]), label(c["b"])
+                 out.append({"tone": "fault", "robots": [c["a"], c["b"]],
+                             "text": f"{la} and {lb} block each other. Drive one aside from its console, or stop one task."})
+         machines_by_id, domains = {}, {}
+@@ -1556,9 +1621,12 @@
+         if n > 4 * 1024 * 1024:
+             raise ApiError(413, "Body too large.")
+         try:
+-            return json.loads(self.rfile.read(n) or b"{}")
++            body = json.loads(self.rfile.read(n) or b"{}")
+         except ValueError:
+-            raise ApiError(400, "Expected a JSON body.")
++            body = None
++        if not isinstance(body, dict):
++            raise ApiError(400, "Expected a JSON object.")
++        return body
+ 
+     def _route(self, method):
+         u = urlparse(self.path)
+@@ -1601,6 +1669,8 @@
+                 port = q.get("port") or "8088"
+                 info = _http(f"http://{host}:{port}/api/robot", timeout=3)
+                 r = _seen(info, socket.gethostbyname(host))
++                if r is None:
++                    raise ApiError(502, f"{host}:{port} answers, but not as a robot launcher.")
+                 _manual_hosts.add(f"{host}:{port}")
+                 _save_registry()
+                 return self._json(200, {"ok": True, "robot": r.public()})

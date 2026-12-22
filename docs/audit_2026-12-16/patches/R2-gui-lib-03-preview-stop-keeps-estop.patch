@@ -1,0 +1,29 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/fleetPreview.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/fleetPreview.js
+@@ -587,6 +587,12 @@
+       case "stop":
+         if (r.exec?.task) r.exec.task.status = "queued";
+         r.exec = null; r.plan = [];
++        // As on the robot: Stop never releases a latched emergency stop.
++        if (s.state === "ERROR") {
++          Object.assign(s, { current_task: null, current_step: "", progress: 0 });
++          r.say("Mission stopped. The emergency stop is still latched.");
++          break;
++        }
+         Object.assign(s, { state: "IDLE", current_task: null, current_step: "", progress: 0 });
+         r.say("Mission stopped.");
+         break;
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/previewEngine.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/previewEngine.js
+@@ -384,7 +384,10 @@
+           this.say("Mission resumed.");
+         }
+         return;
+-      case "stop": return this.halt("IDLE", "Mission stopped.");
++      case "stop":
++        // As on the robot: Stop never releases a latched emergency stop.
++        if (s.state === "ERROR") return this.halt("ERROR", "Mission stopped. The emergency stop is still latched.");
++        return this.halt("IDLE", "Mission stopped.");
+       case "estop": return this.halt("ERROR", "EMERGENCY STOP ACTIVATED");
+       case "estop_release":
+         if (s.state === "ERROR") s.state = "IDLE";

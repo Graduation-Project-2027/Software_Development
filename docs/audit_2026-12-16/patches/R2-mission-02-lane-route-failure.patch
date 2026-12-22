@@ -1,0 +1,60 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -1788,8 +1788,11 @@
+              target_yaw, so the robot is already aligned for the
+              perpendicular hop from foot → staging → rack.
+ 
+-        Returns True on success / no lanes defined / disconnected graph,
+-        False if a Nav2 hop failed.
++        Returns True on success or when no lanes are defined, False if a hop
++        failed or no lane route exists. With lanes defined the caller's next
++        move (_approach_site) is a straight closed-loop drive that does not
++        avoid obstacles, so a missing route must fail the task, not fall
++        through to that drive across the warehouse.
+         """
+         lanes = self._locations.get("lanes", [])
+         if not lanes:
+@@ -1802,8 +1805,8 @@
+         # Step 1: find perpendicular foot on the approach side
+         foot_info = self._find_lane_approach_foot(target_x, target_y, target_yaw)
+         if foot_info is None:
+-            self._log("  Lane routing: no perpendicular foot found.")
+-            return True
++            self._log("ERROR: Lane routing: no lane leads to the target.")
++            return False
+         foot_x, foot_y, a_node, b_node, t = foot_info
+ 
+         # Step 2: onto the lane (straight back out of a slot or the dock),
+@@ -1815,7 +1818,8 @@
+         start_xy = (self._robot_pose["x"], self._robot_pose["y"])
+         here = self._nearest_lane_foot(start_xy[0], start_xy[1])
+         if here is None:
+-            return True
++            self._log("ERROR: Lane routing: the robot is not near any lane.")
++            return False
+         hx, hy, ha, hb, _ = here
+         start_node = -1  # virtual node: the robot's own spot on the lane
+         edges = dict(edges)
+@@ -1852,8 +1856,9 @@
+         a_cost = reach_cost(a_node) if (b_node, a_node) not in ow else float("inf")
+         b_cost = reach_cost(b_node) if (a_node, b_node) not in ow else float("inf")
+         if a_cost == float("inf") and b_cost == float("inf"):
+-            self._log("  Lane routing: graph disconnected from start.")
+-            return True
++            self._log("ERROR: Lane routing: no lane connection from the robot to the target "
++                      "(check the lanes and their one-way directions).")
++            return False
+         end_node = a_node if a_cost <= b_cost else b_node
+ 
+         # Step 3: reconstruct node path from start to end
+@@ -1863,8 +1868,8 @@
+             node_path = [end_node]
+             while node_path[-1] != start_node:
+                 if node_path[-1] not in prev:
+-                    self._log("  Lane routing: cannot reach foot endpoint.")
+-                    return True
++                    self._log("ERROR: Lane routing: cannot reach the target's lane segment.")
++                    return False
+                 node_path.append(prev[node_path[-1]])
+             node_path.reverse()
+ 

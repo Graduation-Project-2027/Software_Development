@@ -1,0 +1,137 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -398,6 +398,7 @@
+                 self.ws.send({"op": "advertise", "topic": "/mission_control/command", "type": "std_msgs/msg/String"})
+                 self.ws.send({"op": "advertise", "topic": "/fleet/peers", "type": "sensor_msgs/msg/PointCloud2"})
+                 self.connected, self.error, backoff = True, None, 1.0
++                r.layout_pushed = None   # what was sent on the old link may never have arrived
+                 up = True   # connected goes false on a failed send, before the error gets here
+                 event(f"{r.label}: linked over rosbridge.", r.machine)
+                 while not self.stopped:
+@@ -502,23 +503,28 @@
+     tmp = path + ".part"
+     with open(tmp, "w") as f:
+         json.dump(data, f, indent=2)
++        f.flush()
++        os.fsync(f.fileno())
+     os.replace(tmp, path)
+ 
+ 
+ def _save_registry():
+     with _L:
+-        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info}
++        # The last reported occupancy: a rack moved while the fleet manager was down then reads
++        # as a change, not as a robot that disagrees and has to be corrected.
++        data = {"robots": [{"machine": r.machine, "host": r.host, "info": r.info, "states": r.last_states}
+                            for r in _robots.values() if r.adopted],
+                 "manual_hosts": sorted(_manual_hosts),
+                 "ssh_users": _ssh_users}
+-    _save_json(REGISTRY_FILE, data)
++        _save_json(REGISTRY_FILE, data)   # under the lock: two writers would share one .part file
+ 
+ 
+ def _load_registry():
+     data = _load_json(REGISTRY_FILE, {})
+     for item in data.get("robots", []):
+         r = Robot(item["machine"])
+-        r.host, r.info, r.adopted = item.get("host"), item.get("info", {}), True
++        r.host, r.info, r.adopted = item.get("host"), _clean_info(item.get("info") or {}), True
++        r.last_states = dict(item.get("states") or {})
+         _robots[r.machine] = r
+     _manual_hosts.update(data.get("manual_hosts", []))
+     _ssh_users.update(data.get("ssh_users", {}))
+@@ -1264,15 +1270,17 @@
+         bots = [r for r in _robots.values() if r.adopted and r.linked()]
+         want = _layout_sig(_layout["lanes"], _layout["racks"], _layout["drop_zones"])
+         states = {it["id"]: it.get("state") for it in _layout["racks"] + _layout["drop_zones"]}
++        reported = False
+         for r in bots:
+             loc = (r.mission or {}).get("locations") or {}
+             have = _layout_sig(loc.get("lanes", []), loc.get("racks", []), loc.get("drop_zones", []))
+             r.layout_ok = have == want
+             if have != want:
+                 if r.layout_pushed != _layout["rev"]:
+-                    r.link.command({"action": "update_locations", "racks": _layout["racks"],
+-                                    "drop_zones": _layout["drop_zones"]})
+-                    r.link.command({"action": "update_lanes", "lanes": _layout["lanes"]})
++                    if not (r.link.command({"action": "update_locations", "racks": _layout["racks"],
++                                            "drop_zones": _layout["drop_zones"]})
++                            and r.link.command({"action": "update_lanes", "lanes": _layout["lanes"]})):
++                        continue
+                     r.layout_pushed = _layout["rev"]
+                     event(f"{r.label}: layout rev {_layout['rev']} sent.", r.machine)
+                 continue
+@@ -1280,6 +1288,7 @@
+             for it in loc.get("racks", []) + loc.get("drop_zones", []):
+                 sid, st = it.get("id"), it.get("state")
+                 prev = r.last_states.get(sid)
++                reported = reported or prev != st
+                 r.last_states[sid] = st
+                 if prev is not None and st != prev and states.get(sid) != st:
+                     states[sid] = st
+@@ -1290,28 +1299,43 @@
+                         if o is not r:
+                             o.link.command({"action": "set_location_state", "id": sid, "state": st})
+                     event(f"{it.get('name', sid)} is now {st} (reported by {r.label}).", r.machine)
++                    # The GUI reloads the layout on a new rev. With the old occupancy it would
++                    # offer the wrong sites and write it back with its next lane edit.
++                    _layout["rev"] += 1
+                     _save_json(LAYOUT_FILE, _layout)
+             # Correct robots that disagree with the fleet's occupancy.
+             for it in loc.get("racks", []) + loc.get("drop_zones", []):
+                 fs = states.get(it.get("id"))
+                 if fs and it.get("state") != fs and r.last_states.get(it["id"]) == it.get("state"):
+                     r.link.command({"action": "set_location_state", "id": it["id"], "state": fs})
++        if reported:
++            _save_registry()
++
++
++def _finite(v):
++    v = float(v)
++    if not math.isfinite(v):
++        raise ValueError("not a finite number")
++    return v
+ 
+ 
+ def _clean_layout(body):
+     def pts(lane):
+-        return [{"x": float(p["x"]), "y": float(p["y"])} for p in lane.get("points", [])]
++        return [{"x": _finite(p["x"]), "y": _finite(p["y"])} for p in lane.get("points", [])]
+     lanes = [{"id": str(l.get("id") or f"lane_{i}"), "name": str(l.get("name", "")), "points": pts(l),
+               "oneway": bool(l.get("oneway", False))}
+              for i, l in enumerate(body.get("lanes", []))]
+     lanes = [l for l in lanes if len(l["points"]) >= 2]
+ 
+     def site(it, default):
+-        out = {"id": str(it["id"]), "name": str(it.get("name", "")), "x": float(it["x"]),
+-               "y": float(it["y"]), "yaw": float(it.get("yaw", 0.0)),
++        out = {"id": str(it["id"]), "name": str(it.get("name", "")), "x": _finite(it["x"]),
++               "y": _finite(it["y"]), "yaw": _finite(it.get("yaw", 0.0)),
+                "state": it.get("state") if it.get("state") in ("free", "occupied") else default}
+         return out
+-    return {"lanes": lanes,
++    extra = {}
++    if "lane_corner_radius" in body:
++        extra["lane_corner_radius"] = max(0.0, min(2.0, _finite(body["lane_corner_radius"])))
++    return {**extra, "lanes": lanes,
+             "racks": [site(r, "occupied") for r in body.get("racks", [])],
+             "drop_zones": [site(z, "free") for z in body.get("drop_zones", [])]}
+ 
+@@ -1319,7 +1343,7 @@
+ def _set_layout(body, source=None):
+     try:
+         clean = _clean_layout(body)
+-    except (KeyError, TypeError, ValueError):
++    except (KeyError, TypeError, ValueError, AttributeError):
+         raise ApiError(400, "Layout needs lanes with points, and racks/zones with id, x, y.")
+     with _L:
+         _layout.update(clean)
+@@ -1327,8 +1351,6 @@
+             _layout["map"] = body["map"]
+         if "sync" in body:
+             _layout["sync"] = bool(body["sync"])
+-        if "lane_corner_radius" in body:
+-            _layout["lane_corner_radius"] = max(0.0, min(2.0, float(body["lane_corner_radius"])))
+         _layout["rev"] += 1
+         _layout["source"] = source or "fleet"
+         _layout["updated"] = time.time()

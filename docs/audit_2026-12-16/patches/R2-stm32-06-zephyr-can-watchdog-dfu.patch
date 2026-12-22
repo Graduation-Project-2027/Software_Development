@@ -1,0 +1,654 @@
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/bootloader.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/bootloader.cpp
+@@ -36,11 +36,20 @@
+     __ISB();
+     const uint32_t sp = *reinterpret_cast<volatile uint32_t *>(SYSTEM_MEMORY);
+     const uint32_t entry = *reinterpret_cast<volatile uint32_t *>(SYSTEM_MEMORY + 4);
+-    __set_MSP(sp);
++    // Hand over the CPU as a hardware reset would: vector table at 0 (the system flash mapped above, not
++    // Zephyr's, or the bootloader's USB interrupt would land in Zephyr's fault handler) and the main stack
++    // (Zephyr's start-up code already runs on the process stack). In assembly, because the stack changes.
++    SCB->VTOR = 0;
+     __set_BASEPRI(0);
+-    __enable_irq();   // nothing is enabled or pending; the bootloader expects interrupts unmasked
+-    reinterpret_cast<void (*)()>(entry)();
+-    while (true) {}
++    __asm volatile(
++        "msr msp, %0\n"
++        "movs r3, #0\n"
++        "msr control, r3\n"
++        "isb\n"
++        "cpsie i\n"   // nothing is enabled or pending; the bootloader expects interrupts unmasked
++        "bx %1\n"
++        :: "r"(sp), "r"(entry) : "r3", "memory");
++    __builtin_unreachable();
+ }
+ 
+ // EARLY runs before the clock driver (PRE_KERNEL_1), so the chip still runs on the reset clock.
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.cpp
+@@ -2,12 +2,23 @@
+ 
+ #include <string.h>
+ #include <zephyr/drivers/can.h>
++#include <zephyr/drivers/spi.h>
+ #include <zephyr/kernel.h>
+ 
+ namespace canLink {
+ namespace {
+ 
+ const struct device *const dev_ = DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus));
++
++// The same chip on the same bus, for the two things the CAN driver does not do: a reset, and a check that
++// the chip is there and still has its settings. The driver never looks: its start-up succeeds without a
++// chip (MISO then reads 0, which is also the code of "normal mode"). The SPI driver locks each transfer,
++// so these can run next to the CAN driver's interrupt thread.
++const struct spi_dt_spec spi_ = SPI_DT_SPEC_GET(DT_CHOSEN(zephyr_canbus), SPI_WORD_SET(8));
++constexpr uint8_t CMD_RESET = 0xC0, CMD_READ = 0x03;
++constexpr uint8_t REG_CANSTAT = 0x0E, REG_CNF3 = 0x28;   // CNF3, CNF2, CNF1 and CANINTE are consecutive
++constexpr uint8_t MODE_MASK = 0xE0, MODE_CONFIG = 0x80;
++constexpr uint32_t TX_STUCK_MS = 500;
+ 
+ // Every standard and every extended frame lands here; the can thread sorts them (as before).
+ CAN_MSGQ_DEFINE(rxq_, 32);
+@@ -15,14 +26,69 @@
+ bool started_ = false;
+ Timing timing_ = {};
+ atomic_t txErrors_ = ATOMIC_INIT(0);
+-// Frames handed to the driver and not yet reported done. send() allows one at a time: the MCP2515
+-// driver gives every frame the same priority, so with two buffers loaded the chip sends the higher
+-// buffer first and an ESTOP=1 followed by ESTOP=0 could leave in the wrong order.
++atomic_t rxDrops_ = ATOMIC_INIT(0);     // queue full
++atomic_t rxSeen_ = ATOMIC_INIT(0);      // a frame arrived since the last send()
++uint32_t lastOverruns_ = 0;
++uint8_t regs_[4] = {0};                 // CNF3, CNF2, CNF1, CANINTE as set by the last begin()
++uint8_t modeBits_ = 0;
++// Frames handed to the driver and not yet reported done: at most one. The driver itself uses only one of
++// the chip's transmit buffers, so frames leave in the order they were sent.
+ atomic_t inFlight_ = ATOMIC_INIT(0);
++uint32_t sentAt_ = 0;
++
++bool readRegs(uint8_t reg, uint8_t *out, size_t n) {
++    uint8_t cmd[2] = {CMD_READ, reg};
++    const struct spi_buf tx[] = {{cmd, sizeof cmd}, {nullptr, n}};
++    const struct spi_buf rx[] = {{nullptr, sizeof cmd}, {out, n}};
++    const struct spi_buf_set txs = {tx, 2}, rxs = {rx, 2};
++    return spi_transceive_dt(&spi_, &txs, &rxs) == 0;
++}
++
++// Resets the chip. False if none answers: after a reset it must report configuration mode.
++bool resetChip() {
++    uint8_t cmd = CMD_RESET;
++    const struct spi_buf tx = {&cmd, 1};
++    const struct spi_buf_set txs = {&tx, 1};
++    if (spi_write_dt(&spi_, &txs) != 0) return false;
++    k_msleep(5);   // oscillator start-up (128 clocks, plus the crystal after a power-up)
++    uint8_t stat = 0;
++    return readRegs(REG_CANSTAT, &stat, 1) && (stat & MODE_MASK) == MODE_CONFIG;
++}
+ 
+ void txDone(const struct device *, int error, void *) {
+     if (error != 0) atomic_inc(&txErrors_);
+     if (atomic_dec(&inFlight_) <= 0) atomic_set(&inFlight_, 0);
++}
++
++// Driver's interrupt thread.
++void onRx(const struct device *, struct can_frame *frame, void *) {
++    atomic_set(&rxSeen_, 1);
++    if (k_msgq_put(&rxq_, frame, K_NO_WAIT) != 0) atomic_inc(&rxDrops_);
++}
++
++// The bit timing of the FreeRTOS build (lib/MCP2515, computeTiming). can_calc_timing() is not used: at
++// 1 Mbit/s with a 16 MHz crystal it picks SJW 1, which tolerates about 0.6 % of clock error. The
++// hoverboard board runs from its internal RC oscillator and needs the wider SJW 2.
++bool chooseTiming(uint32_t bitrate, struct can_timing &z) {
++    uint32_t core = 0;   // crystal / 2
++    if (bitrate == 0 || can_get_core_clock(dev_, &core) != 0 || core % bitrate != 0) return false;
++    const uint32_t ratio = core / bitrate;
++    static const uint8_t layouts[][5] = {
++        // tq, prop, ps1, ps2, sjw
++        {16, 4, 6, 5, 4},   // sample point 68.75 %
++        {10, 2, 4, 3, 2},   // 70 %
++        {8, 1, 3, 3, 2},    // 62.5 %
++    };
++    for (const auto &l : layouts) {
++        if (ratio % l[0] != 0 || ratio / l[0] > 64) continue;
++        z.prescaler = (uint16_t)(ratio / l[0]);
++        z.prop_seg = l[1];
++        z.phase_seg1 = l[2];
++        z.phase_seg2 = l[3];
++        z.sjw = l[4];
++        return true;
++    }
++    return false;
+ }
+ 
+ bool addFilters() {
+@@ -35,7 +101,8 @@
+     ext.id = 0;
+     ext.mask = 0;
+     ext.flags = CAN_FILTER_IDE;
+-    filtersAdded_ = can_add_rx_filter_msgq(dev_, &rxq_, &std) >= 0 && can_add_rx_filter_msgq(dev_, &rxq_, &ext) >= 0;
++    filtersAdded_ = can_add_rx_filter(dev_, onRx, nullptr, &std) >= 0 &&
++                    can_add_rx_filter(dev_, onRx, nullptr, &ext) >= 0;
+     return filtersAdded_;
+ }
+ 
+@@ -58,28 +125,51 @@
+ bool timingFor(uint32_t bitrate, Timing &t) {
+     if (!deviceReady()) return false;
+     struct can_timing z = {};
+-    if (can_calc_timing(dev_, &z, bitrate, 875) < 0) return false;
++    if (!chooseTiming(bitrate, z)) return false;
+     fill(z, t);
+     return true;
+ }
+ 
+ Result begin(uint32_t bitrate, Mode mode) {
+     if (!deviceReady()) return Result::NOT_READY;
+-    if (started_) {
+-        (void)can_stop(dev_);   // reports every pending frame as failed
+-        started_ = false;
+-    }
++    struct can_timing z = {};
++    if (!chooseTiming(bitrate, z)) return Result::BAD_BITRATE;
++    started_ = false;
++    // Reset first: it finds a missing chip at once, drops a frame that never left and clears a held INT
++    // line. The driver's own mode changes would each wait for the missing chip to answer.
++    if (!resetChip()) return Result::NO_RESPONSE;
++    // The driver may still count as started, also after an earlier begin() that failed half way.
++    const int stopped = can_stop(dev_);   // reports a pending frame as failed
++    if (stopped != 0 && stopped != -EALREADY) return Result::START_FAILED;
+     atomic_set(&inFlight_, 0);
+-    struct can_timing z = {};
+-    if (can_calc_timing(dev_, &z, bitrate, 875) < 0 || can_set_timing(dev_, &z) != 0) return Result::BAD_BITRATE;
++    if (can_set_timing(dev_, &z) != 0) return Result::BAD_BITRATE;
+     const can_mode_t m = mode == Mode::LOOPBACK ? CAN_MODE_LOOPBACK : mode == Mode::LISTEN_ONLY ? CAN_MODE_LISTENONLY
+                                                                                               : CAN_MODE_NORMAL;
+     if (can_set_mode(dev_, m) != 0 || !addFilters()) return Result::START_FAILED;
++    if (!readRegs(REG_CNF3, regs_, sizeof regs_) || regs_[2] != (uint8_t)(((z.sjw - 1) << 6) | (z.prescaler - 1)))
++        return Result::NO_RESPONSE;
+     k_msgq_purge(&rxq_);
+     if (can_start(dev_) != 0) return Result::START_FAILED;
++    uint8_t stat = 0;
++    if (!readRegs(REG_CANSTAT, &stat, 1)) return Result::NO_RESPONSE;
++    modeBits_ = stat & MODE_MASK;
++    lastOverruns_ = 0;   // can_start() clears the driver's counters
+     fill(z, timing_);
+     started_ = true;
+     return Result::OK;
++}
++
++bool responding() {
++    uint8_t r[4], stat = 0;
++    return started_ && readRegs(REG_CNF3, r, sizeof r) && memcmp(r, regs_, sizeof r) == 0 &&
++           readRegs(REG_CANSTAT, &stat, 1) && (stat & MODE_MASK) == modeBits_;
++}
++
++bool transmitStuck(State st) {
++    if (!started_ || atomic_get(&inFlight_) == 0 || k_uptime_get_32() - sentAt_ < TX_STUCK_MS) return false;
++    // Nobody acknowledges (error-passive) or bus-off: the chip keeps trying by itself and the frame leaves
++    // when the bus is back. Unless frames do arrive: then somebody is there to acknowledge ours.
++    return st == State::ACTIVE || st == State::WARNING || atomic_get(&rxSeen_) != 0;
+ }
+ 
+ const Timing &timing() { return timing_; }
+@@ -94,6 +184,8 @@
+     // With a callback the call does not wait. Counted before the call: the driver thread can report the
+     // frame done before can_send() returns.
+     atomic_inc(&inFlight_);
++    atomic_set(&rxSeen_, 0);
++    sentAt_ = k_uptime_get_32();
+     if (can_send(dev_, &z, K_NO_WAIT, txDone, nullptr) == 0) return true;
+     atomic_dec(&inFlight_);
+     return false;
+@@ -131,6 +223,13 @@
+ 
+ uint32_t takeTxErrors() { return (uint32_t)atomic_set(&txErrors_, 0); }
+ 
++uint32_t takeRxLost() {
++    const uint32_t overruns = can_stats_get_rx_overruns(dev_);   // both buffers of the chip full
++    const uint32_t lost = overruns - lastOverruns_ + (uint32_t)atomic_set(&rxDrops_, 0);
++    lastOverruns_ = overruns;
++    return lost;
++}
++
+ const char *stateName(State s) {
+     switch (s) {
+         case State::ACTIVE:  return "error-active";
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.h
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/can_link.h
+@@ -2,8 +2,8 @@
+  * The MCP2515 through Zephyr's CAN API (driver "microchip,mcp2515", devicetree chosen zephyr,canbus).
+  * Replaces the hand-written MCP2515 driver of the FreeRTOS build. Differences that matter:
+  *  - the driver is interrupt driven: the MCP2515 INT pin must be wired (PB0);
+- *  - bus-off recovery is automatic (as before), error counters come from can_get_state();
+- *  - an unplugged module is only noticed at start-up (device not ready), not while running.
++ *  - bus-off recovery is automatic (as before, the chip does it), error counters come from can_get_state();
++ *  - a missing, unplugged or reset chip is found by reading its registers here: the driver does not check.
+  *
+  * Only the can thread calls these, except where noted.
+  */
+@@ -31,11 +31,14 @@
+     uint16_t samplePermille;
+ };
+ 
+-enum class Result : uint8_t { OK, NOT_READY, BAD_BITRATE, START_FAILED };
++enum class Result : uint8_t { OK, NOT_READY, NO_RESPONSE, BAD_BITRATE, START_FAILED };
+ 
+-// (Re)starts the controller at `bitrate` in `mode`. Frames already queued are dropped.
++// Resets the chip and starts it at `bitrate` in `mode`. Frames already queued are dropped. Takes about
++// 6 ms, at most about 30 ms (the bus held dominant).
+ Result begin(uint32_t bitrate, Mode mode = Mode::NORMAL);
+ bool deviceReady();
++bool responding();           // the chip still has the settings and mode of the last begin()
++bool transmitStuck(State st);   // a frame should have left long ago: restart with begin(). st: from state()
+ // Bit timing the driver would use for `bitrate`; false if it is not reachable with the crystal.
+ bool timingFor(uint32_t bitrate, Timing &t);
+ const Timing &timing();      // of the last successful begin()
+@@ -45,6 +48,7 @@
+ bool receive(CanFrame &f);      // false: nothing received
+ State state(uint8_t &tec, uint8_t &rec);
+ uint32_t takeTxErrors();        // transmissions that failed since the last call (any thread)
++uint32_t takeRxLost();          // received frames lost since the last call (chip buffers or queue full)
+ const char *stateName(State s);
+ 
+ }  // namespace canLink
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/console.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/console.cpp
+@@ -195,6 +195,7 @@
+     else
+         reply("E-stop     : released (last cause: %s)\r\n", proto::causeName(s.cause));
+     reply("Relay      : %s\r\n", s.relayClosed ? "closed, hoverboard powered" : "OPEN, hoverboard unpowered");
++    if (!rtos::watchdogRunning()) reply("             The MCU watchdog did not start, so the relay stays open. Restart the board\r\n");
+     reply("Button     : %s\r\n", s.buttonPressed ? "PRESSED" : "released");
+     if (s.hostAge == UINT32_MAX)
+         reply("Host       : no HB_CMD seen yet, watchdog %s\r\n", s.hostArmed ? "armed" : "not armed");
+@@ -628,7 +629,8 @@
+         }
+         f.data[i] = (uint8_t)b;
+     }
+-    reply(app::sendFrame(f) ? "sent\r\n" : "not sent (CAN not ready or transmit buffers full)\r\n");
++    // Through the queue: sendFrame() refuses while the previous frame is still on its way.
++    reply(app::queueFrame(f) ? "sent\r\n" : "not sent (CAN not ready or transmit queue full)\r\n");
+ }
+ 
+ // Console jobs: these run in the task that owns the hardware (app::runJob).
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/main.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/main.cpp
+@@ -108,10 +108,13 @@
+ }
+ 
+ // ================================================================ safety thread
++// Closed only while the MCU watchdog runs: without it a hung firmware would leave the hoverboard powered.
++bool relayClosed() { return safety.relayClosed() && rtos::watchdogRunning(); }
++
+ void publishSafety(uint32_t now) {
+     app::SafetyView v;
+     v.active = safety.active();
+-    v.relayClosed = safety.relayClosed();
++    v.relayClosed = relayClosed();
+     v.buttonPressed = safety.buttonPressed();
+     v.hostArmed = safety.hostArmed();
+     v.motionFresh = safety.motionFresh(now);
+@@ -119,7 +122,7 @@
+     v.hbEstop = safety.hbEstop();
+     v.wheelsStill = v.motionFresh && safety.rpmLeft() == 0 && safety.rpmRight() == 0;
+     v.cause = safety.cause();
+-    v.status0 = safety.statusByte0();
++    v.status0 = proto::statusByte0(v.active, v.relayClosed, v.buttonPressed, v.cause);
+     v.rpmLeft = safety.rpmLeft();
+     v.rpmRight = safety.rpmRight();
+     v.hostAge = safety.hostAge(now);
+@@ -164,7 +167,7 @@
+         app::SafetyMsg m;
+         while (safetyQ_.receive(m)) applySafety(m, now);
+         safety.update(now, readButton());
+-        writeRelay(safety.relayClosed());
++        writeRelay(relayClosed());
+         // An ESTOP broadcast stays pending (Safety keeps it) while CAN is down or the queue is full.
+         const int8_t b = safety.pendingBroadcast();
+         if (b >= 0 && app::canReady()) {
+@@ -184,6 +187,8 @@
+ uint8_t heartbeat_ = 0;
+ bool statusDue_ = true;
+ uint32_t sentChanges_ = 0;
++bool stuckSaid_ = false;
++uint32_t lastStuckSaid_ = 0;
+ 
+ void publishCan(canLink::State st, uint8_t tec, uint8_t rec) {
+     IrqLock lock;
+@@ -195,7 +200,8 @@
+ 
+ const char *initError(canLink::Result r) {
+     switch (r) {
+-        case canLink::Result::NOT_READY:    return "MCP2515 driver not ready (check wiring, 5 V/3.3 V supply, CS PA4, INT PB0)";
++        case canLink::Result::NOT_READY:    return "Zephyr's MCP2515 driver did not start (SPI1 or the INT pin)";
++        case canLink::Result::NO_RESPONSE:  return "no SPI response (check wiring, 5 V/3.3 V supply, CS PA4)";
+         case canLink::Result::BAD_BITRATE:  return "bitrate not reachable with this crystal";
+         case canLink::Result::START_FAILED: return "controller did not start";
+         default:                            return "ok";
+@@ -275,11 +281,19 @@
+     for (int i = 0; i < 16 && canLink::receive(f); i++) dispatch(f, now);
+ }
+ 
+-// Every 100 ms: error state and counters. The driver recovers from bus-off by itself.
++// Every 100 ms: error state and counters. The chip recovers from bus-off by itself.
+ void checkCanHealth(uint32_t now) {
+     if (now - lastHealth_ < 100) return;
+     lastHealth_ = now;
+     app::stats.txFail += canLink::takeTxErrors();
++    app::stats.rxOverflow += canLink::takeRxLost();
++    if (!canLink::responding()) {   // module unplugged, reset or brown-out
++        canReady_ = false;
++        lastInit_ = canLink::Result::OK;
++        console::event("MCP2515 stopped responding; re-initialising");
++        initCan();
++        return;
++    }
+     uint8_t tec = 0, rec = 0;
+     const canLink::State st = canLink::state(tec, rec);
+     if (st != lastState_) {
+@@ -294,16 +308,32 @@
+         lastState_ = st;
+     }
+     publishCan(st, tec, rec);
++    if (canLink::transmitStuck(st)) {
++        if (!stuckSaid_ || now - lastStuckSaid_ >= 10000) {
++            stuckSaid_ = true;
++            lastStuckSaid_ = now;
++            console::event("CAN transmit stuck: the MCP2515 reports nothing on its INT pin (is INT wired to PB0?). Restarting it");
++        }
++        canReady_ = canLink::begin(CAN_BITRATE) == canLink::Result::OK;
++        lastCanTry_ = now;
++        lastState_ = canLink::State::ACTIVE;
++        statusDue_ = true;
++        publishCan(canReady_ ? canLink::State::ACTIVE : canLink::State::STOPPED, 0, 0);
++    }
+ }
+ 
+ // Safety frames first (ESTOP broadcasts, then SAFETY_STATUS), then the queue of everything else.
+ void transmit(uint32_t now) {
+     CanFrame f;
++    uint8_t v;
+     if (!canReady_) {
+-        while (txQ_.receive(f)) {}   // nothing goes out without a controller; the producers retry fresh
++        // Nothing goes out without a controller; the producers retry fresh. ESTOP too: an ESTOP=1 kept
++        // here would go out after a release made meanwhile and latch the hoverboard. While the hoverboard
++        // must be latched, Safety asks for another one, and it opens the relay without motion frames.
++        while (txQ_.receive(f)) {}
++        while (estopQ_.receive(v)) {}
+         return;
+     }
+-    uint8_t v;
+     while (estopQ_.peek(v) && app::sendEstop(v == 1)) estopQ_.receive(v);
+ 
+     const app::SafetyView s = app::safetyView();
+@@ -589,6 +619,7 @@
+             k_msleep(1);
+         }
+     }
++    rtos::checkIn(rtos::CAN);   // the test restarts the controller twice
+     const bool back = canLink::begin(CAN_BITRATE) == canLink::Result::OK;
+     if (!back) {
+         canReady_ = false;
+@@ -623,7 +654,8 @@
+     safety.setEventHandler(console::event);
+     safety.begin(millis(), readButton());
+     // The relay stays open here: the safety thread closes it on its first cycle, after the IWDG and
+-    // the threads run, so a hang in the rest of main() cannot leave it closed unwatched.
++    // the threads run, so a hang in the rest of main() cannot leave it closed unwatched. If the IWDG
++    // does not start, it stays open for good (relayClosed()).
+     wasActive_ = safety.active();   // no trip beeps for a state that was latched at start-up
+     if (safety.takeChanged()) safetyChanges_++;
+     publishSafety(millis());
+@@ -645,6 +677,8 @@
+     console::startTask();
+ 
+     rtos::start();   // supervisor and watchdog, then every thread
++    if (!rtos::watchdogRunning())
++        console::event("MCU WATCHDOG DID NOT START: the relay stays OPEN, the hoverboard has no power");
+     if (rtos::watchdogCausedReset()) console::event("Restarted by the MCU watchdog");
+     if (haveReason) console::event(resetReason);
+     return 0;        // the threads keep running
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/rtos.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/rtos.cpp
+@@ -57,7 +57,8 @@
+ };
+ Note notes_[TASK_COUNT];
+ 
+-volatile int64_t lastCheckIn_[TASK_COUNT] = {};
++// 32 bits, so a thread's write and the supervisor's read are each one instruction.
++volatile uint32_t lastCheckIn_[TASK_COUNT] = {};
+ volatile uint32_t maxGap_[TASK_COUNT] = {};   // longest gap the supervisor saw, ms
+ bool missed_[TASK_COUNT] = {};
+ bool tripped_ = false;
+@@ -65,11 +66,14 @@
+ 
+ const struct device *const wdt_ = DEVICE_DT_GET(DT_NODELABEL(iwdg));
+ int wdtChannel_ = -1;
++bool wdtRunning_ = false;
+ bool watchdogReset_ = false;
++char lastReset_[100] = "";   // for the "tasks" command: the USB terminal is rarely open at start-up
+ 
+ // Reset reason in an RTC backup register (BKP0R belongs to the DFU reboot, bootloader.cpp).
+ constexpr uint32_t REASON_MAGIC = 0xB1000000u;
+ enum Reason : uint32_t { REASON_MISS = 1, REASON_STACK = 2, REASON_FATAL = 3, REASON_FAULT = 4 };
++// BKP2R: the program counter of a CPU fault or fatal error (look it up with addr2line on firmware.elf).
+ 
+ void backupAccess() {
+     RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+@@ -77,8 +81,9 @@
+     PWR->CR |= PWR_CR_DBP;
+ }
+ 
+-void recordReason(Reason r, uint32_t value) {
++void recordReason(Reason r, uint32_t value, uint32_t pc) {
+     backupAccess();
++    RTC->BKP2R = pc;
+     RTC->BKP1R = REASON_MAGIC | (r << 16) | (value & 0xFFFF);
+ }
+ 
+@@ -90,10 +95,10 @@
+ 
+ // Last words: relay open, lift motors off, then reset. Runs with interrupts locked, so nothing else can
+ // switch the relay back on.
+-[[noreturn]] void failSafe(Reason r, uint32_t value) {
++[[noreturn]] void failSafe(Reason r, uint32_t value, uint32_t pc = 0) {
+     (void)irq_lock();
+     failSafeOutputs();
+-    recordReason(r, value);
++    recordReason(r, value, pc);
+     NVIC_SystemReset();
+     for (;;) {}
+ }
+@@ -107,12 +112,12 @@
+     int64_t next = 0;
+     for (;;) {
+         sleepUntilNext(next, SUPERVISOR_PERIOD_MS);
+-        const int64_t now = k_uptime_get();
++        const uint32_t now = k_uptime_get_32();   // no other thread of the table runs until this one sleeps
+         lastCheckIn_[SUPERVISOR] = now;
+         bool ok = true;
+         for (int i = SUPERVISOR + 1; i < TASK_COUNT; i++) {
+             if (!tid_[i]) continue;
+-            const uint32_t gap = (uint32_t)(now - lastCheckIn_[i]);
++            const uint32_t gap = now - lastCheckIn_[i];
+             if (gap > maxGap_[i]) maxGap_[i] = gap;
+             if (gap <= SPECS[i].deadlineMs) continue;
+             ok = false;
+@@ -135,7 +140,9 @@
+     cfg.window.max = IWDG_TIMEOUT_US / 1000;
+     cfg.flags = WDT_FLAG_RESET_SOC;
+     wdtChannel_ = wdt_install_timeout(wdt_, &cfg);
+-    if (wdtChannel_ < 0 || wdt_setup(wdt_, WDT_OPT_PAUSE_HALTED_BY_DBG) != 0) wdtChannel_ = -1;
++    // Fed whenever a time-out was installed, also if wdt_setup() reports an error: the IWDG may be running
++    // then. The relay only closes when it certainly is (watchdogRunning(), main.cpp).
++    if (wdtChannel_ >= 0) wdtRunning_ = wdt_setup(wdt_, WDT_OPT_PAUSE_HALTED_BY_DBG) == 0;
+ }
+ 
+ }  // namespace
+@@ -144,7 +151,7 @@
+     fn_[t] = fn;
+     notes_[t].value = ATOMIC_INIT(0);
+     k_sem_init(&notes_[t].sem, 0, 1);
+-    lastCheckIn_[t] = k_uptime_get();
++    lastCheckIn_[t] = k_uptime_get_32();
+     tid_[t] = k_thread_create(&threads_[t], STACKS[t], STACK_SIZES[t], entry, (void *)(intptr_t)t, nullptr, nullptr,
+                               SPECS[t].priority, 0, K_FOREVER);
+     k_thread_name_set(tid_[t], SPECS[t].name);
+@@ -157,11 +164,12 @@
+         watchdogReset_ = cause & RESET_WATCHDOG;
+         hwinfo_clear_reset_cause();
+     }
++    if (watchdogReset_ && !lastReset_[0]) snprintf(lastReset_, sizeof lastReset_, "Last reset: by the MCU watchdog");
+     startWatchdog();
+-    const int64_t now = k_uptime_get();
++    const uint32_t now = k_uptime_get_32();
+     for (int i = 0; i < TASK_COUNT; i++) lastCheckIn_[i] = now;
+     running_ = true;
+-    // Highest priority first, so each one runs its first cycle before the next starts.
++    // main() has priority 0, above all of them: they start running when it returns.
+     for (int i = 0; i < TASK_COUNT; i++)
+         if (tid_[i]) k_thread_start(tid_[i]);
+ }
+@@ -173,7 +181,7 @@
+     k_sleep(K_TIMEOUT_ABS_MS(next));
+ }
+ 
+-void checkIn(Task t) { lastCheckIn_[t] = k_uptime_get(); }
++void checkIn(Task t) { lastCheckIn_[t] = k_uptime_get_32(); }
+ 
+ bool running() { return running_; }
+ bool isTask(Task t) { return running_ && tid_[t] && k_current_get() == tid_[t]; }
+@@ -195,39 +203,48 @@
+     atomic_set(&notes_[t].value, 0);
+ }
+ 
++bool watchdogRunning() { return wdtRunning_; }
+ bool watchdogCausedReset() { return watchdogReset_; }
+ 
+ bool takeResetReason(char *msg, size_t n) {
+     backupAccess();
+-    const uint32_t v = RTC->BKP1R;
++    const uint32_t v = RTC->BKP1R, pc = RTC->BKP2R;
+     RTC->BKP1R = 0;
++    RTC->BKP2R = 0;
+     if ((v & 0xFF000000u) != REASON_MAGIC) return false;
+     const uint32_t value = v & 0xFFFF;
+-    const char *task = value < TASK_COUNT ? SPECS[value].name : "?";
++    const char *task = value < TASK_COUNT ? SPECS[value].name : "of Zephyr (driver, USB or main)";
+     switch ((v >> 16) & 0xFF) {
+-        case REASON_MISS:  snprintf(msg, n, "Last reset: task %s missed its watchdog check-in", task); return true;
+-        case REASON_STACK: snprintf(msg, n, "Last reset: stack overflow in task %s", task); return true;
+-        case REASON_FATAL: snprintf(msg, n, "Last reset: Zephyr fatal error %lu", (unsigned long)value); return true;
+-        case REASON_FAULT: snprintf(msg, n, "Last reset: CPU fault (CFSR 0x%04lX)", (unsigned long)value); return true;
++        case REASON_MISS:  snprintf(msg, n, "Last reset: task %s missed its watchdog check-in", task); break;
++        case REASON_STACK: snprintf(msg, n, "Last reset: stack overflow in task %s", task); break;
++        case REASON_FATAL: snprintf(msg, n, "Last reset: Zephyr fatal error %lu at PC 0x%08lX", (unsigned long)value,
++                                    (unsigned long)pc); break;
++        case REASON_FAULT: snprintf(msg, n, "Last reset: CPU fault (Zephyr error %lu) at PC 0x%08lX", (unsigned long)value,
++                                    (unsigned long)pc); break;
+         default:           return false;
+     }
++    snprintf(lastReset_, sizeof lastReset_, "%s", msg);
++    return true;
+ }
+ 
+ void printTasks(Reply reply) {
+-    const int64_t now = k_uptime_get();
+     reply("task        prio  state      stack  free  check-in  limit  worst  missed\r\n");
+     for (int i = 0; i < TASK_COUNT; i++) {
+         if (!tid_[i]) continue;
+         size_t unused = 0;
+         (void)k_thread_stack_space_get(tid_[i], &unused);
+         char state[24];
++        const uint32_t last = lastCheckIn_[i];   // before the clock: the tasks keep running while this prints
++        const uint32_t age = k_uptime_get_32() - last;
+         reply("%-10s  %4d  %-9s  %5u  %4u  %5lu ms  %5lu  %5lu  %s\r\n", SPECS[i].name, k_thread_priority_get(tid_[i]),
+               k_thread_state_str(tid_[i], state, sizeof state), (unsigned)STACK_SIZES[i], (unsigned)unused,
+-              (unsigned long)(now - lastCheckIn_[i]), (unsigned long)SPECS[i].deadlineMs, (unsigned long)maxGap_[i],
++              (unsigned long)age, (unsigned long)SPECS[i].deadlineMs, (unsigned long)maxGap_[i],
+               missed_[i] ? "YES" : "no");
+     }
+     reply("stack and free in bytes; worst = longest gap between check-ins the supervisor saw (it looks every %lu ms)\r\n",
+           (unsigned long)SUPERVISOR_PERIOD_MS);
++    reply("MCU watchdog: %s\r\n", wdtRunning_ ? "running" : "NOT RUNNING, the relay stays open");
++    if (lastReset_[0]) reply("%s\r\n", lastReset_);
+     if (tripped_) reply("A task missed its check-in: the IWDG is no longer fed and resets the MCU\r\n");
+ }
+ 
+@@ -236,14 +253,13 @@
+ // Every fatal error (CPU fault, stack overflow caught by the MPU guard, k_panic, failed assert) ends
+ // here instead of Zephyr's default halt: relay open, lift off, reason recorded, reset.
+ extern "C" void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf) {
+-    (void)esf;
++    const uint32_t pc = esf ? esf->basic.pc : 0;
+     if (reason == K_ERR_STACK_CHK_FAIL) {
+         const int i = rtos::indexOf(k_current_get());
+         rtos::failSafe(rtos::REASON_STACK, i < 0 ? 0xFF : (uint32_t)i);
+     }
+-    if (reason == K_ERR_CPU_EXCEPTION) {
+-        const uint32_t cfsr = SCB->CFSR;
+-        rtos::failSafe(rtos::REASON_FAULT, (cfsr & 0xFFFF) ? (cfsr & 0xFFFF) : (cfsr >> 16));
+-    }
+-    rtos::failSafe(rtos::REASON_FATAL, reason);
+-}
++    // CPU faults arrive as K_ERR_ARM_* codes (from K_ERR_ARCH_START up, listed in arch/arm/arch.h). The CFSR
++    // is not worth reading here: Zephyr has already cleared it.
++    if (reason == K_ERR_CPU_EXCEPTION || reason >= K_ERR_ARCH_START) rtos::failSafe(rtos::REASON_FAULT, reason, pc);
++    rtos::failSafe(rtos::REASON_FATAL, reason, pc);
++}
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/src/rtos.h
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/src/rtos.h
+@@ -51,6 +51,9 @@
+ bool takeResetReason(char *msg, size_t n);
+ bool watchdogCausedReset();
+ 
++// After start(): the IWDG runs. If not, nothing would catch a hung firmware: main.cpp keeps the relay open.
++bool watchdogRunning();
++
+ // "tasks" console command.
+ using Reply = void (*)(const char *fmt, ...);
+ void printTasks(Reply reply);
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/zephyr/app.overlay
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/zephyr/app.overlay
+@@ -57,7 +57,8 @@
+ 		compatible = "microchip,mcp2515";
+ 		reg = <0>;
+ 		spi-max-frequency = <8000000>;
+-		int-gpios = <&gpiob 0 GPIO_ACTIVE_LOW>;   /* must be wired: the driver is interrupt driven */
++		/* INT must be wired: the driver is interrupt driven. Pull-up: quiet while the module is unplugged */
++		int-gpios = <&gpiob 0 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+ 		osc-freq = <16000000>;                    /* crystal on the module: 8, 16 or 20 MHz */
+ 		bitrate = <1000000>;                      /* main() sets CAN_BITRATE again at start */
+ 		sample-point = <875>;
+--- a/STM32_CANbus_Embedded/Blackpill_Zephyr/zephyr/prj.conf
++++ b/STM32_CANbus_Embedded/Blackpill_Zephyr/zephyr/prj.conf
+@@ -8,8 +8,10 @@
+ CONFIG_FPU=y
+ CONFIG_FPU_SHARING=y
+ 
+-# Kernel: 1 kHz tick like FreeRTOS, eight preemptive priorities (rtos.h uses 1 to 7)
+-CONFIG_SYS_CLOCK_TICKS_PER_SEC=1000
++# Kernel: eight preemptive priorities (rtos.h uses 1 to 7). 10 kHz time resolution (the kernel is
++# tickless: no 10 kHz interrupt). The MCP2515 driver waits for a mode change with 100 sleeps of "10 us",
++# each rounded up to two ticks: 200 ms at a 1 kHz tick, longer than the can thread's 100 ms deadline.
++CONFIG_SYS_CLOCK_TICKS_PER_SEC=10000
+ CONFIG_NUM_PREEMPT_PRIORITIES=8
+ CONFIG_MAIN_STACK_SIZE=2048
+ CONFIG_THREAD_NAME=y
+@@ -22,7 +24,13 @@
+ CONFIG_SPI=y
+ CONFIG_CAN=y
+ CONFIG_CAN_MCP2515=y
++# Counts receive overruns, and clears the overrun flag in the chip (the driver only does that with it on)
++CONFIG_STATS=y
++CONFIG_CAN_STATS=y
+ CONFIG_I2C=y
++# Longest transfer: 0.5 ms. The default 500 ms is the imu thread's whole deadline: with SDA stuck low the
++# board would restart every few seconds.
++CONFIG_I2C_TRANSFER_TIMEOUT_MS=10
+ CONFIG_I2C_STM32_BUS_RECOVERY=y
+ CONFIG_WATCHDOG=y
+ CONFIG_HWINFO=y

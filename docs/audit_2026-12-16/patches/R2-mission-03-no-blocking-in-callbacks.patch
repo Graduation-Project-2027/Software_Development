@@ -1,0 +1,75 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -2700,11 +2700,32 @@
+             self._apply_params(client, name, params)
+ 
+         # Clear costmaps so stale obstacles are removed
+-        time.sleep(0.3)
++        if self._on_mission_thread():
++            time.sleep(0.3)
+         self._clear_costmaps()
+ 
++    def _on_mission_thread(self):
++        """Blocking waits are only allowed here. rclpy.spin() runs a single-threaded
++        executor: a callback that sleeps or polls a future stalls every other callback,
++        e-stop and GUI commands included, and the future it polls can never complete."""
++        return threading.current_thread() is self._mission_thread
++
+     def _apply_params(self, client, name, params):
+-        """Send a SetParameters request and wait briefly for response."""
++        """Send a SetParameters request; on the mission thread wait briefly for
++        the response, from a ROS callback just log it when it arrives."""
++        def report(future):
++            try:
++                resp = future.result()
++            except Exception as e:   # noqa: BLE001
++                self.get_logger().warn(f"[Carrying] {name} error: {e}")
++                return
++            if resp and resp.results:
++                failed = [r.reason for r in resp.results if not r.successful]
++                if failed:
++                    self.get_logger().warn(
++                        f"[Carrying] {name} partial failure: {failed}")
++                else:
++                    self.get_logger().info(f"[Carrying] {name} updated OK")
+         try:
+             if not client.service_is_ready():
+                 self.get_logger().warn(
+@@ -2712,23 +2733,28 @@
+                 return
+             req = SetParameters.Request(parameters=params)
+             future = client.call_async(req)
++            if not self._on_mission_thread():
++                future.add_done_callback(report)
++                return
+             t0 = time.time()
+             while not future.done() and time.time() - t0 < 3.0:
+                 time.sleep(0.05)
+             if future.done():
+-                resp = future.result()
+-                if resp and resp.results:
+-                    failed = [r.reason for r in resp.results if not r.successful]
+-                    if failed:
+-                        self.get_logger().warn(
+-                            f"[Carrying] {name} partial failure: {failed}")
+-                    else:
+-                        self.get_logger().info(f"[Carrying] {name} updated OK")
++                report(future)
++            else:
++                self.get_logger().warn(f"[Carrying] {name} did not answer within 3 s")
+         except Exception as e:
+             self.get_logger().warn(f"[Carrying] {name} error: {e}")
+ 
+     def _clear_costmaps(self):
+-        """Clear both costmaps via ros2 CLI (infrequent operation)."""
++        """Clear both costmaps via ros2 CLI (infrequent operation). From a ROS
++        callback it runs in the background: each call can take seconds."""
++        if not self._on_mission_thread():
++            threading.Thread(target=self._clear_costmaps_now, daemon=True).start()
++            return
++        self._clear_costmaps_now()
++
++    def _clear_costmaps_now(self):
+         import subprocess
+         for svc in [
+             '/local_costmap/clear_entirely_local_costmap',

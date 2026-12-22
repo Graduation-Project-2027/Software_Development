@@ -1,0 +1,20 @@
+--- a/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/main.cpp
++++ b/STM32_CANbus_Embedded/Blackpill_CAN_Software/src/main.cpp
+@@ -298,11 +298,15 @@
+ // Safety frames first (ESTOP broadcasts, then SAFETY_STATUS), then the queue of everything else.
+ void transmit(uint32_t now) {
+     CanFrame f;
++    uint8_t v;
+     if (!canReady_) {
+-        while (txQ_.receive(f)) {}   // nothing goes out without a controller; the producers retry fresh
++        // Nothing goes out without a controller; the producers retry fresh. ESTOP too: an ESTOP=1 kept
++        // here would go out after a release made meanwhile and latch the hoverboard. While the hoverboard
++        // must be latched, Safety asks for another one, and it opens the relay without motion frames.
++        while (txQ_.receive(f)) {}
++        while (estopQ_.receive(v)) {}
+         return;
+     }
+-    uint8_t v;
+     while (estopQ_.peek(v) && app::sendEstop(v == 1)) estopQ_.receive(v);
+ 
+     const app::SafetyView s = app::safetyView();

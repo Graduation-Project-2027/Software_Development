@@ -1,0 +1,207 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -701,8 +701,7 @@
+         self._start_mission_thread()
+ 
+     def _handle_pause(self):
+-        if self._state in (MissionState.RUNNING, MissionState.NAVIGATING,
+-                           MissionState.LIFTING, MissionState.DROPPING):
++        if self._state in DRIVING_STATES:
+             self._paused = True
+             self._state = MissionState.PAUSED
+             # Cancel current nav goal if navigating
+@@ -939,6 +938,10 @@
+                 f"Teleop ignored while the mission is {self._state.value}: pause or stop it first",
+                 throttle_duration_sec=2.0)
+             return
++        if self._estop_latched and (lx or az):
++            self.get_logger().warning("Teleop ignored: the emergency stop is latched",
++                                      throttle_duration_sec=2.0)
++            return
+         twist = Twist()
+         # Scale by speed multiplier (GUI sends ±1 relative values)
+         # The speed values from the GUI are already in the 0.4 range,
+@@ -971,12 +974,16 @@
+         retreat = cmd.get("retreat")
+         if hold and retreat and cmd.get("retreat_id") != f["retreat_id"]:
+             try:
+-                f["retreat"] = [(float(x), float(y)) for x, y in retreat]
+-                f["retreat_id"] = cmd.get("retreat_id")
++                path = [(float(x), float(y)) for x, y in retreat]
+                 into = cmd.get("retreat_into")
+-                f["retreat_into"] = ((float(into["x"]), float(into["y"]), float(into.get("yaw", 0.0)))
+-                                     if into else None)
+-            except (TypeError, ValueError):
++                into = ((float(into["x"]), float(into["y"]), float(into.get("yaw", 0.0)))
++                        if into else None)
++                # NaN / inf would turn into NaN wheel speeds in the closed-loop drives.
++                if not all(math.isfinite(v) for v in [c for p in path for c in p] + list(into or ())):
++                    raise ValueError("non-finite retreat")
++                f["retreat"], f["retreat_id"], f["retreat_into"] = path, cmd.get("retreat_id"), into
++            except (TypeError, ValueError, KeyError, AttributeError):
++                # Bad back-off: ignore it, but keep the heartbeat (below) so the lease stays alive.
+                 f["retreat"] = None
+         f.update(managed=True, manager=str(cmd.get("manager", "")), beat=time.time(), ttl=ttl,
+                  hold=hold, by=by, reason=str(cmd.get("reason", "")))
+@@ -1041,6 +1048,11 @@
+         # The GUI sends 1.0 for "up": never command past the lift's travel.
+         # number() rejects NaN: min(lift_height, nan) would have meant "all the way up".
+         height = number(cmd, "height", 0.0, lo=0.0, hi=self.p_lift_height)
++        if self._state in DRIVING_STATES or self._mission_busy():
++            # The mission owns the lift: lowering mid-drive drops the rack in the aisle.
++            self._log(f"Lift command ignored while the mission is {self._state.value}: "
++                      "pause or stop it first.")
++            return
+         msg = Float64()
+         msg.data = height
+         self._lift_pub.publish(msg)
+@@ -1213,12 +1225,16 @@
+ 
+             # ── Step 3b: Insert to the EXACT drop coordinate ─────────
+             # No legs to servo on at an empty slot, so close the loop on
+-            # map localization: holonomic P-servo straight onto the drop
+-            # pose.  This is what fixes "leaves it in the aisle".
++            # map localization: line-follow straight onto the drop pose.
++            # This is what fixes "leaves it in the aisle".
+             if dst:
+                 self._current_task_step = "inserting"
+-                self._drive_to_map_point(
++                inserted = self._drive_to_map_point(
+                     dst["x"], dst["y"], dst_yaw, label="drop insert")
++                if not inserted and not (self._cancel_requested or self._paused):
++                    self._log("ERROR: Could not drive into the drop slot; the rack stays on "
++                              "the robot rather than being set down short of it.")
++                    return False
+ 
+             if self._cancel_requested or self._paused:
+                 return False
+@@ -1237,9 +1253,12 @@
+ 
+             # ── Step 4b: Retreat straight back into the aisle ────────
+             if dst:
+-                self._drive_straight_closed_loop(
+-                    -self.p_retreat_clearance,
+-                    label="Retreating to aisle")
++                if not self._drive_straight_closed_loop(
++                        -self.p_retreat_clearance, label="Retreating to aisle"):
++                    if not (self._cancel_requested or self._paused):
++                        self._log("ERROR: The rack is down but the robot could not back "
++                                  "out of the slot.")
++                    return False
+ 
+             self._log(f"Transport complete: "
+                       f"{task.get('from_name')} → {task.get('to_name')}")
+@@ -1325,9 +1344,12 @@
+         # Pure straight reverse with lateral + yaw hold, closed-loop
+         # on odom, so the carried rack pulls out without swinging.
+         if src:
+-            self._drive_straight_closed_loop(
+-                -self.p_extract_clearance,
+-                label="Extracting rack to aisle")
++            if not self._drive_straight_closed_loop(
++                    -self.p_extract_clearance, label="Extracting rack to aisle"):
++                # Never hand Nav2 a lifted rack that is still between the legs of its slot.
++                if not (self._cancel_requested or self._paused):
++                    self._log("ERROR: Could not pull the rack out into the aisle.")
++                return False
+             time.sleep(0.3)
+             self._clear_costmaps()
+             time.sleep(0.5)
+@@ -1386,6 +1408,7 @@
+         while not future.done():
+             if time.time() - t0 > self.p_nav_timeout:
+                 self._log("Nav2 goal send timed out!")
++                self._cancel_if_accepted_late(future)
+                 return False
+             time.sleep(self.p_nav_poll)
+ 
+@@ -1424,6 +1447,19 @@
+             self._log(f"Navigation failed with status {result.status}")
+             return False
+ 
++    @staticmethod
++    def _cancel_if_accepted_late(send_future):
++        """A goal whose acceptance we stopped waiting for must not drive the robot
++        with nobody watching it: cancel it if the server accepts it after all."""
++        def cancel(f):
++            try:
++                handle = f.result()
++                if handle is not None and handle.accepted:
++                    handle.cancel_goal_async()
++            except Exception:   # noqa: BLE001 - best effort, runs in the executor
++                pass
++        send_future.add_done_callback(cancel)
++
+     def _nav_feedback_cb(self, feedback_msg):
+         fb = feedback_msg.feedback
+         # Estimate progress from distance remaining
+@@ -1698,6 +1734,7 @@
+                 break
+             pose = self._get_tf_pose("map")
+             if pose is None:
++                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
+                 time.sleep(dt)
+                 continue
+             err = self._wrap_angle(yaw - pose[2])
+@@ -1982,19 +2019,23 @@
+         t0 = time.time()
+         while not future.done():
+             if time.time() - t0 > self.p_nav_timeout:
++                self._cancel_if_accepted_late(future)
+                 return False
+             time.sleep(self.p_nav_poll)
+         handle = future.result()
+         if handle is None or not handle.accepted:
+             self._log("  Back-off path rejected by the controller.")
+             return False
++        self._nav_goal_handle = handle      # so STOP / E-STOP cancel it at once
+         result = handle.get_result_async()
+         t0 = time.time()
+         while not result.done():
+             if self._cancel_requested or self._paused or self._fleet_lease_lost() or time.time() - t0 > 60:
+                 handle.cancel_goal_async()
++                self._nav_goal_handle = None
+                 return False
+             time.sleep(0.1)
++        self._nav_goal_handle = None
+         return result.result().status == 4
+ 
+     def _send_follow(self, pts):
+@@ -2025,6 +2066,7 @@
+         while not future.done():
+             if time.time() - t0 > self.p_nav_timeout:
+                 self._log("  Lane curve goal send timed out.")
++                self._cancel_if_accepted_late(future)
+                 return None
+             time.sleep(self.p_nav_poll)
+         handle = future.result()
+@@ -2476,6 +2518,7 @@
+ 
+             pose = self._get_tf_pose("map")
+             if pose is None:
++                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
+                 time.sleep(dt)
+                 continue
+             rx, ry, ryaw = pose
+@@ -2533,6 +2576,7 @@
+ 
+             pose = self._get_tf_pose("odom")
+             if pose is None:
++                self._cmd_vel_pub.publish(Twist())   # no pose: hold, never coast on the last command
+                 time.sleep(dt)
+                 continue
+             rx, ry, ryaw = pose
+@@ -2873,6 +2917,13 @@
+     except (KeyboardInterrupt, ExternalShutdownException):
+         pass
+     finally:
++        # Stop the mission thread's loops and leave the wheels commanded to zero:
++        # otherwise the last closed-loop /cmd_vel stays in force after we exit.
++        node._cancel_requested = True
++        try:
++            node._cmd_vel_pub.publish(Twist())
++        except Exception:   # noqa: BLE001 - context may already be shut down
++            pass
+         node.destroy_node()
+         rclpy.try_shutdown()
+ 

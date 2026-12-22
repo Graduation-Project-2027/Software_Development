@@ -1,0 +1,67 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/launcher_server.py
+@@ -188,10 +188,7 @@
+ def _kill_group(popen, timeout=12):
+     # The whole group has to be gone, not only the shell: a lidar driver that outlives it keeps its
+     # serial port, and the next launch's driver then fails with 80008000.
+-    try:
+-        pgid = os.getpgid(popen.pid)
+-    except ProcessLookupError:
+-        return
++    pgid = popen.pid    # _spawn uses setsid, so the group id is the shell's pid, also after it exited
+     for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5), (signal.SIGKILL, 3)):
+         try:
+             os.killpg(pgid, sig)   # SIGINT first: ros2 launch shuts its nodes down cleanly
+@@ -220,13 +217,19 @@
+ def _watch(popen):
+     code = popen.wait()
+     with _lock:
+-        if _proc["popen"] is popen and not _proc["stopping"]:
++        mine = _proc["popen"] is popen and not _proc["stopping"]   # else _stop() is handling it
++        leftover = mine and _group_alive(popen.pid)
++        if leftover:
++            _proc["stopping"] = True    # status shows "stopping" until the stragglers are gone
++    if leftover:
++        # The shell was killed (out of memory, by hand) but its children were not. They would keep
++        # the lidar ports and the CAN bus, and the next launch would fight them.
++        _log("The stack's shell ended but some of its processes did not; stopping them.")
++        _kill_group(popen)
++    if mine:
++        with _lock:
+             _last_exit.update(code=code, at=time.time(), mode=_proc["mode"])
+-            _proc.update(popen=None, target=None, mode=None, map=None, started=None)
+-            stopped_by_user = False
+-        else:
+-            stopped_by_user = True
+-    if not stopped_by_user:
++            _proc.update(popen=None, target=None, mode=None, map=None, started=None, stopping=False)
+         _log(f"Stack exited with code {code}.")
+ 
+ 
+--- a/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/test/test_launcher.py
+@@ -97,3 +97,24 @@
+         with pytest.raises(ls.ApiError) as e:
+             ls._save_map("m", True)
+         assert e.value.code == 500
++
++
++@pytest.mark.parametrize("orphans", [False, True])
++def test_watch_stops_what_a_dead_shell_left(monkeypatch, orphans):
++    class Shell:
++        pid = 4321
++
++        def wait(self):
++            return -9
++
++    shell, killed = Shell(), []
++    monkeypatch.setattr(ls, "_group_alive", lambda pgid: orphans)
++    monkeypatch.setattr(ls, "_kill_group", lambda p: killed.append((p, ls._proc["stopping"])))
++    for k, v in {"popen": shell, "mode": "mapping", "stopping": False}.items():
++        monkeypatch.setitem(ls._proc, k, v)
++    for k in ("code", "at", "mode"):
++        monkeypatch.setitem(ls._last_exit, k, None)
++    ls._watch(shell)
++    assert killed == ([(shell, True)] if orphans else [])
++    assert ls._proc["popen"] is None and ls._proc["stopping"] is False
++    assert (ls._last_exit["code"], ls._last_exit["mode"]) == (-9, "mapping")

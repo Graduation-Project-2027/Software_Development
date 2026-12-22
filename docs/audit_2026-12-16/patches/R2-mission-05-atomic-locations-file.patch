@@ -1,0 +1,118 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/amr_mission_control/mission_manager_node.py
+@@ -124,6 +124,9 @@
+         # carrying.  Empty ⇒ not carrying.
+         self._payload_legs = []
+         self._lock = Lock()
++        # Serialises edits of self._locations against writing it to disk: the
++        # mission thread (rack states) and GUI commands both save it.
++        self._loc_lock = threading.RLock()
+         self._paused = False
+         self._cancel_requested = False
+         self._nav_goal_handle = None
+@@ -478,6 +481,8 @@
+         try:
+             with open(self._locations_file, "r") as f:
+                 data = json.load(f)
++            if not isinstance(data, dict):
++                raise ValueError("top level is not a JSON object")
+             self.get_logger().info(f"Loaded locations from {self._locations_file}")
+             # Backfill missing keys for older files
+             data.setdefault("racks", [])
+@@ -486,13 +491,32 @@
+             return data
+         except Exception as e:
+             self.get_logger().warn(f"Could not load locations: {e}")
++            if os.path.exists(self._locations_file):
++                # Unreadable, not missing: keep a copy, or the first save below
++                # would overwrite the operator's racks and lanes with this empty set.
++                backup = f"{self._locations_file}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
++                try:
++                    os.replace(self._locations_file, backup)
++                    self.get_logger().error(f"Locations file was unreadable; moved it to {backup}")
++                except OSError as e2:
++                    self.get_logger().error(f"Could not move the bad locations file aside: {e2}")
+             return {"dock": {"x": 0, "y": 0, "yaw": 0, "name": "Dock"},
+                     "racks": [], "drop_zones": [], "lanes": []}
+ 
+     def _save_locations(self):
++        """Write the locations atomically: a crash or power cut mid-write leaves
++        the previous file, never a truncated one."""
++        tmp = f"{self._locations_file}.tmp"
+         try:
+-            with open(self._locations_file, "w") as f:
+-                json.dump(self._locations, f, indent=2)
++            with self._loc_lock:
++                text = json.dumps(self._locations, indent=2)
++                d = os.path.dirname(os.path.abspath(self._locations_file))
++                os.makedirs(d, exist_ok=True)
++                with open(tmp, "w") as f:
++                    f.write(text)
++                    f.flush()
++                    os.fsync(f.fileno())
++                os.replace(tmp, self._locations_file)
+             self._log("Locations saved.")
+         except Exception as e:
+             self._log(f"ERROR: Could not save locations: {e}")
+@@ -874,10 +898,11 @@
+         # location-list edit from the GUI (renaming, etc.) would wipe out
+         # which racks are currently free/occupied.
+         prev_state = {}
+-        for key in ("racks", "drop_zones"):
+-            for loc in self._locations.get(key, []):
+-                if loc.get("id"):
+-                    prev_state[loc["id"]] = loc.get("state")
++        with self._loc_lock:
++            for key in ("racks", "drop_zones"):
++                for loc in self._locations.get(key, []):
++                    if loc.get("id"):
++                        prev_state[loc["id"]] = loc.get("state")
+ 
+         def restore_state(items, default):
+             for it in items:
+@@ -885,11 +910,12 @@
+                     it["state"] = prev_state.get(it.get("id"), default)
+             return items
+ 
+-        self._locations["racks"] = restore_state(
+-            cmd.get("racks", []), default="occupied")
+-        self._locations["drop_zones"] = restore_state(
+-            cmd.get("drop_zones", []), default="free")
+-        self._save_locations()
++        with self._loc_lock:
++            self._locations["racks"] = restore_state(
++                cmd.get("racks", []), default="occupied")
++            self._locations["drop_zones"] = restore_state(
++                cmd.get("drop_zones", []), default="free")
++            self._save_locations()
+         self._publish_rack_obstacles()
+ 
+     def _handle_update_dock(self, cmd):
+@@ -2786,16 +2812,18 @@
+             return
+         changed = False
+         name = location_id
+-        for key in ("racks", "drop_zones"):
+-            for loc in self._locations.get(key, []):
+-                if loc.get("id") == location_id or loc.get("name") == location_id:
+-                    name = loc.get("name") or loc.get("id") or location_id
+-                    if loc.get("state") != state:
+-                        loc["state"] = state
+-                        changed = True
+-                    break
++        with self._loc_lock:
++            for key in ("racks", "drop_zones"):
++                for loc in self._locations.get(key, []):
++                    if loc.get("id") == location_id or loc.get("name") == location_id:
++                        name = loc.get("name") or loc.get("id") or location_id
++                        if loc.get("state") != state:
++                            loc["state"] = state
++                            changed = True
++                        break
++            if changed:
++                self._save_locations()
+         if changed:
+-            self._save_locations()
+             self._publish_rack_obstacles()
+             icon = "🟩" if state == "free" else "🟥"
+             self._log(f"{icon} '{name}' is now {state.upper()}.")

@@ -1,0 +1,260 @@
+--- a/RaspberryPi_ROS2/README.md
++++ b/RaspberryPi_ROS2/README.md
+@@ -125,8 +125,8 @@
+ | Package | Contents |
+ |---|---|
+ | `amr_description` | URDF/Xacro (dual lidar, IMU, differential drive with casters, lift), meshes, Gazebo models and worlds, URDF viewer |
+-| `amr_interfaces` | Custom messages (`HoverboardStatus`, `SafetyStatus`) |
+-| `amr_hardware` | Real-robot drivers: CAN bridge (hoverboard + e-stop controller), MPU9250 driver, RPLidar + IMU filter launch |
++| `amr_interfaces` | Custom messages (`HoverboardStatus`, `SafetyStatus`, `LiftStatus`, `Indicator`) |
++| `amr_hardware` | Real-robot drivers: CAN bridge (hoverboard, body controller, IMU frames), launch file with the RPLidar drivers |
+ | `amr_bringup` | Base bringup (real or Gazebo), EKF, Gazebo bridge config, teleop TUI |
+ | `amr_mapping` | Dual-lidar scan pipeline (filters, payload filter, scan merger), SLAM mapping |
+ | `amr_navigation` | SLAM Toolbox localization + Nav2 config, saved maps, navigation launch |
+--- a/RaspberryPi_ROS2/docs/hardware.md
++++ b/RaspberryPi_ROS2/docs/hardware.md
+@@ -2,7 +2,7 @@
+ 
+ | Component | Connection | ROS driver | ROS interface |
+ |---|---|---|---|
+-| 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_node` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
++| 2x RPLidar A1M8 (front, rear) | USB serial, 115200 baud | `rplidar_ros/rplidar_composition` (`/front_lidar/rplidar`, `/rear_lidar/rplidar`) | `/scan`, `/scan_rear` |
+ | MPU9250 (+ AK8963 compass), filtered on a microcontroller | CAN frames 0x2A0–0x2A3 (from the body controller now, the Bluepill IMU node later) | `amr_hardware/can_bridge` | `/imu/data`, `/imu/mag` |
+ | 1x hoverboard mainboard: two hub motors on the centre axle (differential drive, 4 corner casters) | CAN, SocketCAN `can0` | `amr_hardware/can_bridge` | `/cmd_vel` in; `/odom`, `/joint_states`, `/hoverboard/status` out |
+ | STM32F411CEU6 body controller: e-stop authority, relay that switches the hoverboard board on | same CAN bus | `amr_hardware/can_bridge` | `/estop` service, `/estop/status` |
+@@ -26,7 +26,7 @@
+    bash install_dependencies.sh
+    ```
+ 
+-   The script also adds your user to `dialout` (lidars) and `i2c` (IMU). Log out and back in.
++   The script also adds your user to `dialout` (lidars) and `i2c`. Log out and back in.
+ 3. Build: `colcon build --symlink-install && source install/setup.bash`.
+ 
+ ## 2. CAN bus
+@@ -84,6 +84,10 @@
+ journalctl -u can-watchdog     # every restart, with the reason
+ ```
+ 
++The watchdog also blinks the yellow LED of the Pi's RJ45 jack (GPIO17, header pin 11, through
++330 Ω): 5 Hz while CAN frames arrive, dark after 0.5 s without any. The setup script adds the
++`gpio-led` overlay for it, so it works after the reboot.
++
+ After a stall the e-stop stays latched (cause host timeout) until it is released from the GUI or
+ with `/estop false`; the watchdog only brings the link back.
+ 
+@@ -294,7 +298,8 @@
+ 5. E-stop test: press the button → wheels brake, then the relay opens (`hoverboard_power: false`,
+    cause button). Release the button and call `/estop` with `false` → relay closes, board online
+    again. Repeat with `/estop` `true`, and by killing the bridge (cause host timeout).
+-6. `ros2 topic hz /scan /scan_rear /imu/data /odom /odometry/filtered`.
++6. `ros2 topic hz <topic>` for `/scan`, `/scan_rear`, `/imu/data`, `/odom` and
++   `/odometry/filtered`, one at a time (in Jazzy the command takes a single topic).
+ 7. Direction test, one at a time:
+ 
+    ```bash
+--- a/RaspberryPi_ROS2/docs/troubleshooting.md
++++ b/RaspberryPi_ROS2/docs/troubleshooting.md
+@@ -14,7 +14,7 @@
+ | *Hall tick jump (board restarted?)* warning | The board rebooted (relay cycled by the e-stop, or a brown-out under load) and restarted its counters; odometry re-baselines automatically. |
+ | Robot drives the wrong way / turns the wrong way | Wheel sign or swapped motors: run the direction test in [hardware.md](hardware.md#6-first-drive-checklist). |
+ | Odometry distance or heading wrong | Measure `wheel_radius` / `wheel_separation` ([hardware.md](hardware.md#parameters-to-measure)). |
+-| `rplidar_node`: *cannot bind to the specified serial port* | Wrong `serial_port` or user not in `dialout` (log out/in after `install_dependencies.sh`). |
++| `rplidar` (either lidar): *cannot bind to the specified serial port* | Wrong `serial_port` or user not in `dialout` (log out/in after `install_dependencies.sh`). |
+ | A scan appears behind/mirrored in RViz | `flip_x_axis` / `inverted` for that lidar in `hardware.yaml`. |
+ | Lidar sees the robot itself | Narrow `lower_angle`/`upper_angle` in `amr_mapping/config/laser_filters.yaml`. |
+ | `can_bridge`: *No IMU frames (0x2A0-0x2A3) on the bus* | Type `imu` in the console of the board that has the sensor. On the Blackpill, "not found": check 3V3, GND, SCL on PA8, SDA on PB4, AD0 to GND. On the Bluepill IMU node: SCL PB6, SDA PB7, and its LED (steady on = CAN trouble, type `status`). |
+--- a/RaspberryPi_ROS2/docs/ros_interfaces.md
++++ b/RaspberryPi_ROS2/docs/ros_interfaces.md
+@@ -37,9 +37,10 @@
+ | `/imu/data` | `sensor_msgs/Imu` | `can_bridge` (IMU frames 0x2A0–0x2A2, filtered on a microcontroller) / Gazebo | EKF (yaw rate, forward acceleration) |
+ | `/imu/mag` | `sensor_msgs/MagneticField` | `can_bridge` (frame 0x2A3, real only) | monitoring; not fused |
+ | `/odom` | `nav_msgs/Odometry` | `can_bridge` / Gazebo diff-drive plugin | EKF, teleop TUI |
+-| `/joint_states` | `sensor_msgs/JointState` | `can_bridge` (wheels) / Gazebo (wheels + lift) | `robot_state_publisher` |
+-| `/hoverboard/status` | `amr_interfaces/HoverboardStatus` | `can_bridge` (real only) | monitoring (`ros2 topic echo`) |
+-| `/estop/status` | `amr_interfaces/SafetyStatus` | `can_bridge` (real only) | monitoring |
++| `/joint_states` | `sensor_msgs/JointState` | `can_bridge` (wheels, and `lift_joint` once the lift reports) / Gazebo (wheels + lift) | `robot_state_publisher` |
++| `/hoverboard/status` | `amr_interfaces/HoverboardStatus` | `can_bridge` (real only) | mission manager (battery warning), monitoring |
++| `/estop/status` | `amr_interfaces/SafetyStatus` | `can_bridge` (real only) | mission manager (e-stop state), monitoring |
++| `/lift/status` | `amr_interfaces/LiftStatus` | `can_bridge` (real only) | mission manager (waits for the lift to arrive), monitoring |
+ | `/cmd_vel` | `geometry_msgs/Twist` (`linear.x`, `angular.z`) | Nav2 collision monitor, mission manager, TUI | `can_bridge` / Gazebo |
+ | `/lift_joint/cmd_pos` | `std_msgs/Float64` | mission manager, TUI | Gazebo lift controller; CAN bridge on the real robot |
+ | `/indicator` | `amr_interfaces/Indicator` (light, buzzer, phase, flags, health) | mission manager, 5 Hz | `can_bridge` → BODY_CMD (0x020): stack light, buzzer and the NeoPixel bars |
+@@ -93,7 +94,7 @@
+ | `GET /api/status` | running, target (`real`/`sim`), mode (`navigation`/`mapping`), map, RViz, default map |
+ | `GET /api/logs?after=SEQ` | `ros2 launch` output since SEQ |
+ | `POST /api/launch?target=&mode=&map=&rviz=` | start navigation (on a map) or mapping |
+-| `POST /api/stop`, `POST /api/rviz?on=1\|0` | stop everything; open/close RViz |
++| `POST /api/stop`, `POST /api/restart`, `POST /api/rviz?on=1\|0` | stop everything; stop and launch again with the same settings; open/close RViz |
+ | `GET /api/maps` | saved maps with size, pose graph, edited flag, default, in use |
+ | `GET`/`PUT /api/maps/NAME/pgm` | read / replace the map image (first edit keeps `NAME.orig.pgm`) |
+ | `POST /api/maps/save?name=` | save the running SLAM session (pose graph + image) |
+@@ -123,7 +124,7 @@
+ | `/estop` | `std_srvs/SetBool` | `can_bridge` | `true` latches the e-stop on every CAN node (hoverboard brakes, controller cuts its power), `false` requests the release |
+ | `/imu/calibrate_gyro` | `std_srvs/Trigger` | `can_bridge` | sends IMU_CMD (0x2A8): the IMU's microcontroller measures the gyro bias again. Keep the robot still about a second; `/imu/data` pauses meanwhile |
+ | `/lift/home` | `std_srvs/Trigger` | `can_bridge` | run the lift down to its limit switches and zero there |
+-| `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar_node` | lidar motor on/off |
++| `/front_lidar/start_motor`, `/front_lidar/stop_motor` (and `/rear_lidar/...`) | `std_srvs/Empty` | `rplidar` (`rplidar_composition`) | lidar motor on/off |
+ | `/slam_toolbox/serialize_map` | `slam_toolbox/SerializePoseGraph` | slam_toolbox | save the map for localization |
+ | `/local_costmap/local_costmap/set_parameters`, `/global_costmap/global_costmap/set_parameters`, `/velocity_smoother/set_parameters` | `rcl_interfaces/SetParameters` | Nav2 | used by the mission manager (footprint, inflation, speed) |
+ 
+--- a/RaspberryPi_ROS2/docs/fleet.md
++++ b/RaspberryPi_ROS2/docs/fleet.md
+@@ -60,19 +60,24 @@
+ 2. installs **ROS 2 Jazzy** if missing, the official way (`ros2-apt-source` package, `ros-jazzy-ros-base`, `ros-dev-tools`);
+ 3. uploads this workspace (sources only: no `build/ install/ log/`, no `node_modules`, no
+    simulation-only Gazebo models; Windows line endings converted; scripts executable);
+-4. runs `install_dependencies.sh` and `colcon build --symlink-install --parallel-workers 2`;
++4. runs `install_dependencies.sh`, `colcon build --symlink-install --parallel-workers 2` and
++   `scripts/setup_pi_hardware.sh` (CAN, I2C, lidar names, USB power);
+ 5. sets the Robot ID and installs `launcher_server.py` as the **`amr-launcher` systemd service**
+    (starts at boot; a sudoers rule lets the laptop restart it without a password);
+ 6. installs the laptop's SSH key (`~/.ros/amr_fleet/id_rsa` on the laptop) for later deploys;
+ 7. changes the login password, if asked (last, so the installer keeps its sudo);
+ 8. waits for the robot's launcher, applies name and domain, and adds it to the fleet.
+ 
++Afterwards reboot the Pi once (`sudo reboot`) to load the CAN, I2C and USB power settings, and name
++its lidars ([hardware.md](hardware.md#3-lidars-rplidar-a1m8)).
++
+ A first setup takes 30–60 minutes on a Pi. The job runs on the laptop: the sheet can be closed and
+ reopened, the log streams live. The password is kept in memory for the job only. While the job runs
+ the user gets temporary password-less sudo (`/etc/sudoers.d/amr-provision`), removed at the end.
+ 
+ **Deploy code** (robot inspector) repeats upload → build → restart for a robot that is already set
+-up, over the laptop key. The robot's stack must be stopped first (the launcher restarts).
++up, over the laptop key. The robot's stack must be stopped first (the launcher restarts). It does
++not run `setup_pi_hardware.sh`: after a change in `scripts/`, run that on the Pi by hand.
+ 
+ ## Traffic control
+ 
+--- a/RaspberryPi_ROS2/docs/launch.md
++++ b/RaspberryPi_ROS2/docs/launch.md
+@@ -66,8 +66,8 @@
+    ros2 launch amr_mapping mapping.launch.py
+    ```
+ 
+-   Start where the robot will normally be parked (the dock): localization later starts from the
+-   first pose of the map.
++   Start where the robot will normally be parked (the dock). That spot is `[0, 0, 0]` in the new map
++   (see step 3 for the pose localization starts from).
+ 
+ 2. Save both formats into `src/amr_navigation/maps/` (the serialized pose graph is what
+    localization loads; the image is for viewing, the GUI and global planning):
+@@ -86,12 +86,16 @@
+    ros2 launch amr_navigation navigation.launch.py map_file:=$(pwd)/src/amr_navigation/maps/Site1
+    ```
+ 
++   Localization starts at `map_start_pose` in `amr_navigation/config/slam_toolbox_localization.yaml`.
++   It is set for `Hang1`, and while it is set slam_toolbox ignores `map_start_at_dock`. For another map,
++   set it to the parked pose `[x, y, yaw]` in that map: `[0.0, 0.0, 0.0]` if mapping started there.
++
+    To make it the default, choose **Set as default** in the GUI's Maps tab (stored in
+    `~/.ros/amr_launcher.json`) or change the `map_file` default in `navigation.launch.py`.
+ 
+ 4. The GUI shows whichever map the stack runs on; nothing to convert. Optionally erase the racks
+    from the image with
+-   `python3 src/amr_navigation/scripts/clean_map.py Site1.yaml ~/.ros/amr_locations.json`
++   `python3 src/amr_navigation/scripts/clean_map.py src/amr_navigation/maps/Site1.yaml ~/.ros/amr_locations.json`
+    (writes `Site1_clean.pgm`; racks are drawn live from the mission state anyway), or paint walls
+    and erase noise in the GUI map editor.
+ 
+--- a/RaspberryPi_ROS2/docs/mission_control.md
++++ b/RaspberryPi_ROS2/docs/mission_control.md
+@@ -33,13 +33,14 @@
+ 2. Navigate (along the lanes if drawn, as one rounded curve) to the pickup **staging point** in the aisle,
+    `pickup_approach_distance` in front of the rack.
+ 3. **Dock** under the rack with `_dock_servo` (closed loop on the lidar-detected legs).
+-4. **Lift** (`/lift_joint/cmd_pos` = `lift_height`), wait `lift_wait_time`, switch to the
++4. **Lift** (`/lift_joint/cmd_pos` = `lift_height`), wait until `/lift/status` reports the height
++   (at most `lift_timeout`; in simulation just `lift_wait_time`), switch to the
+    carrying footprint and publish the measured legs on `/payload/leg_mask`.
+ 5. **Extract** straight back into the aisle with `_drive_straight_closed_loop` (odom frame).
+ 6. Navigate to the drop staging point.
+ 7. **Insert** with `_drive_to_map_point` (map frame, exact slot position).
+-8. **Drop** (lift to 0), wait `drop_wait_time`, clear the payload mask.
+-9. **Retreat** straight out, restore the normal footprint and inflation, update rack states.
++8. **Drop** (lift to 0), wait for the lift the same way (in simulation `drop_wait_time`).
++9. **Retreat** straight out, clear the payload mask, restore the normal footprint and inflation.
+ 
+ **With lanes, every move stays on them.** The robot backs straight out of a slot or the dock
+ along that site's axis to the lane (`_leave_to_lane`), follows the lane graph from where it stands
+@@ -99,8 +100,8 @@
+ | `return_to_dock` | queue a navigation to the dock and start |
+ | `navigate_to` | single navigation goal |
+ | `update_locations`, `update_dock`, `update_lanes`, `set_location_state` | edit locations |
+-| `teleop` | joystick velocity `lx`, `az` (scaled by `teleop_linear_scale` / `teleop_angular_scale`; `ly` is ignored) |
+-| `lift` | raise or lower the lift |
++| `teleop` | joystick velocity `lx`, `az`, both multiplied by max speed / `teleop_linear_scale` (`ly` is ignored). Ignored while a mission is driving or the e-stop is latched |
++| `lift` | raise or lower the lift (`height` in metres, at most `lift_height`); ignored while a mission runs |
+ | `set_speed` | maximum autonomous speed (velocity smoother limit) |
+ | `fleet_heartbeat` | from the fleet manager, ~5 Hz: `hold`, `by`, `reason`, `ttl`; optional `retreat` (lane points to back off along) and `retreat_into` (a refuge site). A missing heartbeat for `ttl` holds the robot. Not logged. |
+ | `fleet_detach` | leave fleet traffic control and drive on this robot's own |
+@@ -115,7 +116,8 @@
+ not exist and the stop is software only. The release is refused while the physical button is
+ pressed. Release from the GUI with **Release E-stop** (shown in the top bar while the state is
+ `ERROR`, behind a confirmation), or with
+-`ros2 service call /estop std_srvs/srv/SetBool "{data: false}"` and press *Stop* / start a new task.
++`ros2 service call /estop std_srvs/srv/SetBool "{data: false}"`. The state returns to `IDLE` by itself
++once the controller reports the release; then start the queue again.
+ 
+ ## GUI
+ 
+@@ -183,7 +185,8 @@
+ | `dock_vx_floor` | 0.30 | minimum forward fraction while aligning |
+ | `breakaway_velocity`, `stall_ratio`, `stall_time` | 0.55 m/s, 0.4, 0.35 s | anti-stiction |
+ | `extract_clearance / retreat_clearance` | 1.15 m | straight pull-out distance |
+-| `lift_height`, `lift_wait_time`, `drop_wait_time` | 0.05 m, 6 s, 5 s | lift timing |
++| `lift_height`, `lift_timeout` | 0.05 m, 40 s | lift target; longest time the real lift may take, homing included |
++| `lift_wait_time`, `drop_wait_time` | 6 s, 5 s | fixed waits when no lift reports (simulation) |
+ | `footprint_robot / footprint_carrying` | 0.70×0.64 m / 1.05×1.05 m | Nav2 footprints |
+ 
+ `payload_filter` has `box_margin` (0.12 m).
+@@ -198,4 +201,4 @@
+    `along` and `lat` should march to zero with `legs=4`. Frequent retries mean the Nav2 staging pose
+    is too far off the rack axis or `dock_gain_y` is too low.
+ 3. Check `/scan_front_nav` while carrying: no legs should remain around the robot.
+-4. Set `lift_height` and `lift_wait_time` to the real lift stroke and speed once it exists.
++4. Set `lift_height` to the real lift stroke, and `lift_timeout` above its slowest move with homing.
+--- a/RaspberryPi_ROS2/docs/AMR_Software_Documentation.tex
++++ b/RaspberryPi_ROS2/docs/AMR_Software_Documentation.tex
+@@ -182,7 +182,7 @@
+ and a single hoverboard mainboard driving the two centre hub motors over CAN
+ through a dedicated bridge node. An STM32F411 body controller on the same bus
+ is the emergency-stop authority: it switches the relay that powers the
+-hoverboard board and will also drive the lift, lights and buzzer. For
++hoverboard board and also drives the lift, lights and buzzer. For
+ development, physics and sensing are simulated in Gazebo
+ (\code{gz-sim}) with a differential-drive plugin; the simulation presents exactly
+ the same ROS interfaces as the hardware drivers, so the application software
+@@ -209,9 +209,9 @@
+ \code{amr\_description}   & URDF/Xacro robot model, differential-drive and lift
+  plugins, meshes, Gazebo worlds, TF tree.\\
+ \code{amr\_interfaces}    & Custom messages (hoverboard telemetry, e-stop
+- controller state).\\
++ controller, lift and indicator state).\\
+ \code{amr\_hardware}      & Real-robot drivers: CAN bridge (hoverboard and
+- e-stop controller), MPU9250 driver, LiDAR and IMU-filter launch.\\
++ body controller, IMU frames) and LiDAR launch.\\
+ \code{amr\_bringup}       & Robot base bring-up (hardware or Gazebo), EKF,
+  simulation bridge; teleoperation utilities.\\
+ \code{amr\_mapping}       & Dual-LiDAR scan pipeline (filters, carried-payload
+@@ -384,8 +384,9 @@
+ the rack is lifted and dropped.
+ 
+ \subsection{Lane-Graph Routing}
+-Operators draw aisle polylines that the manager compiles into an undirected
+-graph (endpoints within 0.5\,m are merged into shared nodes). Routing to a
++Operators draw aisle polylines that the manager compiles into a
++graph (points within 0.5\,m are merged into shared nodes; a lane marked
++one-way is only driven in the order of its points). Routing to a
+ rack proceeds by: (i)~projecting the rack onto the lane network to find the
+ perpendicular \emph{approach foot} on the aisle-facing side; (ii)~running
+ Dijkstra's algorithm from the robot's nearest lane node to the foot's
+@@ -758,7 +759,7 @@
+ 
+ Future work includes: on-robot re-tuning and a friction-identification
+ procedure; replacing the box mask with an oriented per-leg mask for tighter
+-aisles; multi-AMR fleet coordination over the lane graph; and a learned
++aisles; trials of the multi-AMR fleet coordination with several real robots; and a learned
+ estimator to extend leg detection to partially occluded or non-square racks.
+ 
+ % =====================================================================

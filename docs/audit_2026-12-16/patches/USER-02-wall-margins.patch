@@ -1,0 +1,27 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/config/mission_manager.yaml
++++ b/RaspberryPi_ROS2/src/amr_mission_control/config/mission_manager.yaml
+@@ -40,15 +40,16 @@
+     # ── Inflation radius profiles ─────────────────────────────────────
+     # Three modes, switched dynamically during a transport:
+     #   - normal: default for general (idle / navigate-only) use
+-    #   - pickup: medium — used for empty-footprint approach, pulls path
+-    #             to the centerline of rack rows so legs aren't clipped
+-    #   - carrying: low — needed so the larger carrying footprint can
+-    #               still find paths through the warehouse
++    #   - pickup: the approach to a rack with the empty footprint
++    #   - carrying: with a rack on top
++    # Nav2 checks the footprint only where the inflation reaches. Below the footprint's
++    # half diagonal (0.47 m empty, 0.74 m with a rack) it plans as if the robot were a point
++    # and can graze walls. RECOMPUTE all three when the final robot dimensions are known.
+     inflation_radius_normal: 0.55
+-    # Low on approach: dock_servo does the precise under-rack drive, so Nav2
+-    # must NOT be repelled by the rack legs its own lidar sees.
+-    inflation_radius_pickup: 0.25
+-    inflation_radius_carrying: 0.25
++    # dock_servo does the precise under-rack drive. If Nav2 now refuses an approach pose close to
++    # the rack legs, move that pose back instead of lowering this value.
++    inflation_radius_pickup: 0.55
++    inflation_radius_carrying: 0.80
+ 
+     # ── Transport task timing ─────────────────────────────────────────
+     lift_height: 0.05         # lift target [m]; scissor lift stroke is 0.0828 (URDF lift_range), keep below ~0.063 until the coupler clearance is measured

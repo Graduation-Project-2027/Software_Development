@@ -1,0 +1,29 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetTopBar.jsx
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/components/fleet/FleetTopBar.jsx
+@@ -4,6 +4,7 @@
+ import { WorkspaceNav } from "../TopBar";
+ import { isDriving } from "../../lib/traffic";
+ import { cx } from "../../lib/cx";
++import { useToast } from "../../lib/toast";
+ import ThemeSwitch from "../ThemeSwitch";
+ 
+ function ManagerStatus({ fleet, onExitPreview }) {
+@@ -38,7 +39,17 @@
+   const holding = linked.filter((r) => r.hold).length;
+   const paused = linked.filter((r) => r.mission?.state === "PAUSED").length;
+   const usable = fleet.status === "online" && linked.length > 0;
+-  const send = (cmd) => fleet.act((c) => c.commandAll(cmd));
++  const toast = useToast();
++  // Say how many robots got it: an e-stop that reached only some must not look done.
++  const send = (cmd) => fleet.act((c) => c.commandAll(cmd))
++    .then((res) => {
++      const n = res?.sent?.length ?? 0;
++      if (n < linked.length) {
++        toast({ title: `${cmd.action === "estop" ? "E-stop" : "Command"} reached ${n} of ${linked.length} robots`,
++          body: "Stop the others from their consoles or on the robot.", tone: "error" });
++      } else if (cmd.action === "estop") toast({ title: `E-stop sent to ${n} robot${n === 1 ? "" : "s"}` });
++    })
++    .catch((e) => toast({ title: cmd.action === "estop" ? "E-stop not sent" : "Command not sent", body: e.message, tone: "error" }));
+   const why = fleet.status !== "online" ? "Fleet manager offline" : !linked.length ? "No robot is linked" : undefined;
+ 
+   const controls = [

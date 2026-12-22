@@ -1,0 +1,26 @@
+--- a/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
++++ b/RaspberryPi_ROS2/src/amr_hardware/test/test_hoverboard.py
+@@ -381,3 +381,23 @@
+     assert odo.update((2147483646, 2147483646), rpm, 0.0)
+     assert odo.update((-2147483647, -2147483647), rpm, 0.02)   # +3 ticks across the wrap
+     assert odo.x == pytest.approx(3 * 2 * math.pi * 0.08 / 90.0)
++
++
++def test_rpm_conversions_round_trip():
++    assert hb.rpm_to_rad_s(60.0) == pytest.approx(2 * math.pi)
++    assert hb.rad_s_to_rpm(hb.rpm_to_rad_s(-123.4)) == pytest.approx(-123.4)
++
++
++def test_lift_and_imu_commands_clamp_their_arguments():
++    assert hb.encode_lift_cmd(hb.LIFT_GOTO, -0.1) == struct.pack("<BH", hb.LIFT_GOTO, 0)
++    assert hb.encode_lift_cmd(hb.LIFT_GOTO, 10.0) == struct.pack("<BH", hb.LIFT_GOTO, 0xFFFF)
++    assert hb.encode_imu_cmd(hb.IMU_CMD_MAG_CAL, -5) == bytes([hb.IMU_CMD_MAG_CAL, 0])
++
++
++def test_imu_short_frames_raise_what_the_bridge_catches():
++    asm = hb.ImuAssembler()
++    with pytest.raises(struct.error):
++        asm.feed(hb.IMU_QUAT_ID, bytes(6), 0.0)
++    with pytest.raises((struct.error, IndexError)):
++        asm.feed(hb.IMU_GYRO_ID, bytes(6), 0.0)      # counter bytes missing
++    assert asm.feed(0x2A7, bytes(8), 0.0) is None    # not an IMU data frame

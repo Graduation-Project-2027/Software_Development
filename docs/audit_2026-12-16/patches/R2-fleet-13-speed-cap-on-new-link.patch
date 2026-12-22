@@ -1,0 +1,49 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -317,7 +317,7 @@
+         self.moving_since = None
+         self.last_pos = None
+         self.last_move_at = None
+-        self.applied_speed = None
++        self.applied_speed = None   # max_speed sent on this link; None: send it
+         self.last_states = {}     # rack id -> state last reported by this robot
+         self.layout_pushed = None  # layout rev pushed while linked
+         self.layout_ok = False     # robot's lanes/racks/zones match the fleet layout
+@@ -1367,6 +1367,7 @@
+         t0 = time.monotonic()
+         try:
+             _traffic_tick()
++            _speed_tick()
+             _layout_tick()
+         except Exception as e:  # keep traffic control alive whatever happens
+             event(f"Traffic tick failed: {e}", tone="warn")
+@@ -1377,6 +1378,18 @@
+ def _layout_sig(lanes, racks, zones):
+     strip = lambda items: [{k: v for k, v in it.items() if k != "state"} for it in items]
+     return json.dumps([lanes, strip(racks), strip(zones)], sort_keys=True)
++
++
++def _speed_tick():
++    """The robot's max_speed setting is its cap. A restarted stack starts at its default, so
++    the cap is sent on every new link (and again if the setting changed on the robot)."""
++    with _L:
++        for r in _robots.values():
++            cap = _num(r.info.get("max_speed"))
++            if not r.adopted or not r.linked():
++                r.applied_speed = None
++            elif cap is not None and r.applied_speed != cap and r.link.command({"action": "set_speed", "speed": cap}):
++                r.applied_speed = cap
+ 
+ 
+ def _layout_tick():
+@@ -1910,8 +1923,8 @@
+                         raise ApiError(409, f"{clash[0].label} already uses that ID.")
+                 info = _http(r.url("/api/robot"), method="POST", body=json.dumps(body).encode())
+                 _seen(info, r.host)
+-                if "max_speed" in body and r.link:
+-                    r.link.command({"action": "set_speed", "speed": info.get("max_speed")})
++                if "max_speed" in body:
++                    r.applied_speed = None   # _speed_tick sends it, also when it is the same value
+                 if r.adopted:
+                     _save_registry()
+                 return self._json(200, {"ok": True, "robot": r.public()})

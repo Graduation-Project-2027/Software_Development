@@ -1,0 +1,37 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
++++ b/RaspberryPi_ROS2/src/amr_mission_control/fleet_server.py
+@@ -311,7 +311,13 @@
+                 self.connected, self.error, backoff = True, None, 1.0
+                 event(f"{r.label}: linked over rosbridge.", r.machine)
+                 while not self.stopped:
+-                    self._on(self.ws.recv())
++                    msg = self.ws.recv()
++                    try:
++                        self._on(msg)
++                    except (KeyError, TypeError, AttributeError, ValueError) as e:
++                        # One odd message must not end this link for good (the thread only
++                        # reconnects on network errors).
++                        self.error = f"skipped a malformed message ({e!r})"
+             except (OSError, ConnectionError, ValueError) as e:
+                 if self.connected:
+                     event(f"{r.label}: rosbridge link lost ({e}).", r.machine, "warn")
+@@ -330,14 +336,18 @@
+             self.ws.close()
+ 
+     def _on(self, msg):
+-        if msg.get("op") != "publish":
++        if not isinstance(msg, dict) or msg.get("op") != "publish":
+             return
+         topic, body, r = msg.get("topic"), msg.get("msg", {}), self.robot
++        if not isinstance(body, dict):
++            return
+         if topic == "/mission_control/state":
+             try:
+                 state = json.loads(body.get("data", "{}"))
+             except ValueError:
+                 return
++            if not isinstance(state, dict):
++                return   # traffic control reads it as a dict every tick
+             with _L:
+                 r.mission, r.mission_at = state, time.time()
+         elif topic == "/plan":

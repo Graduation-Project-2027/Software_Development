@@ -1,0 +1,26 @@
+--- a/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/grid.js
++++ b/RaspberryPi_ROS2/src/amr_mission_control/gui/src/lib/grid.js
+@@ -63,7 +63,12 @@
+ 
+ export function toFloats(data) {
+   if (data instanceof Float32Array || data instanceof Float64Array) return data;
+-  if (ArrayBuffer.isView(data)) return new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4);
++  if (ArrayBuffer.isView(data)) {
++    // A Float32Array view needs a 4-byte aligned offset; copy when it isn't.
++    const n = Math.floor(data.byteLength / 4);
++    if (data.byteOffset % 4 === 0) return new Float32Array(data.buffer, data.byteOffset, n);
++    return new Float32Array(data.buffer.slice(data.byteOffset, data.byteOffset + n * 4));
++  }
+   return Float32Array.from(data || []);
+ }
+ 
+@@ -96,6 +101,9 @@
+   }
+   i += 1;
+   const [w, h, maxval] = fields;
++  // 16-bit PGMs (maxval > 255) store two bytes per pixel; map_saver never writes them.
++  if (!(w > 0 && h > 0 && maxval > 0 && maxval <= 255)) throw new Error("Unsupported PGM header");
++  if (bytes.length - i < w * h) throw new Error("PGM image is truncated");
+   const occ = meta.occupied_thresh ?? 0.65;
+   const free = meta.free_thresh ?? 0.196;
+   const data = new Int8Array(w * h);
